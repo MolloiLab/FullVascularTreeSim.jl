@@ -588,6 +588,10 @@ function write_right_leg_full_summary(path::AbstractString,
                                       max_initial_territory_points::Int,
                                       full_geometry_exported::Bool,
                                       full_arterial_exported::Bool,
+                                      stream_subdivision_export::Bool,
+                                      streamed_arterial_rows::Union{Nothing, Int},
+                                      streamed_arterial_logical_generated::Union{Nothing, Int},
+                                      streamed_arterial_physical_generated::Union{Nothing, Int},
                                       topology_audit_min_diameter_um::Float64,
                                       terminal_path_audit_max_rows::Union{Nothing, Int},
                                       terminal_path_audit_include_segments::Bool,
@@ -663,6 +667,12 @@ function write_right_leg_full_summary(path::AbstractString,
         println(io, "- Combined geometry CSV includes fixed XCAT veins for visualization/reference; arterial flow should use the arterial/hemodynamic CSV exports.")
         println(io, "- Full combined segment CSV exported: $(full_geometry_exported)")
         println(io, "- Full arterial segment CSV exported: $(full_arterial_exported)")
+        println(io, "- Streamed post-growth arterial subdivision export: $(stream_subdivision_export)")
+        if streamed_arterial_rows !== nothing
+            println(io, "- Streamed arterial CSV rows: $(streamed_arterial_rows)")
+            println(io, "- Streamed logical subdivision segments: $(streamed_arterial_logical_generated)")
+            println(io, "- Streamed physical rows after L/D splitting: $(streamed_arterial_physical_generated)")
+        end
         @printf(io, "- Topology audit minimum grown-segment diameter: %.3f um\n", topology_audit_min_diameter_um)
         println(io, "- Terminal-path audit max rows: " *
             (terminal_path_audit_max_rows === nothing ? "all" : string(terminal_path_audit_max_rows)))
@@ -884,6 +894,9 @@ function main_right_leg_xcat_50um_gpu()
         extreme_export_defaults ? "false" : "true"))
     export_full_arterial_csv = parse_bool_arg(get(ENV, "VTS_EXPORT_FULL_ARTERIAL_CSV",
         extreme_export_defaults ? "false" : "true"))
+    stream_subdivision_export = parse_bool_arg(get(ENV, "VTS_STREAM_SUBDIVISION_EXPORT",
+        (extreme_export_defaults && terminal_um < explicit_terminal_um && !export_full_geometry_csv) ? "true" : "false"))
+    stream_subdivision_chunk_rows = parse(Int, get(ENV, "VTS_STREAM_SUBDIVISION_CHUNK_ROWS", "1000000"))
     emit_hemodynamic_csv = parse_bool_arg(get(ENV, "VTS_WRITE_HEMODYNAMIC_CSV", "true"))
     emit_terminal_bed_csv = parse_bool_arg(get(ENV, "VTS_WRITE_TERMINAL_BED_CSV", "true"))
     emit_topology_audit_csv = parse_bool_arg(get(ENV, "VTS_WRITE_TOPOLOGY_AUDIT_CSV", "true"))
@@ -911,6 +924,13 @@ function main_right_leg_xcat_50um_gpu()
               "$(round(growth_terminal_cm * 1e4; digits=3)) um. Set VTS_EXPLICIT_TERMINAL_UM=$(terminal_um) " *
               "for explicit prediction at the final diameter, set VTS_TERMINAL_BED_MODE=true for a collapsed " *
               "microvascular-bed run, or set VTS_ALLOW_POST_GROWTH_SUBDIVISION=true only for a labeled preview run.")
+    end
+    if stream_subdivision_export && !(final_terminal_cm < growth_terminal_cm && allow_post_growth_subdivision)
+        println("[stream-export] disabled because no post-growth subdivision is active")
+        stream_subdivision_export = false
+    end
+    if stream_subdivision_export && export_full_geometry_csv
+        error("VTS_STREAM_SUBDIVISION_EXPORT streams the arterial CSV only. Set VTS_EXPORT_FULL_GEOMETRY_CSV=false for extreme streamed runs.")
     end
 
     mkpath(output_dir)
@@ -1109,6 +1129,8 @@ function main_right_leg_xcat_50um_gpu()
     println("Maximum unclaimed target fraction: $(max_unclaimed_target_fraction)")
     println("Export full combined geometry CSV: $(export_full_geometry_csv)")
     println("Export full arterial CSV: $(export_full_arterial_csv)")
+    println("Stream post-growth subdivision arterial CSV: $(stream_subdivision_export)")
+    println("Stream subdivision chunk rows: $(stream_subdivision_chunk_rows)")
     println("Write hemodynamic CSV: $(emit_hemodynamic_csv)")
     println("Write terminal bed CSV: $(emit_terminal_bed_csv)")
     println("Write topology audit CSV: $(emit_topology_audit_csv)")
@@ -1218,8 +1240,23 @@ function main_right_leg_xcat_50um_gpu()
         branch_caps, capacity_weights, territory_distance_weights)
     stats = growth_stats["__global__"]
     route_repair_stats = Dict{String, NamedTuple}()
+    stream_subdivision_plans = Any[]
     for name in growth_tree_names
-        if final_terminal_cm < growth_terminal_cm && allow_post_growth_subdivision
+        if stream_subdivision_export
+            route_repair_stats[name] = repair_grown_segments_to_mask!(
+                trees[name], route_mask, route_origin_cm, route_spacing_cm;
+                max_radius_voxels=2,
+                max_passes=3)
+            push!(stream_subdivision_plans,
+                prepare_streamed_terminal_subdivision!(trees[name];
+                    target_diameter_cm=final_terminal_cm,
+                    gamma=distal_murray_gamma,
+                    proximal_gamma=proximal_murray_gamma,
+                    transition_diameter_cm=murray_transition_cm,
+                    clip_below_diameter_cm=subdivision_clip_below_cm,
+                    skip_xcat=true,
+                    domain=route_domain))
+        elseif final_terminal_cm < growth_terminal_cm && allow_post_growth_subdivision
             subdivide_terminals!(trees[name];
                 target_diameter_cm=final_terminal_cm,
                 gamma=distal_murray_gamma,
@@ -1230,12 +1267,14 @@ function main_right_leg_xcat_50um_gpu()
                 skip_xcat=true,
                 domain=route_domain)
         elseif final_terminal_cm < growth_terminal_cm && terminal_bed_mode
-            println("[terminal-bed] $(name): explicit routed terminal $(round(growth_terminal_cm * 1e4; digits=3)) um represents collapsed $(round(terminal_bed_diameter_um; digits=3)) um microvascular beds; no geometric subdivision applied")
+                println("[terminal-bed] $(name): explicit routed terminal $(round(growth_terminal_cm * 1e4; digits=3)) um represents collapsed $(round(terminal_bed_diameter_um; digits=3)) um microvascular beds; no geometric subdivision applied")
         end
-        route_repair_stats[name] = repair_grown_segments_to_mask!(
-            trees[name], route_mask, route_origin_cm, route_spacing_cm;
-            max_radius_voxels=2,
-            max_passes=3)
+        if !stream_subdivision_export
+            route_repair_stats[name] = repair_grown_segments_to_mask!(
+                trees[name], route_mask, route_origin_cm, route_spacing_cm;
+                max_radius_voxels=2,
+                max_passes=3)
+        end
     end
     route_repair_total = sum((stat.repaired for stat in values(route_repair_stats)); init=0)
     route_repair_skipped = sum((stat.skipped for stat in values(route_repair_stats)); init=0)
@@ -1245,8 +1284,15 @@ function main_right_leg_xcat_50um_gpu()
     for (path, name) in zip(growth_artery_paths, growth_tree_names)
         restore_xcat_seed_diameters!(trees[name], [path])
     end
+    source_segment_offsets = Int[]
+    segment_offset = 0
+    for name in growth_tree_names
+        push!(source_segment_offsets, segment_offset)
+        segment_offset += length(trees[name].segment_start)
+    end
+    source_trees = [trees[name] for name in growth_tree_names]
     tree = merge_growth_trees(RIGHT_LEG_50UM_TREE_NAME,
-        [trees[name] for name in growth_tree_names]; terminal_diameter_cm=final_terminal_cm)
+        source_trees; terminal_diameter_cm=final_terminal_cm)
     artery_overlay_segments = append_fixed_overlays!(tree, artery_overlay_paths)
     vein_overlay_segments = append_vein_overlays!(tree, vein_paths)
 
@@ -1267,6 +1313,7 @@ function main_right_leg_xcat_50um_gpu()
     fixed_artery_audit_csv = joinpath(output_dir, "xcat_right_leg_corrected_fixed_artery_path_audit.csv")
     vein_audit_csv = joinpath(output_dir, "xcat_right_leg_corrected_vein_path_audit.csv")
     summary_path = joinpath(output_dir, "summary.md")
+    streamed_arterial_export_stats = nothing
 
     if export_full_geometry_csv
         write_growth_csv(csv_path, RIGHT_LEG_50UM_TREE_NAME, tree)
@@ -1274,7 +1321,22 @@ function main_right_leg_xcat_50um_gpu()
         println("[export] skipped full combined geometry CSV; set VTS_EXPORT_FULL_GEOMETRY_CSV=true to write $(csv_path)")
     end
     if export_full_arterial_csv
-        write_arterial_growth_csv(arterial_csv_path, RIGHT_LEG_50UM_TREE_NAME, tree)
+        if stream_subdivision_export
+            streamed_arterial_export_stats = write_streamed_subdivided_arterial_csv(
+                arterial_csv_path, RIGHT_LEG_50UM_TREE_NAME, tree,
+                source_trees, source_segment_offsets, stream_subdivision_plans;
+                target_diameter_cm=final_terminal_cm,
+                gamma=distal_murray_gamma,
+                proximal_gamma=proximal_murray_gamma,
+                transition_diameter_cm=murray_transition_cm,
+                max_ld_ratio=subdivision_max_ld_ratio,
+                clip_below_diameter_cm=subdivision_clip_below_cm,
+                skip_xcat=true,
+                domain=route_domain,
+                chunk_rows=stream_subdivision_chunk_rows)
+        else
+            write_arterial_growth_csv(arterial_csv_path, RIGHT_LEG_50UM_TREE_NAME, tree)
+        end
     else
         println("[export] skipped full arterial CSV; hemodynamic export remains enabled. Set VTS_EXPORT_FULL_ARTERIAL_CSV=true to write $(arterial_csv_path)")
     end
@@ -1397,6 +1459,10 @@ function main_right_leg_xcat_50um_gpu()
         max_initial_territory_points=max_initial_territory_points,
         full_geometry_exported=export_full_geometry_csv,
         full_arterial_exported=export_full_arterial_csv,
+        stream_subdivision_export=stream_subdivision_export,
+        streamed_arterial_rows=streamed_arterial_export_stats === nothing ? nothing : streamed_arterial_export_stats.rows,
+        streamed_arterial_logical_generated=streamed_arterial_export_stats === nothing ? nothing : streamed_arterial_export_stats.logical_generated_segments,
+        streamed_arterial_physical_generated=streamed_arterial_export_stats === nothing ? nothing : streamed_arterial_export_stats.physical_generated_rows,
         topology_audit_min_diameter_um=topology_audit_min_diameter_um,
         terminal_path_audit_max_rows=terminal_path_audit_max_rows,
         terminal_path_audit_include_segments=terminal_path_audit_include_segments,
@@ -1419,6 +1485,11 @@ function main_right_leg_xcat_50um_gpu()
     println("  fixed non-growth artery segments = $(artery_overlay_segments)")
     println("  fixed vein segments       = $(vein_overlay_segments)")
     println("  total segments exported   = $(length(tree.segment_start))")
+    if streamed_arterial_export_stats !== nothing
+        println("  streamed arterial CSV rows = $(streamed_arterial_export_stats.rows)")
+        println("  streamed logical subdivision segments = $(streamed_arterial_export_stats.logical_generated_segments)")
+        println("  streamed physical rows after L/D splitting = $(streamed_arterial_export_stats.physical_generated_rows)")
+    end
     println("  flow explicit min diameter = $(round(flow_explicit_min_diameter_um; digits=3)) um")
     println("  min diameter              = $(round(minimum(tree.segment_diameter_cm) * 1e4; digits=1)) um")
     println("  max diameter              = $(round(maximum(tree.segment_diameter_cm) * 10; digits=2)) mm")

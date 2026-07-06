@@ -210,6 +210,473 @@ function write_arterial_growth_csv(path::AbstractString, branch::String, tree::G
     return path
 end
 
+function _stream_subdivision_terminals(tree::GrowthTree; skip_xcat::Bool=false)
+    terminals = Int[]
+    for v in eachindex(tree.vertices)
+        isempty(tree.children[v]) || continue
+        seg = tree.incoming_segment[v]
+        seg == 0 && continue
+        skip_xcat && tree.is_xcat[seg] && continue
+        push!(terminals, v)
+    end
+    return terminals
+end
+
+function _build_streamed_subdivision_chunk(origin::SVector{3, Float64},
+                                           direction::SVector{3, Float64},
+                                           parent_diameter_cm::Float64;
+                                           target_diameter_cm::Float64,
+                                           gamma::Float64=3.0,
+                                           branch_half_angle::Float64=0.4,
+                                           ld_ratio::Float64=12.0,
+                                           clip_below_diameter_cm::Float64=0.0,
+                                           domain::Union{Nothing, VoxelShellDomain}=nothing,
+                                           rng::Random.AbstractRNG=Random.default_rng())
+    positions = SVector{3, Float64}[origin]
+    parent = Int[0]
+    children = Vector{Int}[Int[]]
+    creation_diameter = Float64[0.0]
+    clipped = Ref(0)
+
+    function append_children!(node::Int, parent_d_cm::Float64, dir::SVector{3, Float64})
+        child_d_cm = parent_d_cm / 2.0^(1.0 / gamma)
+        child_d_cm <= target_diameter_cm && return nothing
+
+        apply_clip = domain !== nothing &&
+            (clip_below_diameter_cm <= 0.0 || child_d_cm < clip_below_diameter_cm)
+
+        u, v = _perp_pair(dir)
+        t = tan(branch_half_angle)
+        seg_len = child_d_cm * ld_ratio
+        node_origin = positions[node]
+
+        dir1 = SVector(0.0, 0.0, 0.0)
+        dir2 = SVector(0.0, 0.0, 0.0)
+        best_score = -1
+        max_attempts = apply_clip ? 8 : 1
+        for _ in 1:max_attempts
+            theta = rand(rng) * 2π
+            perp = cos(theta) * u + sin(theta) * v
+            c1 = LinearAlgebra.normalize(dir + t * perp)
+            c2 = LinearAlgebra.normalize(dir - t * perp)
+            score = 2
+            if apply_clip
+                score = (point_in_domain(domain, node_origin + seg_len * c1) ? 1 : 0) +
+                        (point_in_domain(domain, node_origin + seg_len * c2) ? 1 : 0)
+            end
+            if score > best_score
+                best_score = score
+                dir1, dir2 = c1, c2
+                score == 2 && break
+            end
+        end
+
+        for child_dir in (dir1, dir2)
+            new_pos = node_origin + seg_len * child_dir
+            if apply_clip && !point_in_domain(domain, new_pos)
+                clipped[] += 1
+                continue
+            end
+            push!(positions, new_pos)
+            child = length(positions)
+            push!(parent, node)
+            push!(children, Int[])
+            push!(creation_diameter, child_d_cm)
+            push!(children[node], child)
+            append_children!(child, child_d_cm, child_dir)
+        end
+        return nothing
+    end
+
+    append_children!(1, parent_diameter_cm, direction)
+    counts = ones(Int, length(positions))
+    for node in length(positions):-1:1
+        counts[node] = isempty(children[node]) ? 1 : sum(counts[c] for c in children[node])
+    end
+    return (
+        positions=positions,
+        parent=parent,
+        children=children,
+        creation_diameter=creation_diameter,
+        counts=counts,
+        clipped=clipped[],
+    )
+end
+
+function _streamed_subdivision_plan(tree::GrowthTree;
+                                    target_diameter_cm::Float64,
+                                    gamma::Float64=3.0,
+                                    branch_half_angle::Float64=0.4,
+                                    ld_ratio::Float64=12.0,
+                                    clip_below_diameter_cm::Float64=0.0,
+                                    skip_xcat::Bool=false,
+                                    domain::Union{Nothing, VoxelShellDomain}=nothing)
+    terminals = _stream_subdivision_terminals(tree; skip_xcat=skip_xcat)
+    terminal_counts = Dict{Int, Int}()
+    terminal_parent_diameter_cm = Dict{Int, Float64}()
+    terminal_generated_segments = Dict{Int, Int}()
+    total_generated = 0
+    total_clipped = 0
+    total_leaf_terminals = 0
+    rng = Random.MersenneTwister(hash(tree.name))
+
+    for tip_v in terminals
+        seg = tree.incoming_segment[tip_v]
+        seg == 0 && continue
+        d_cm = tree.segment_diameter_cm[seg]
+        terminal_parent_diameter_cm[tip_v] = d_cm
+        leaves = 1
+        generated = 0
+        clipped = 0
+        if d_cm > target_diameter_cm
+            pv = tree.parent_vertex[tip_v]
+            dir = tree.vertices[tip_v] - tree.vertices[pv]
+            len = norm(dir)
+            if len >= 1e-12
+                chunk = _build_streamed_subdivision_chunk(tree.vertices[tip_v], dir / len, d_cm;
+                    target_diameter_cm=target_diameter_cm,
+                    gamma=gamma,
+                    branch_half_angle=branch_half_angle,
+                    ld_ratio=ld_ratio,
+                    clip_below_diameter_cm=clip_below_diameter_cm,
+                    domain=domain,
+                    rng=rng)
+                leaves = chunk.counts[1]
+                generated = length(chunk.positions) - 1
+                clipped = chunk.clipped
+            end
+        end
+        terminal_counts[tip_v] = leaves
+        terminal_generated_segments[tip_v] = generated
+        total_leaf_terminals += leaves
+        total_generated += generated
+        total_clipped += clipped
+    end
+
+    return (
+        terminals=terminals,
+        terminal_counts=terminal_counts,
+        terminal_parent_diameter_cm=terminal_parent_diameter_cm,
+        terminal_generated_segments=terminal_generated_segments,
+        generated_segments=total_generated,
+        leaf_terminals=total_leaf_terminals,
+        clipped_branches=total_clipped,
+    )
+end
+
+function _apply_streamed_subdivision_murray!(tree::GrowthTree, plan;
+                                             target_diameter_cm::Float64,
+                                             gamma::Float64=3.0,
+                                             proximal_gamma::Float64=gamma,
+                                             transition_diameter_cm::Float64=Inf)
+    fill!(tree.subtree_terminal_count, 0)
+    visited = falses(length(tree.vertices))
+    order = Int[]
+    sizehint!(order, length(tree.vertices))
+    roots = [v for v in eachindex(tree.vertices) if tree.parent_vertex[v] == 0]
+    for root in roots
+        stack = Tuple{Int, Bool}[(root, false)]
+        while !isempty(stack)
+            v, processed = pop!(stack)
+            if processed
+                push!(order, v)
+                continue
+            end
+            visited[v] && continue
+            visited[v] = true
+            push!(stack, (v, true))
+            for c in tree.children[v]
+                visited[c] || push!(stack, (c, false))
+            end
+        end
+    end
+
+    for v in order
+        if isempty(tree.children[v])
+            tree.subtree_terminal_count[v] = get(plan.terminal_counts, v, 1)
+        else
+            tree.subtree_terminal_count[v] = sum(tree.subtree_terminal_count[c] for c in tree.children[v])
+        end
+        seg = tree.incoming_segment[v]
+        if seg != 0
+            n = tree.subtree_terminal_count[v]
+            murray_d = murray_diameter_from_terminals(n, target_diameter_cm;
+                gamma=gamma,
+                proximal_gamma=proximal_gamma,
+                transition_diameter_cm=transition_diameter_cm)
+            tree.segment_diameter_cm[seg] = tree.is_xcat[seg] ?
+                max(tree.segment_diameter_cm[seg], murray_d) : murray_d
+        end
+    end
+
+    tree.terminal_diameter_cm = target_diameter_cm
+    return tree
+end
+
+"""
+    prepare_streamed_terminal_subdivision!(tree; target_diameter_cm, ...)
+
+Compute a memory-bounded plan for post-growth terminal subdivision and update
+the compact tree's Murray counts/diameters as if the explicit subdivision had
+been materialized. The generated terminal subtrees are not kept in memory; they
+are rebuilt one terminal at a time by `write_streamed_subdivided_arterial_csv`.
+"""
+function prepare_streamed_terminal_subdivision!(tree::GrowthTree;
+                                                target_diameter_cm::Float64,
+                                                gamma::Float64=3.0,
+                                                proximal_gamma::Float64=gamma,
+                                                transition_diameter_cm::Float64=Inf,
+                                                branch_half_angle::Float64=0.4,
+                                                ld_ratio::Float64=12.0,
+                                                clip_below_diameter_cm::Float64=0.0,
+                                                skip_xcat::Bool=false,
+                                                domain::Union{Nothing, VoxelShellDomain}=nothing)
+    target_diameter_cm >= tree.terminal_diameter_cm && return (
+        terminals=Int[],
+        terminal_counts=Dict{Int, Int}(),
+        terminal_parent_diameter_cm=Dict{Int, Float64}(),
+        terminal_generated_segments=Dict{Int, Int}(),
+        generated_segments=0,
+        leaf_terminals=0,
+        clipped_branches=0,
+    )
+    plan = _streamed_subdivision_plan(tree;
+        target_diameter_cm=target_diameter_cm,
+        gamma=gamma,
+        branch_half_angle=branch_half_angle,
+        ld_ratio=ld_ratio,
+        clip_below_diameter_cm=clip_below_diameter_cm,
+        skip_xcat=skip_xcat,
+        domain=domain)
+    _apply_streamed_subdivision_murray!(tree, plan;
+        target_diameter_cm=target_diameter_cm,
+        gamma=gamma,
+        proximal_gamma=proximal_gamma,
+        transition_diameter_cm=transition_diameter_cm)
+    println("[stream-subdivide-plan] $(tree.name): $(length(plan.terminals)) terminals -> $(plan.leaf_terminals) leaves, $(plan.generated_segments) generated segments ($(plan.clipped_branches) clipped)")
+    flush(stdout)
+    return plan
+end
+
+function _write_csv_segment_row(io, branch::String, segment_id::Int, parent_segment_id::Int,
+                                a::SVector{3, Float64}, b::SVector{3, Float64},
+                                diameter_cm::Float64, label::AbstractString)
+    length_cm = norm(b - a)
+    @printf(io,
+        "%s,%d,%d,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.6f,%s\n",
+        branch, segment_id, parent_segment_id,
+        a[1], a[2], a[3],
+        b[1], b[2], b[3],
+        (a[1] + b[1]) / 2,
+        (a[2] + b[2]) / 2,
+        (a[3] + b[3]) / 2,
+        10.0 * length_cm,
+        1.0e4 * diameter_cm,
+        label)
+end
+
+function _write_segment_chain!(io, branch::String, next_segment_id::Base.RefValue{Int},
+                               row_count::Base.RefValue{Int}, parent_segment_id::Int,
+                               a::SVector{3, Float64}, b::SVector{3, Float64},
+                               diameter_cm::Float64, label::AbstractString;
+                               max_ld_ratio::Float64=0.0,
+                               chunk_rows::Int=1_000_000,
+                               progress_prefix::AbstractString="")
+    length_cm = norm(b - a)
+    pieces = 1
+    if max_ld_ratio > 0.0 && diameter_cm > 0.0 && length_cm > 0.0
+        pieces = max(1, Int(ceil((length_cm / diameter_cm) / max_ld_ratio)))
+    end
+    parent = parent_segment_id
+    last_id = parent_segment_id
+    prev = a
+    for k in 1:pieces
+        t = k / pieces
+        point = (1.0 - t) * a + t * b
+        next_segment_id[] += 1
+        sid = next_segment_id[]
+        _write_csv_segment_row(io, branch, sid, parent, prev, point, diameter_cm, label)
+        row_count[] += 1
+        if chunk_rows > 0 && row_count[] % chunk_rows == 0
+            flush(io)
+            !isempty(progress_prefix) &&
+                println("$(progress_prefix) rows=$(row_count[]) last_segment_id=$(sid)")
+            flush(stdout)
+        end
+        parent = sid
+        last_id = sid
+        prev = point
+    end
+    return last_id
+end
+
+function _write_streamed_generated_chunks!(io, branch::String, tree::GrowthTree, plan,
+                                           original_to_output_last::Vector{Int},
+                                           next_segment_id::Base.RefValue{Int},
+                                           row_count::Base.RefValue{Int};
+                                           target_diameter_cm::Float64,
+                                           gamma::Float64=3.0,
+                                           proximal_gamma::Float64=gamma,
+                                           transition_diameter_cm::Float64=Inf,
+                                           branch_half_angle::Float64=0.4,
+                                           ld_ratio::Float64=12.0,
+                                           max_ld_ratio::Float64=0.0,
+                                           clip_below_diameter_cm::Float64=0.0,
+                                           skip_xcat::Bool=false,
+                                           domain::Union{Nothing, VoxelShellDomain}=nothing,
+                                           chunk_rows::Int=1_000_000,
+                                           progress_prefix::AbstractString="")
+    rng = Random.MersenneTwister(hash(tree.name))
+    written_generated = 0
+    written_rows_before = row_count[]
+    for tip_v in plan.terminals
+        seg = tree.incoming_segment[tip_v]
+        seg == 0 && continue
+        skip_xcat && tree.is_xcat[seg] && continue
+        d_cm = get(plan.terminal_parent_diameter_cm, tip_v, tree.segment_diameter_cm[seg])
+        if d_cm <= target_diameter_cm
+            continue
+        end
+        pv = tree.parent_vertex[tip_v]
+        dir = tree.vertices[tip_v] - tree.vertices[pv]
+        len = norm(dir)
+        len < 1e-12 && continue
+        chunk = _build_streamed_subdivision_chunk(tree.vertices[tip_v], dir / len, d_cm;
+            target_diameter_cm=target_diameter_cm,
+            gamma=gamma,
+            branch_half_angle=branch_half_angle,
+            ld_ratio=ld_ratio,
+            clip_below_diameter_cm=clip_below_diameter_cm,
+            domain=domain,
+            rng=rng)
+        local_to_output_last = zeros(Int, length(chunk.positions))
+        local_to_output_last[1] = original_to_output_last[seg]
+        for node in 2:length(chunk.positions)
+            parent_node = chunk.parent[node]
+            parent_output = local_to_output_last[parent_node]
+            leaves = chunk.counts[node]
+            diameter_cm = murray_diameter_from_terminals(leaves, target_diameter_cm;
+                gamma=gamma,
+                proximal_gamma=proximal_gamma,
+                transition_diameter_cm=transition_diameter_cm)
+            last_id = _write_segment_chain!(io, branch, next_segment_id, row_count,
+                parent_output, chunk.positions[parent_node], chunk.positions[node],
+                diameter_cm, "subdivided";
+                max_ld_ratio=max_ld_ratio,
+                chunk_rows=chunk_rows,
+                progress_prefix=progress_prefix)
+            local_to_output_last[node] = last_id
+            written_generated += 1
+        end
+    end
+    expected = plan.generated_segments
+    if written_generated != expected
+        @warn "streamed subdivision generated segment count mismatch" tree=tree.name written_generated expected
+    end
+    return (logical_generated_segments=written_generated,
+            physical_generated_rows=row_count[] - written_rows_before)
+end
+
+"""
+    write_streamed_subdivided_arterial_csv(path, branch, compact_tree, source_trees, source_segment_offsets, plans; ...)
+
+Write a flow-ready arterial CSV for very large post-growth subdivisions without
+materializing the subdivided tree. `compact_tree` is the merged tree after
+`prepare_streamed_terminal_subdivision!` updated each source tree's final
+Murray counts/diameters. `source_segment_offsets` map each source tree's local
+segment ids into the compact merged tree.
+"""
+function write_streamed_subdivided_arterial_csv(path::AbstractString, branch::String,
+                                                compact_tree::GrowthTree,
+                                                source_trees::AbstractVector{GrowthTree},
+                                                source_segment_offsets::AbstractVector{Int},
+                                                plans::AbstractVector;
+                                                target_diameter_cm::Float64,
+                                                gamma::Float64=3.0,
+                                                proximal_gamma::Float64=gamma,
+                                                transition_diameter_cm::Float64=Inf,
+                                                branch_half_angle::Float64=0.4,
+                                                ld_ratio::Float64=12.0,
+                                                max_ld_ratio::Float64=0.0,
+                                                clip_below_diameter_cm::Float64=0.0,
+                                                skip_xcat::Bool=false,
+                                                domain::Union{Nothing, VoxelShellDomain}=nothing,
+                                                include_fixed_arteries::Bool=true,
+                                                include_grown::Bool=true,
+                                                chunk_rows::Int=1_000_000)
+    length(source_trees) == length(source_segment_offsets) == length(plans) ||
+        error("source_trees, source_segment_offsets, and plans must have equal length")
+
+    parent_ids = _segment_parent_ids(compact_tree)
+    original_to_output_last = zeros(Int, length(compact_tree.segment_start))
+    next_segment_id = Ref(0)
+    row_count = Ref(0)
+    logical_generated = 0
+    physical_generated_rows = 0
+
+    open(path, "w") do io
+        println(io, "branch,segment_id,parent_segment_id,x1_cm,y1_cm,z1_cm,x2_cm,y2_cm,z2_cm,xmid_cm,ymid_cm,zmid_cm,length_mm,diameter_um,label")
+        for s in eachindex(compact_tree.segment_start)
+            _is_arterial_segment(compact_tree, s;
+                include_fixed_arteries=include_fixed_arteries,
+                include_grown=include_grown) || continue
+            parent = parent_ids[s]
+            if parent > 0 && !_is_arterial_segment(compact_tree, parent;
+                    include_fixed_arteries=include_fixed_arteries,
+                    include_grown=include_grown)
+                parent = 0
+            end
+            parent_output = parent > 0 ? original_to_output_last[parent] : 0
+            a = compact_tree.vertices[compact_tree.segment_start[s]]
+            b = compact_tree.vertices[compact_tree.segment_end[s]]
+            original_to_output_last[s] = _write_segment_chain!(io, branch, next_segment_id,
+                row_count, parent_output, a, b, compact_tree.segment_diameter_cm[s],
+                compact_tree.segment_label[s];
+                max_ld_ratio=max_ld_ratio,
+                chunk_rows=chunk_rows,
+                progress_prefix="[stream-export compact]")
+        end
+
+        for (tree, offset, plan) in zip(source_trees, source_segment_offsets, plans)
+            local_original_to_output_last = zeros(Int, length(tree.segment_start))
+            for s in eachindex(tree.segment_start)
+                global_s = offset + s
+                global_s <= length(original_to_output_last) || continue
+                local_original_to_output_last[s] = original_to_output_last[global_s]
+            end
+            stats = _write_streamed_generated_chunks!(io, branch, tree, plan,
+                local_original_to_output_last, next_segment_id, row_count;
+                target_diameter_cm=target_diameter_cm,
+                gamma=gamma,
+                proximal_gamma=proximal_gamma,
+                transition_diameter_cm=transition_diameter_cm,
+                branch_half_angle=branch_half_angle,
+                ld_ratio=ld_ratio,
+                max_ld_ratio=max_ld_ratio,
+                clip_below_diameter_cm=clip_below_diameter_cm,
+                skip_xcat=skip_xcat,
+                domain=domain,
+                chunk_rows=chunk_rows,
+                progress_prefix="[stream-export $(tree.name)]")
+            logical_generated += stats.logical_generated_segments
+            physical_generated_rows += stats.physical_generated_rows
+            flush(io)
+            println("[stream-export] $(tree.name): logical_generated=$(stats.logical_generated_segments) physical_rows=$(stats.physical_generated_rows)")
+            flush(stdout)
+        end
+    end
+
+    println("[stream-export] wrote $(row_count[]) arterial rows to $(path) ($(logical_generated) generated logical subdivision segments, $(physical_generated_rows) generated physical rows after L/D splitting)")
+    flush(stdout)
+    return (
+        path=path,
+        rows=row_count[],
+        max_segment_id=next_segment_id[],
+        logical_generated_segments=logical_generated,
+        physical_generated_rows=physical_generated_rows,
+    )
+end
+
 function write_flow_topology_audit_csv(path::AbstractString, branch::String, tree::GrowthTree;
                                        arterial_only::Bool=true,
                                        min_diameter_um::Float64=0.0,

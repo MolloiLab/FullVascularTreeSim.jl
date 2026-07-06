@@ -121,6 +121,8 @@ export voxelize_trees,
 # ── I/O & Visualization ──
 export write_growth_csv,
        write_arterial_growth_csv,
+       prepare_streamed_terminal_subdivision!,
+       write_streamed_subdivided_arterial_csv,
        write_flow_topology_audit_csv,
        write_terminal_path_audit_csv,
        write_root_territory_audit_csv,

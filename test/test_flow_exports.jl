@@ -164,6 +164,46 @@ end
     @test length(defaulted.vertices) > n_vertices
 end
 
+@testset "Streamed subdivision arterial CSV is flow-ready" begin
+    tree = growth_tree_from_seed("StreamUnit", SVector(0.0, 0.0, 0.0);
+        terminal_diameter_cm=0.02)
+    @test VascularTreeSim._add_branch_path!(tree, tree.root_vertex,
+        [SVector(0.1, 0.0, 0.0)];
+        max_segment_length_cm=0.1)
+
+    plan = prepare_streamed_terminal_subdivision!(tree;
+        target_diameter_cm=0.01,
+        skip_xcat=false)
+    @test plan.generated_segments == 6
+    @test plan.leaf_terminals == 4
+
+    outdir = mktempdir()
+    csv = joinpath(outdir, "streamed_arterial.csv")
+    stats = write_streamed_subdivided_arterial_csv(csv, "StreamUnit", tree,
+        [tree], [0], [plan];
+        target_diameter_cm=0.01,
+        max_ld_ratio=25.0,
+        skip_xcat=false,
+        chunk_rows=0)
+    rows = split(chomp(read(csv, String)), '\n')
+    @test stats.rows == length(rows) - 1
+    @test stats.logical_generated_segments == 6
+    @test occursin("subdivided", read(csv, String))
+
+    ids = Int[]
+    parents = Int[]
+    diameters = Float64[]
+    for row in rows[2:end]
+        cells = split(row, ',')
+        push!(ids, parse(Int, cells[2]))
+        push!(parents, parse(Int, cells[3]))
+        push!(diameters, parse(Float64, cells[14]))
+    end
+    @test ids == collect(1:length(ids))
+    @test all(parent == 0 || parent < id for (parent, id) in zip(parents, ids))
+    @test minimum(diameters) ≈ 100.0 atol=1e-6
+end
+
 @testset "Hydraulic growth guards" begin
     spacing = SVector(0.1, 0.1, 0.1)
     mask = trues(30, 3, 3)
