@@ -1026,9 +1026,28 @@ end
         routing_graph=build_domain_graph(voxel_mask_points(offset_domain), offset_domain; k=26),
         target_diameter_cm=0.05)
     @test coincident_chunk.counts[1] == 2
+    @test coincident_chunk.local_demand_outlets == 1
     @test coincident_chunk.displaced_demand_endpoints == 1
     @test coincident_chunk.max_demand_endpoint_offset_cm >= 0.05 * (1.0 - 1e-12)
     @test maximum(length, coincident_chunk.children) <= 2
+
+    coincident_group_targets = [
+        0.5 1.5 1.5
+        2.5 0.5 0.5
+        2.5 1.5 1.5
+        2.5 2.5 2.5
+    ]
+    coincident_group_chunk =
+        VascularTreeSim._build_demand_conditioned_subdivision_chunk(
+            offset_origin, coincident_group_targets, 1:4;
+            domain=offset_domain,
+            routing_graph=build_domain_graph(
+                voxel_mask_points(offset_domain), offset_domain; k=26),
+            target_diameter_cm=0.05)
+    @test coincident_group_chunk.counts[1] == 4
+    @test coincident_group_chunk.local_demand_outlets >= 1
+    @test coincident_group_chunk.displaced_demand_endpoints >= 1
+    @test maximum(length, coincident_group_chunk.children) <= 2
 end
 
 @testset "Hydraulic growth guards" begin

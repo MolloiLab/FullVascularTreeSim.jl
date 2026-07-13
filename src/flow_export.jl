@@ -993,6 +993,7 @@ function _build_demand_conditioned_subdivision_chunk(
     displaced_demand_endpoints = Ref(0)
     weighted_junction_routes = Ref(0)
     minimum_spacing_junction_routes = Ref(0)
+    local_demand_outlets = Ref(0)
     max_collision_offset_cm = Ref(0.0)
     max_demand_endpoint_offset_cm = Ref(0.0)
     workspace_ref = routing_workspace_ref === nothing ? Ref{Any}(nothing) :
@@ -1053,7 +1054,20 @@ function _build_demand_conditioned_subdivision_chunk(
             return
         end
 
-        child_groups = _split_demand_group(target_points_cm, indices)
+        coincident_targets = Int[target for target in indices
+            if norm(_demand_target_point(target_points_cm, target) -
+                    positions[node]) <= DEGENERATE_SEGMENT_LENGTH_CM]
+        length(coincident_targets) <= 1 ||
+            error("Demand quadrature contains multiple points at one branchpoint")
+        child_groups = if isempty(coincident_targets)
+            _split_demand_group(target_points_cm, indices)
+        else
+            local_target = only(coincident_targets)
+            remaining_targets = Int[target for target in indices
+                if target != local_target]
+            local_demand_outlets[] += 1
+            (Int[local_target], remaining_targets)
+        end
         child_paths = Vector{SVector{3, Float64}}[]
         child_fallbacks = Bool[]
         child_graph_routes = Bool[]
@@ -1235,6 +1249,7 @@ function _build_demand_conditioned_subdivision_chunk(
         displaced_demand_endpoints=displaced_demand_endpoints[],
         weighted_junction_routes=weighted_junction_routes[],
         minimum_spacing_junction_routes=minimum_spacing_junction_routes[],
+        local_demand_outlets=local_demand_outlets[],
         max_collision_offset_cm=max_collision_offset_cm[],
         max_demand_endpoint_offset_cm=max_demand_endpoint_offset_cm[],
     )
@@ -1261,6 +1276,7 @@ function _demand_conditioned_subdivision_plan(tree::GrowthTree;
     displaced_demand_endpoints = 0
     weighted_junction_routes = 0
     minimum_spacing_junction_routes = 0
+    local_demand_outlets = 0
     max_collision_offset_cm = 0.0
     max_demand_endpoint_offset_cm = 0.0
     routing_workspace_ref = Ref{Any}(nothing)
@@ -1289,6 +1305,7 @@ function _demand_conditioned_subdivision_plan(tree::GrowthTree;
         weighted_junction_routes += chunk.weighted_junction_routes
         minimum_spacing_junction_routes +=
             chunk.minimum_spacing_junction_routes
+        local_demand_outlets += chunk.local_demand_outlets
         max_collision_offset_cm = max(max_collision_offset_cm,
             chunk.max_collision_offset_cm)
         max_demand_endpoint_offset_cm = max(max_demand_endpoint_offset_cm,
@@ -1312,6 +1329,7 @@ function _demand_conditioned_subdivision_plan(tree::GrowthTree;
         displaced_demand_endpoints=displaced_demand_endpoints,
         weighted_junction_routes=weighted_junction_routes,
         minimum_spacing_junction_routes=minimum_spacing_junction_routes,
+        local_demand_outlets=local_demand_outlets,
         max_collision_offset_cm=max_collision_offset_cm,
         max_demand_endpoint_offset_cm=max_demand_endpoint_offset_cm,
         target_points_cm=target_points_cm,
@@ -1533,6 +1551,7 @@ function _streamed_subdivision_plan(tree::GrowthTree;
         displaced_demand_endpoints=0,
         weighted_junction_routes=0,
         minimum_spacing_junction_routes=0,
+        local_demand_outlets=0,
         max_collision_offset_cm=0.0,
         max_demand_endpoint_offset_cm=0.0,
     )
@@ -1626,6 +1645,7 @@ function prepare_streamed_terminal_subdivision!(tree::GrowthTree;
         displaced_demand_endpoints=0,
         weighted_junction_routes=0,
         minimum_spacing_junction_routes=0,
+        local_demand_outlets=0,
         max_collision_offset_cm=0.0,
         max_demand_endpoint_offset_cm=0.0,
     )
@@ -1650,7 +1670,7 @@ function prepare_streamed_terminal_subdivision!(tree::GrowthTree;
         gamma=gamma,
         proximal_gamma=proximal_gamma,
         transition_diameter_cm=transition_diameter_cm)
-    println("[stream-subdivide-plan] $(tree.name): mode=$(plan.mode) $(length(plan.terminals)) terminals -> $(plan.leaf_terminals) leaves, $(plan.generated_segments) generated segments ($(plan.steered_branches) boundary-steered, $(plan.shortened_branches) boundary-shortened, $(plan.clipped_branches) unplaceable, $(plan.legal_target_fallbacks) centroid-nearest legal-target fallbacks, $(plan.graph_routed_groups) graph-routed groups, $(plan.graph_waypoint_segments) graph waypoint segments, $(plan.weighted_junction_routes) Murray-weighted junctions, $(plan.minimum_spacing_junction_routes) minimum-spacing junctions, $(plan.collision_offset_routes) subvoxel collision offsets, $(plan.displaced_demand_endpoints) displaced demand endpoints, max offset $(round(plan.max_collision_offset_cm * 10; digits=4)) mm)")
+    println("[stream-subdivide-plan] $(tree.name): mode=$(plan.mode) $(length(plan.terminals)) terminals -> $(plan.leaf_terminals) leaves, $(plan.generated_segments) generated segments ($(plan.steered_branches) boundary-steered, $(plan.shortened_branches) boundary-shortened, $(plan.clipped_branches) unplaceable, $(plan.legal_target_fallbacks) centroid-nearest legal-target fallbacks, $(plan.graph_routed_groups) graph-routed groups, $(plan.graph_waypoint_segments) graph waypoint segments, $(plan.local_demand_outlets) co-located demand outlets, $(plan.weighted_junction_routes) Murray-weighted junctions, $(plan.minimum_spacing_junction_routes) minimum-spacing junctions, $(plan.collision_offset_routes) subvoxel collision offsets, $(plan.displaced_demand_endpoints) displaced demand endpoints, max offset $(round(plan.max_collision_offset_cm * 10; digits=4)) mm)")
     flush(stdout)
     return plan
 end
