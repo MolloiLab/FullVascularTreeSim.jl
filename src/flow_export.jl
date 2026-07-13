@@ -222,73 +222,667 @@ function _stream_subdivision_terminals(tree::GrowthTree; skip_xcat::Bool=false)
     return terminals
 end
 
+function _assign_targets_to_terminals(tree::GrowthTree, terminals::Vector{Int},
+                                      target_points_cm::Matrix{Float64})
+    isempty(terminals) && error("Demand-conditioned subdivision has no routed terminals")
+    size(target_points_cm, 1) >= length(terminals) ||
+        error("Demand-conditioned subdivision needs at least one target per routed terminal")
+    terminal_points = [tree.vertices[terminal] for terminal in terminals]
+    terminal_matrix = Matrix{Float64}(undef, length(terminals), 3)
+    for index in eachindex(terminals)
+        terminal_matrix[index, 1] = terminal_points[index][1]
+        terminal_matrix[index, 2] = terminal_points[index][2]
+        terminal_matrix[index, 3] = terminal_points[index][3]
+    end
+    pad = 1.0e-9
+    lo = ntuple(axis -> minimum(@view terminal_matrix[:, axis]) - pad, 3)
+    hi = ntuple(axis -> maximum(@view terminal_matrix[:, axis]) + pad, 3)
+    grid = _build_point_grid(terminal_matrix, lo, hi; max_extent_divisor=0.0)
+    owners = Vector{Int32}(undef, size(target_points_cm, 1))
+    Threads.@threads for target in axes(target_points_cm, 1)
+        point = SVector(target_points_cm[target, 1],
+                        target_points_cm[target, 2],
+                        target_points_cm[target, 3])
+        owner, _ = _exact_nearest_point_index(terminal_points, grid, point)
+        owner > 0 || error("Could not assign demand target $(target) to a routed terminal")
+        owners[target] = Int32(owner)
+    end
+    counts = zeros(Int, length(terminals))
+    for owner in owners
+        counts[Int(owner)] += 1
+    end
+    empty_terminals = findall(==(0), counts)
+    isempty(empty_terminals) ||
+        error("Demand-conditioned subdivision left $(length(empty_terminals)) routed terminal(s) without target demand; first terminal positions: $(first(empty_terminals, min(10, length(empty_terminals))))")
+    offsets = zeros(Int, length(terminals) + 1)
+    for terminal in eachindex(terminals)
+        offsets[terminal + 1] = offsets[terminal] + counts[terminal]
+    end
+    cursor = copy(offsets[1:end-1])
+    target_order = Vector{Int32}(undef, length(owners))
+    for target in eachindex(owners)
+        owner = Int(owners[target])
+        cursor[owner] += 1
+        target_order[cursor[owner]] = Int32(target)
+    end
+    println("[demand-subdivide] assigned $(length(owners)) targets to $(length(terminals)) terminals; group_range=$(minimum(counts)):$(maximum(counts))")
+    flush(stdout)
+    return target_order, offsets, counts
+end
+
+function _demand_group_position(target_points_cm::Matrix{Float64},
+                                target_indices::Vector{Int})
+    position = SVector(0.0, 0.0, 0.0)
+    for target in target_indices
+        position += SVector(target_points_cm[target, 1],
+                            target_points_cm[target, 2],
+                            target_points_cm[target, 3])
+    end
+    return position / length(target_indices)
+end
+
+_demand_target_point(target_points_cm::Matrix{Float64}, target::Int) =
+    SVector(target_points_cm[target, 1],
+            target_points_cm[target, 2],
+            target_points_cm[target, 3])
+
+function _demand_target_candidates(target_points_cm::Matrix{Float64},
+                                   target_indices::Vector{Int},
+                                   centroid::SVector{3, Float64})
+    return sort(copy(target_indices);
+        by=target -> (sum(abs2, _demand_target_point(target_points_cm, target) - centroid),
+                      target))
+end
+
+function _visible_demand_graph_indices(graph::DomainGraph, domain::VoxelShellDomain,
+                                       point::SVector{3, Float64})
+    point_ids = graph.voxel_index_map
+    point_ids === nothing &&
+        error("Demand graph routing requires the complete voxel-center route graph")
+    size(point_ids) == size(domain.mask) ||
+        error("Demand route graph and route domain dimensions differ")
+    ci, cj, ck = _point_to_voxel_index(
+        domain.origin_cm, domain.spacing_cm, size(domain.mask), point)
+    candidates = Tuple{Float64, Int}[]
+    for dk in -2:2, dj in -2:2, di in -2:2
+        i, j, k = ci + di, cj + dj, ck + dk
+        (1 <= i <= size(point_ids, 1) &&
+         1 <= j <= size(point_ids, 2) &&
+         1 <= k <= size(point_ids, 3)) || continue
+        graph_index = Int(point_ids[i, j, k])
+        graph_index > 0 || continue
+        graph_point = graph.points[graph_index]
+        _segment_stays_in_domain(domain, point, graph_point) || continue
+        push!(candidates, (norm(graph_point - point), graph_index))
+    end
+    sort!(candidates; by=value -> (value[1], value[2]))
+    unique_indices = Int[]
+    for (_, graph_index) in candidates
+        graph_index in unique_indices || push!(unique_indices, graph_index)
+        length(unique_indices) >= 16 && break
+    end
+    return unique_indices
+end
+
+function _demand_graph_component_at_point(graph::DomainGraph,
+                                          domain::VoxelShellDomain,
+                                          point::SVector{3, Float64})
+    point_ids = graph.voxel_index_map
+    point_ids === nothing && return Int32(0)
+    i, j, k = _point_to_voxel_index(
+        domain.origin_cm, domain.spacing_cm, size(domain.mask), point)
+    graph_index = Int(point_ids[i, j, k])
+    graph_index > 0 || return Int32(0)
+    labels = _ensure_graph_component_labels!(graph)
+    return labels[graph_index]
+end
+
+function _exact_demand_graph_index(graph::DomainGraph, domain::VoxelShellDomain,
+                                   point::SVector{3, Float64})
+    point_ids = graph.voxel_index_map
+    point_ids === nothing && return 0
+    i, j, k = _point_to_voxel_index(
+        domain.origin_cm, domain.spacing_cm, size(domain.mask), point)
+    graph_index = Int(point_ids[i, j, k])
+    graph_index > 0 && graph.points[graph_index] == point ? graph_index : 0
+end
+
+_demand_position_forbidden(forbidden_positions, point) =
+    forbidden_positions === nothing ? false :
+    forbidden_positions isa AbstractDict ? haskey(forbidden_positions, point) :
+    point in forbidden_positions
+
+function _demand_route_workspace!(workspace_ref, graph::DomainGraph)
+    workspace_ref[] === nothing &&
+        (workspace_ref[] = RouteWorkspace(length(graph.points)))
+    return workspace_ref[]::RouteWorkspace
+end
+
+function _demand_graph_polyline(origin::SVector{3, Float64},
+                                target::SVector{3, Float64},
+                                domain::VoxelShellDomain,
+                                graph::DomainGraph,
+                                workspace_ref;
+                                forbidden_graph_nodes::Union{Nothing, AbstractSet{Int}}=nothing)
+    sources = _visible_demand_graph_indices(graph, domain, origin)
+    goals = _visible_demand_graph_indices(graph, domain, target)
+    isempty(sources) && return nothing
+    isempty(goals) && return nothing
+    workspace = _demand_route_workspace!(workspace_ref, graph)
+    labels = _ensure_graph_component_labels!(graph)
+    for source in sources, goal in goals
+        if forbidden_graph_nodes !== nothing
+            source in forbidden_graph_nodes &&
+                norm(graph.points[source] - origin) > DEGENERATE_SEGMENT_LENGTH_CM &&
+                continue
+            goal in forbidden_graph_nodes && continue
+        end
+        labels[source] == labels[goal] || continue
+        graph_path = _shortest_path_astar!(workspace, graph, source, goal;
+            turn_penalty=0.0,
+            forbidden_nodes=forbidden_graph_nodes)
+        isempty(graph_path) && continue
+        polyline = SVector{3, Float64}[origin]
+        append!(polyline, (graph.points[index] for index in graph_path))
+        push!(polyline, target)
+        polyline = _dedupe_path(polyline)
+        all(_segment_stays_in_domain(domain, polyline[index - 1], polyline[index])
+            for index in 2:length(polyline)) || continue
+        return polyline[2:end]
+    end
+    return nothing
+end
+
+function _offset_demand_collision_path(
+        origin::SVector{3, Float64},
+        base_path::Vector{SVector{3, Float64}},
+        domain::VoxelShellDomain,
+        forbidden_positions,
+        clearance_cm::Float64)
+    isempty(base_path) && return nothing
+    clearance_cm > 0.0 || return nothing
+    existing = forbidden_positions === nothing ? SVector{3, Float64}[] :
+        SVector{3, Float64}[point for point in
+            (forbidden_positions isa AbstractDict ? keys(forbidden_positions) :
+             forbidden_positions)]
+    target = last(base_path)
+    shift_target = _demand_position_forbidden(forbidden_positions, target)
+    chord = target - origin
+    direction = norm(chord) > DEGENERATE_SEGMENT_LENGTH_CM ?
+        chord / norm(chord) : SVector(1.0, 0.0, 0.0)
+    u, v = _perp_pair(direction)
+    max_offset_cm = 0.25 * minimum(domain.spacing_cm)
+    max_ring = min(8, floor(Int, max_offset_cm / clearance_cm))
+    max_ring >= 1 || return nothing
+
+    for ring in 1:max_ring, angle_index in 0:15
+        theta = 2π * angle_index / 16
+        offset = ring * clearance_cm * (cos(theta) * u + sin(theta) * v)
+        candidate = copy(base_path)
+        for index in eachindex(candidate)
+            if index < length(candidate) || shift_target
+                candidate[index] += offset
+            end
+        end
+        full_path = SVector{3, Float64}[origin]
+        append!(full_path, candidate)
+        all(norm(full_path[index] - full_path[index - 1]) >
+                DEGENERATE_SEGMENT_LENGTH_CM for index in 2:length(full_path)) ||
+            continue
+        all(_segment_stays_in_domain(domain, full_path[index - 1], full_path[index])
+            for index in 2:length(full_path)) || continue
+        all(norm(point - existing_point) >= clearance_cm * (1.0 - 1.0e-9)
+            for point in candidate, existing_point in existing
+            if norm(existing_point - origin) > DEGENERATE_SEGMENT_LENGTH_CM) ||
+            continue
+        all(_distance_point_segment_cm(existing_point,
+                full_path[index - 1], full_path[index]) >=
+                clearance_cm * (1.0 - 1.0e-9)
+            for index in 2:length(full_path), existing_point in existing
+            if norm(existing_point - origin) > DEGENERATE_SEGMENT_LENGTH_CM) ||
+            continue
+        return candidate, norm(offset), shift_target ? norm(offset) : 0.0
+    end
+    return nothing
+end
+
+function _legal_demand_group_path(domain, origin::SVector{3, Float64},
+                                  target_points_cm::Matrix{Float64},
+                                  target_indices::Vector{Int},
+                                  centroid::SVector{3, Float64};
+                                  routing_graph::Union{Nothing, DomainGraph}=nothing,
+                                  routing_workspace_ref=nothing,
+                                  forbidden_positions=nothing,
+                                  forbidden_graph_nodes::Union{Nothing, AbstractSet{Int}}=nothing,
+                                  collision_clearance_cm::Float64=0.0)
+    centroid_component_compatible = true
+    if routing_graph !== nothing && domain !== nothing
+        target_component = _demand_graph_component_at_point(
+            routing_graph, domain,
+            _demand_target_point(target_points_cm, first(target_indices)))
+        centroid_component = _demand_graph_component_at_point(
+            routing_graph, domain, centroid)
+        centroid_component_compatible = target_component > 0 &&
+            centroid_component == target_component
+    end
+    if !_demand_position_forbidden(forbidden_positions, centroid) &&
+            norm(centroid - origin) > DEGENERATE_SEGMENT_LENGTH_CM &&
+            centroid_component_compatible &&
+            (domain === nothing || _segment_stays_in_domain(domain, origin, centroid))
+        return SVector{3, Float64}[centroid], false, false, 0.0, 0.0
+    end
+    candidates = _demand_target_candidates(target_points_cm, target_indices, centroid)
+    for target in candidates
+        point = _demand_target_point(target_points_cm, target)
+        _demand_position_forbidden(forbidden_positions, point) && continue
+        norm(point - origin) > DEGENERATE_SEGMENT_LENGTH_CM || continue
+        (domain === nothing || _segment_stays_in_domain(domain, origin, point)) &&
+            return SVector{3, Float64}[point], true, false, 0.0, 0.0
+    end
+    domain === nothing &&
+        error("Demand-conditioned subdivision cannot connect a nondegenerate target group")
+    routing_graph === nothing &&
+        error("Demand-conditioned subdivision needs the route graph to bend around a nonconvex domain boundary")
+    workspace_ref = routing_workspace_ref === nothing ? Ref{Any}(nothing) :
+        routing_workspace_ref
+    for target in candidates
+        point = _demand_target_point(target_points_cm, target)
+        _demand_position_forbidden(forbidden_positions, point) && continue
+        norm(point - origin) > DEGENERATE_SEGMENT_LENGTH_CM || continue
+        path = _demand_graph_polyline(
+            origin, point, domain, routing_graph, workspace_ref;
+            forbidden_graph_nodes=forbidden_graph_nodes)
+        path === nothing || return path, true, true, 0.0, 0.0
+    end
+    for target in candidates
+        point = _demand_target_point(target_points_cm, target)
+        norm(point - origin) > DEGENERATE_SEGMENT_LENGTH_CM || continue
+        base_path = _demand_graph_polyline(
+            origin, point, domain, routing_graph, workspace_ref)
+        base_path === nothing && continue
+        offset_result = _offset_demand_collision_path(
+            origin, base_path, domain, forbidden_positions,
+            collision_clearance_cm)
+        offset_result === nothing && continue
+        path, offset_cm, terminal_offset_cm = offset_result
+        return path, true, true, offset_cm, terminal_offset_cm
+    end
+    error("Demand-conditioned subdivision found no in-domain graph route to a target group")
+end
+
+function _build_demand_conditioned_subdivision_chunk(
+        origin::SVector{3, Float64},
+        target_points_cm::Matrix{Float64},
+        target_indices_input;
+        domain::Union{Nothing, VoxelShellDomain}=nothing,
+        routing_graph::Union{Nothing, DomainGraph}=nothing,
+        routing_workspace_ref=nothing,
+        target_diameter_cm::Float64=8.0e-4,
+        gamma::Float64=3.0)
+    target_indices = Int[target for target in target_indices_input]
+    isempty(target_indices) && error("Demand-conditioned subdivision group is empty")
+    positions = SVector{3, Float64}[origin]
+    parent = Int[0]
+    children = Vector{Int}[Int[]]
+    creation_diameter = Float64[0.0]
+    position_nodes = Dict{SVector{3, Float64}, Int}(origin => 1)
+    forbidden_graph_nodes = Set{Int}()
+    if routing_graph !== nothing && domain !== nothing
+        root_graph_index = _exact_demand_graph_index(routing_graph, domain, origin)
+        root_graph_index > 0 && push!(forbidden_graph_nodes, root_graph_index)
+    end
+    legal_target_fallbacks = Ref(0)
+    graph_routed_groups = Ref(0)
+    collision_offset_routes = Ref(0)
+    displaced_demand_endpoints = Ref(0)
+    max_collision_offset_cm = Ref(0.0)
+    max_demand_endpoint_offset_cm = Ref(0.0)
+    collision_clearance_cm = target_diameter_cm *
+        length(target_indices)^(1.0 / gamma)
+    workspace_ref = routing_workspace_ref === nothing ? Ref{Any}(nothing) :
+        routing_workspace_ref
+
+    function append_path!(node::Int, path::Vector{SVector{3, Float64}})
+        current = node
+        for point in path
+            norm(point - positions[current]) <= DEGENERATE_SEGMENT_LENGTH_CM && continue
+            haskey(position_nodes, point) &&
+                error("Demand-conditioned child routes reuse an existing centerline point")
+            domain !== nothing &&
+                !_segment_stays_in_domain(domain, positions[current], point) &&
+                error("Demand-conditioned routed waypoint edge leaves the route domain")
+            push!(positions, point)
+            child = length(positions)
+            push!(parent, current)
+            push!(children, Int[])
+            push!(creation_diameter, 0.0)
+            push!(children[current], child)
+            position_nodes[point] = child
+            if routing_graph !== nothing && domain !== nothing
+                graph_index = _exact_demand_graph_index(routing_graph, domain, point)
+                graph_index > 0 && push!(forbidden_graph_nodes, graph_index)
+            end
+            current = child
+        end
+        return current
+    end
+
+    function append_group!(node::Int, indices::Vector{Int})
+        if length(indices) == 1
+            target = indices[1]
+            point = _demand_target_point(target_points_cm, target)
+            norm(point - positions[node]) <= DEGENERATE_SEGMENT_LENGTH_CM && return
+            path, used_fallback, used_graph, offset_cm, endpoint_offset_cm =
+                _legal_demand_group_path(
+                domain, positions[node], target_points_cm, indices, point;
+                routing_graph=routing_graph,
+                routing_workspace_ref=workspace_ref,
+                forbidden_positions=position_nodes,
+                forbidden_graph_nodes=forbidden_graph_nodes,
+                collision_clearance_cm=collision_clearance_cm)
+            used_fallback && (legal_target_fallbacks[] += 1)
+            used_graph && (graph_routed_groups[] += 1)
+            offset_cm > 0.0 && (collision_offset_routes[] += 1)
+            endpoint_offset_cm > 0.0 && (displaced_demand_endpoints[] += 1)
+            max_collision_offset_cm[] = max(max_collision_offset_cm[], offset_cm)
+            max_demand_endpoint_offset_cm[] =
+                max(max_demand_endpoint_offset_cm[], endpoint_offset_cm)
+            append_path!(node, path)
+            return
+        end
+
+        ranges = ntuple(axis -> begin
+            values = (target_points_cm[target, axis] for target in indices)
+            maximum(values) - minimum(target_points_cm[target, axis] for target in indices)
+        end, 3)
+        split_axis = argmax(SVector(ranges))
+        sort!(indices; by=target -> (target_points_cm[target, split_axis], target))
+        middle = length(indices) ÷ 2
+        child_groups = (copy(indices[1:middle]), copy(indices[(middle + 1):end]))
+        child_paths = Vector{SVector{3, Float64}}[]
+        child_fallbacks = Bool[]
+        child_graph_routes = Bool[]
+        child_collision_offsets = Float64[]
+        child_endpoint_offsets = Float64[]
+        planning_forbidden_positions = Set{SVector{3, Float64}}(keys(position_nodes))
+        planning_forbidden_graph_nodes = copy(forbidden_graph_nodes)
+        for (child_number, child_indices) in enumerate(child_groups)
+            centroid = _demand_group_position(target_points_cm, child_indices)
+            path, used_fallback, used_graph, offset_cm, endpoint_offset_cm =
+                _legal_demand_group_path(
+                domain, positions[node], target_points_cm, child_indices, centroid;
+                routing_graph=routing_graph,
+                routing_workspace_ref=workspace_ref,
+                forbidden_positions=planning_forbidden_positions,
+                forbidden_graph_nodes=planning_forbidden_graph_nodes,
+                collision_clearance_cm=collision_clearance_cm)
+            isempty(path) && error("Demand-conditioned child path is empty")
+            push!(child_paths, path)
+            push!(child_fallbacks, used_fallback)
+            push!(child_graph_routes, used_graph)
+            push!(child_collision_offsets, offset_cm)
+            push!(child_endpoint_offsets, endpoint_offset_cm)
+            for (path_index, point) in enumerate(path)
+                graph_index = routing_graph === nothing || domain === nothing ? 0 :
+                    _exact_demand_graph_index(routing_graph, domain, point)
+                shared_graph_source = child_number == 1 && used_graph &&
+                    path_index == 1 && graph_index > 0
+                if !shared_graph_source
+                    push!(planning_forbidden_positions, point)
+                    graph_index > 0 && push!(planning_forbidden_graph_nodes, graph_index)
+                end
+            end
+        end
+
+        common_prefix = 0
+        while common_prefix < min(length(child_paths[1]), length(child_paths[2])) &&
+                norm(child_paths[1][common_prefix + 1] -
+                     child_paths[2][common_prefix + 1]) <= DEGENERATE_SEGMENT_LENGTH_CM
+            common_prefix += 1
+        end
+        common_prefix == min(length(child_paths[1]), length(child_paths[2])) &&
+            common_prefix > 0 &&
+            error("Demand-conditioned child graph routes do not form two nondegenerate branches")
+        branch_node = common_prefix == 0 ? node :
+            append_path!(node, child_paths[1][1:common_prefix])
+        child_nodes = Int[]
+        for child_number in 1:2
+            path = child_paths[child_number][(common_prefix + 1):end]
+            isempty(path) && error("Demand-conditioned child route ended at its branchpoint")
+            child_fallbacks[child_number] && (legal_target_fallbacks[] += 1)
+            child_graph_routes[child_number] && (graph_routed_groups[] += 1)
+            child_collision_offsets[child_number] > 0.0 &&
+                (collision_offset_routes[] += 1)
+            child_endpoint_offsets[child_number] > 0.0 &&
+                (displaced_demand_endpoints[] += 1)
+            max_collision_offset_cm[] = max(max_collision_offset_cm[],
+                child_collision_offsets[child_number])
+            max_demand_endpoint_offset_cm[] = max(max_demand_endpoint_offset_cm[],
+                child_endpoint_offsets[child_number])
+            child = append_path!(branch_node, path)
+            child == branch_node &&
+                error("Demand-conditioned child route is degenerate")
+            push!(child_nodes, child)
+        end
+        for child_number in 1:2
+            append_group!(child_nodes[child_number], child_groups[child_number])
+        end
+    end
+
+    append_group!(1, target_indices)
+    counts = ones(Int, length(positions))
+    for node in length(positions):-1:1
+        counts[node] = isempty(children[node]) ? 1 : sum(counts[child] for child in children[node])
+    end
+    counts[1] == length(target_indices) ||
+        error("Demand-conditioned subdivision leaf count mismatch")
+    minimum_segments = if length(target_indices) == 1
+        norm(_demand_target_point(target_points_cm, target_indices[1]) - origin) >
+            DEGENERATE_SEGMENT_LENGTH_CM ? 1 : 0
+    else
+        2 * length(target_indices) - 2
+    end
+    graph_waypoint_segments = max(length(positions) - 1 - minimum_segments, 0)
+    return (
+        positions=positions,
+        parent=parent,
+        children=children,
+        creation_diameter=creation_diameter,
+        counts=counts,
+        clipped=0,
+        shortened=0,
+        steered=0,
+        legal_target_fallbacks=legal_target_fallbacks[],
+        graph_routed_groups=graph_routed_groups[],
+        graph_waypoint_segments=graph_waypoint_segments,
+        collision_offset_routes=collision_offset_routes[],
+        displaced_demand_endpoints=displaced_demand_endpoints[],
+        max_collision_offset_cm=max_collision_offset_cm[],
+        max_demand_endpoint_offset_cm=max_demand_endpoint_offset_cm[],
+    )
+end
+
+function _demand_conditioned_subdivision_plan(tree::GrowthTree;
+                                              target_diameter_cm::Float64,
+                                              gamma::Float64=3.0,
+                                              target_points_cm::Matrix{Float64},
+                                              skip_xcat::Bool=false,
+                                              domain::Union{Nothing, VoxelShellDomain}=nothing,
+                                              routing_graph::Union{Nothing, DomainGraph}=nothing)
+    terminals = _stream_subdivision_terminals(tree; skip_xcat=skip_xcat)
+    target_order, target_offsets, group_counts =
+        _assign_targets_to_terminals(tree, terminals, target_points_cm)
+    terminal_counts = Dict{Int, Int}()
+    terminal_parent_diameter_cm = Dict{Int, Float64}()
+    terminal_generated_segments = Dict{Int, Int}()
+    generated_segments = 0
+    legal_target_fallbacks = 0
+    graph_routed_groups = 0
+    graph_waypoint_segments = 0
+    collision_offset_routes = 0
+    displaced_demand_endpoints = 0
+    max_collision_offset_cm = 0.0
+    max_demand_endpoint_offset_cm = 0.0
+    routing_workspace_ref = Ref{Any}(nothing)
+    for (terminal_position, tip_v) in enumerate(terminals)
+        segment = tree.incoming_segment[tip_v]
+        terminal_parent_diameter_cm[tip_v] = tree.segment_diameter_cm[segment]
+        count = group_counts[terminal_position]
+        lo = target_offsets[terminal_position] + 1
+        hi = target_offsets[terminal_position + 1]
+        chunk = _build_demand_conditioned_subdivision_chunk(
+            tree.vertices[tip_v], target_points_cm, @view(target_order[lo:hi]);
+            domain=domain,
+            routing_graph=routing_graph,
+            routing_workspace_ref=routing_workspace_ref,
+            target_diameter_cm=target_diameter_cm,
+            gamma=gamma)
+        generated = length(chunk.positions) - 1
+        terminal_counts[tip_v] = count
+        terminal_generated_segments[tip_v] = generated
+        generated_segments += generated
+        legal_target_fallbacks += chunk.legal_target_fallbacks
+        graph_routed_groups += chunk.graph_routed_groups
+        graph_waypoint_segments += chunk.graph_waypoint_segments
+        collision_offset_routes += chunk.collision_offset_routes
+        displaced_demand_endpoints += chunk.displaced_demand_endpoints
+        max_collision_offset_cm = max(max_collision_offset_cm,
+            chunk.max_collision_offset_cm)
+        max_demand_endpoint_offset_cm = max(max_demand_endpoint_offset_cm,
+            chunk.max_demand_endpoint_offset_cm)
+    end
+    return (
+        mode=:demand_conditioned,
+        terminals=terminals,
+        terminal_counts=terminal_counts,
+        terminal_parent_diameter_cm=terminal_parent_diameter_cm,
+        terminal_generated_segments=terminal_generated_segments,
+        generated_segments=generated_segments,
+        leaf_terminals=size(target_points_cm, 1),
+        clipped_branches=0,
+        shortened_branches=0,
+        steered_branches=0,
+        legal_target_fallbacks=legal_target_fallbacks,
+        graph_routed_groups=graph_routed_groups,
+        graph_waypoint_segments=graph_waypoint_segments,
+        collision_offset_routes=collision_offset_routes,
+        displaced_demand_endpoints=displaced_demand_endpoints,
+        max_collision_offset_cm=max_collision_offset_cm,
+        max_demand_endpoint_offset_cm=max_demand_endpoint_offset_cm,
+        target_points_cm=target_points_cm,
+        target_order=target_order,
+        target_offsets=target_offsets,
+        group_counts=group_counts,
+        routing_graph=routing_graph,
+        routing_workspace_ref=routing_workspace_ref,
+    )
+end
+
 function _build_streamed_subdivision_chunk(origin::SVector{3, Float64},
                                            direction::SVector{3, Float64},
                                            parent_diameter_cm::Float64;
                                            target_diameter_cm::Float64,
                                            gamma::Float64=3.0,
-                                           branch_half_angle::Float64=0.4,
+                                           branch_half_angle=nothing,
                                            ld_ratio::Float64=12.0,
                                            clip_below_diameter_cm::Float64=0.0,
+                                           clip_orientation_attempts::Int=8,
                                            domain::Union{Nothing, VoxelShellDomain}=nothing,
                                            rng::Random.AbstractRNG=Random.default_rng())
+    clip_orientation_attempts >= 1 || error("clip_orientation_attempts must be at least 1")
     positions = SVector{3, Float64}[origin]
     parent = Int[0]
     children = Vector{Int}[Int[]]
     creation_diameter = Float64[0.0]
     clipped = Ref(0)
+    shortened = Ref(0)
+    steered = Ref(0)
+    resolved_half_angle = _resolve_branch_half_angle(branch_half_angle, gamma)
 
-    function append_children!(node::Int, parent_d_cm::Float64, dir::SVector{3, Float64})
-        child_d_cm = parent_d_cm / 2.0^(1.0 / gamma)
-        child_d_cm <= target_diameter_cm && return nothing
+    function append_children!(node::Int, levels_remaining::Int, dir::SVector{3, Float64})
+        levels_remaining <= 0 && return nothing
+        child_d_cm = target_diameter_cm * 2.0^((levels_remaining - 1) / gamma)
 
         apply_clip = domain !== nothing &&
             (clip_below_diameter_cm <= 0.0 || child_d_cm < clip_below_diameter_cm)
 
-        u, v = _perp_pair(dir)
-        t = tan(branch_half_angle)
+        t = tan(resolved_half_angle)
         seg_len = child_d_cm * ld_ratio
         node_origin = positions[node]
 
         dir1 = SVector(0.0, 0.0, 0.0)
         dir2 = SVector(0.0, 0.0, 0.0)
-        best_score = -1
-        max_attempts = apply_clip ? 8 : 1
-        for _ in 1:max_attempts
-            theta = rand(rng) * 2π
-            perp = cos(theta) * u + sin(theta) * v
-            c1 = LinearAlgebra.normalize(dir + t * perp)
-            c2 = LinearAlgebra.normalize(dir - t * perp)
-            score = 2
-            if apply_clip
-                score = (point_in_domain(domain, node_origin + seg_len * c1) ? 1 : 0) +
-                        (point_in_domain(domain, node_origin + seg_len * c2) ? 1 : 0)
+        length1 = 0.0
+        length2 = 0.0
+        best_min_length = -Inf
+        best_total_length = -Inf
+        selected_axis = dir
+        max_attempts = apply_clip ? clip_orientation_attempts : 1
+        axes = SVector{3, Float64}[dir]
+        axis_index = 1
+        full_length_pair = false
+        while axis_index <= length(axes)
+            axis = axes[axis_index]
+            u, v = _perp_pair(axis)
+            for _ in 1:max_attempts
+                theta = rand(rng) * 2π
+                perp = cos(theta) * u + sin(theta) * v
+                c1 = LinearAlgebra.normalize(axis + t * perp)
+                c2 = LinearAlgebra.normalize(axis - t * perp)
+                candidate_length1 = apply_clip ?
+                    _max_legal_segment_prefix_cm(domain, node_origin, c1, seg_len) : seg_len
+                candidate_length2 = apply_clip ?
+                    _max_legal_segment_prefix_cm(domain, node_origin, c2, seg_len) : seg_len
+                candidate_min = min(candidate_length1, candidate_length2)
+                candidate_total = candidate_length1 + candidate_length2
+                if candidate_min > best_min_length + 1.0e-12 ||
+                        (abs(candidate_min - best_min_length) <= 1.0e-12 &&
+                         candidate_total > best_total_length)
+                    best_min_length = candidate_min
+                    best_total_length = candidate_total
+                    selected_axis = axis
+                    dir1, dir2 = c1, c2
+                    length1, length2 = candidate_length1, candidate_length2
+                end
+                if candidate_min >= seg_len * (1.0 - 1.0e-12)
+                    full_length_pair = true
+                    break
+                end
             end
-            if score > best_score
-                best_score = score
-                dir1, dir2 = c1, c2
-                score == 2 && break
+            full_length_pair && break
+            if apply_clip && length(axes) == 1
+                append!(axes, Iterators.drop(
+                    _subdivision_axis_candidates(domain, node_origin, dir, seg_len), 1))
             end
+            axis_index += 1
         end
+        apply_clip &&
+            dot(LinearAlgebra.normalize(dir), selected_axis) < 1.0 - 1.0e-9 &&
+            (steered[] += 1)
 
-        for child_dir in (dir1, dir2)
-            new_pos = node_origin + seg_len * child_dir
-            if apply_clip && !point_in_domain(domain, new_pos)
+        for (child_dir, child_length) in ((dir1, length1), (dir2, length2))
+            if child_length <= DEGENERATE_SEGMENT_LENGTH_CM
                 clipped[] += 1
                 continue
             end
+            apply_clip && child_length < seg_len * (1.0 - 1.0e-9) &&
+                (shortened[] += 1)
+            new_pos = node_origin + child_length * child_dir
+            apply_clip && !_segment_stays_in_domain(domain, node_origin, new_pos) &&
+                error("Boundary-constrained streamed subdivision produced an out-of-domain segment")
             push!(positions, new_pos)
             child = length(positions)
             push!(parent, node)
             push!(children, Int[])
             push!(creation_diameter, child_d_cm)
             push!(children[node], child)
-            append_children!(child, child_d_cm, child_dir)
+            append_children!(child, levels_remaining - 1, child_dir)
         end
         return nothing
     end
 
-    append_children!(1, parent_diameter_cm, direction)
+    levels = murray_binary_subdivision_levels(parent_diameter_cm, target_diameter_cm; gamma=gamma)
+    append_children!(1, levels, direction)
     counts = ones(Int, length(positions))
     for node in length(positions):-1:1
         counts[node] = isempty(children[node]) ? 1 : sum(counts[c] for c in children[node])
@@ -300,25 +894,41 @@ function _build_streamed_subdivision_chunk(origin::SVector{3, Float64},
         creation_diameter=creation_diameter,
         counts=counts,
         clipped=clipped[],
+        shortened=shortened[],
+        steered=steered[],
     )
 end
 
 function _streamed_subdivision_plan(tree::GrowthTree;
                                     target_diameter_cm::Float64,
                                     gamma::Float64=3.0,
-                                    branch_half_angle::Float64=0.4,
+                                    branch_half_angle=nothing,
                                     ld_ratio::Float64=12.0,
                                     clip_below_diameter_cm::Float64=0.0,
+                                    clip_orientation_attempts::Int=8,
                                     skip_xcat::Bool=false,
-                                    domain::Union{Nothing, VoxelShellDomain}=nothing)
+                                    domain::Union{Nothing, VoxelShellDomain}=nothing,
+                                    target_points_cm::Union{Nothing, Matrix{Float64}}=nothing,
+                                    routing_graph::Union{Nothing, DomainGraph}=nothing)
+    clip_orientation_attempts >= 1 || error("clip_orientation_attempts must be at least 1")
+    target_points_cm !== nothing &&
+        return _demand_conditioned_subdivision_plan(tree;
+            target_diameter_cm=target_diameter_cm,
+            gamma=gamma,
+            target_points_cm=target_points_cm,
+            skip_xcat=skip_xcat,
+            domain=domain,
+            routing_graph=routing_graph)
     terminals = _stream_subdivision_terminals(tree; skip_xcat=skip_xcat)
     terminal_counts = Dict{Int, Int}()
     terminal_parent_diameter_cm = Dict{Int, Float64}()
     terminal_generated_segments = Dict{Int, Int}()
     total_generated = 0
     total_clipped = 0
+    total_shortened = 0
+    total_steered = 0
     total_leaf_terminals = 0
-    rng = Random.MersenneTwister(hash(tree.name))
+    rng = _stable_tree_rng(tree, "streamed-subdivision-plan")
 
     for tip_v in terminals
         seg = tree.incoming_segment[tip_v]
@@ -328,6 +938,8 @@ function _streamed_subdivision_plan(tree::GrowthTree;
         leaves = 1
         generated = 0
         clipped = 0
+        shortened = 0
+        steered = 0
         if d_cm > target_diameter_cm
             pv = tree.parent_vertex[tip_v]
             dir = tree.vertices[tip_v] - tree.vertices[pv]
@@ -339,11 +951,14 @@ function _streamed_subdivision_plan(tree::GrowthTree;
                     branch_half_angle=branch_half_angle,
                     ld_ratio=ld_ratio,
                     clip_below_diameter_cm=clip_below_diameter_cm,
+                    clip_orientation_attempts=clip_orientation_attempts,
                     domain=domain,
                     rng=rng)
                 leaves = chunk.counts[1]
                 generated = length(chunk.positions) - 1
                 clipped = chunk.clipped
+                shortened = chunk.shortened
+                steered = chunk.steered
             end
         end
         terminal_counts[tip_v] = leaves
@@ -351,9 +966,12 @@ function _streamed_subdivision_plan(tree::GrowthTree;
         total_leaf_terminals += leaves
         total_generated += generated
         total_clipped += clipped
+        total_shortened += shortened
+        total_steered += steered
     end
 
     return (
+        mode=:symmetric_murray,
         terminals=terminals,
         terminal_counts=terminal_counts,
         terminal_parent_diameter_cm=terminal_parent_diameter_cm,
@@ -361,6 +979,15 @@ function _streamed_subdivision_plan(tree::GrowthTree;
         generated_segments=total_generated,
         leaf_terminals=total_leaf_terminals,
         clipped_branches=total_clipped,
+        shortened_branches=total_shortened,
+        steered_branches=total_steered,
+        legal_target_fallbacks=0,
+        graph_routed_groups=0,
+        graph_waypoint_segments=0,
+        collision_offset_routes=0,
+        displaced_demand_endpoints=0,
+        max_collision_offset_cm=0.0,
+        max_demand_endpoint_offset_cm=0.0,
     )
 end
 
@@ -404,8 +1031,7 @@ function _apply_streamed_subdivision_murray!(tree::GrowthTree, plan;
                 gamma=gamma,
                 proximal_gamma=proximal_gamma,
                 transition_diameter_cm=transition_diameter_cm)
-            tree.segment_diameter_cm[seg] = tree.is_xcat[seg] ?
-                max(tree.segment_diameter_cm[seg], murray_d) : murray_d
+            tree.is_xcat[seg] || (tree.segment_diameter_cm[seg] = murray_d)
         end
     end
 
@@ -426,12 +1052,17 @@ function prepare_streamed_terminal_subdivision!(tree::GrowthTree;
                                                 gamma::Float64=3.0,
                                                 proximal_gamma::Float64=gamma,
                                                 transition_diameter_cm::Float64=Inf,
-                                                branch_half_angle::Float64=0.4,
+                                                branch_half_angle=nothing,
                                                 ld_ratio::Float64=12.0,
                                                 clip_below_diameter_cm::Float64=0.0,
+                                                clip_orientation_attempts::Int=8,
                                                 skip_xcat::Bool=false,
-                                                domain::Union{Nothing, VoxelShellDomain}=nothing)
+                                                domain::Union{Nothing, VoxelShellDomain}=nothing,
+                                                target_points_cm::Union{Nothing, Matrix{Float64}}=nothing,
+                                                routing_graph::Union{Nothing, DomainGraph}=nothing)
+    clip_orientation_attempts >= 1 || error("clip_orientation_attempts must be at least 1")
     target_diameter_cm >= tree.terminal_diameter_cm && return (
+        mode=:none,
         terminals=Int[],
         terminal_counts=Dict{Int, Int}(),
         terminal_parent_diameter_cm=Dict{Int, Float64}(),
@@ -439,6 +1070,15 @@ function prepare_streamed_terminal_subdivision!(tree::GrowthTree;
         generated_segments=0,
         leaf_terminals=0,
         clipped_branches=0,
+        shortened_branches=0,
+        steered_branches=0,
+        legal_target_fallbacks=0,
+        graph_routed_groups=0,
+        graph_waypoint_segments=0,
+        collision_offset_routes=0,
+        displaced_demand_endpoints=0,
+        max_collision_offset_cm=0.0,
+        max_demand_endpoint_offset_cm=0.0,
     )
     plan = _streamed_subdivision_plan(tree;
         target_diameter_cm=target_diameter_cm,
@@ -446,14 +1086,22 @@ function prepare_streamed_terminal_subdivision!(tree::GrowthTree;
         branch_half_angle=branch_half_angle,
         ld_ratio=ld_ratio,
         clip_below_diameter_cm=clip_below_diameter_cm,
+        clip_orientation_attempts=clip_orientation_attempts,
         skip_xcat=skip_xcat,
-        domain=domain)
+        domain=domain,
+        target_points_cm=target_points_cm,
+        routing_graph=routing_graph)
     _apply_streamed_subdivision_murray!(tree, plan;
         target_diameter_cm=target_diameter_cm,
         gamma=gamma,
         proximal_gamma=proximal_gamma,
         transition_diameter_cm=transition_diameter_cm)
-    println("[stream-subdivide-plan] $(tree.name): $(length(plan.terminals)) terminals -> $(plan.leaf_terminals) leaves, $(plan.generated_segments) generated segments ($(plan.clipped_branches) clipped)")
+    assert_tree_topology!(tree)
+    assert_fixed_segment_capacity!(tree;
+        gamma=gamma,
+        proximal_gamma=proximal_gamma,
+        transition_diameter_cm=transition_diameter_cm)
+    println("[stream-subdivide-plan] $(tree.name): mode=$(plan.mode) $(length(plan.terminals)) terminals -> $(plan.leaf_terminals) leaves, $(plan.generated_segments) generated segments ($(plan.steered_branches) boundary-steered, $(plan.shortened_branches) boundary-shortened, $(plan.clipped_branches) unplaceable, $(plan.legal_target_fallbacks) centroid-nearest legal-target fallbacks, $(plan.graph_routed_groups) graph-routed groups, $(plan.graph_waypoint_segments) graph waypoint segments, $(plan.collision_offset_routes) subvoxel collision offsets, $(plan.displaced_demand_endpoints) displaced demand endpoints, max offset $(round(plan.max_collision_offset_cm * 10; digits=4)) mm)")
     flush(stdout)
     return plan
 end
@@ -518,37 +1166,50 @@ function _write_streamed_generated_chunks!(io, branch::String, tree::GrowthTree,
                                            gamma::Float64=3.0,
                                            proximal_gamma::Float64=gamma,
                                            transition_diameter_cm::Float64=Inf,
-                                           branch_half_angle::Float64=0.4,
+                                           branch_half_angle=nothing,
                                            ld_ratio::Float64=12.0,
                                            max_ld_ratio::Float64=0.0,
                                            clip_below_diameter_cm::Float64=0.0,
+                                           clip_orientation_attempts::Int=8,
                                            skip_xcat::Bool=false,
                                            domain::Union{Nothing, VoxelShellDomain}=nothing,
                                            chunk_rows::Int=1_000_000,
                                            progress_prefix::AbstractString="")
-    rng = Random.MersenneTwister(hash(tree.name))
+    rng = _stable_tree_rng(tree, "streamed-subdivision-plan")
     written_generated = 0
     written_rows_before = row_count[]
-    for tip_v in plan.terminals
+    for (terminal_position, tip_v) in enumerate(plan.terminals)
         seg = tree.incoming_segment[tip_v]
         seg == 0 && continue
         skip_xcat && tree.is_xcat[seg] && continue
-        d_cm = get(plan.terminal_parent_diameter_cm, tip_v, tree.segment_diameter_cm[seg])
-        if d_cm <= target_diameter_cm
-            continue
+        chunk = if plan.mode == :demand_conditioned
+            lo = plan.target_offsets[terminal_position] + 1
+            hi = plan.target_offsets[terminal_position + 1]
+            _build_demand_conditioned_subdivision_chunk(
+                tree.vertices[tip_v], plan.target_points_cm,
+                @view(plan.target_order[lo:hi]);
+                domain=domain,
+                routing_graph=plan.routing_graph,
+                routing_workspace_ref=plan.routing_workspace_ref,
+                target_diameter_cm=target_diameter_cm,
+                gamma=gamma)
+        else
+            d_cm = get(plan.terminal_parent_diameter_cm, tip_v, tree.segment_diameter_cm[seg])
+            d_cm <= target_diameter_cm && continue
+            pv = tree.parent_vertex[tip_v]
+            dir = tree.vertices[tip_v] - tree.vertices[pv]
+            len = norm(dir)
+            len < 1e-12 && continue
+            _build_streamed_subdivision_chunk(tree.vertices[tip_v], dir / len, d_cm;
+                target_diameter_cm=target_diameter_cm,
+                gamma=gamma,
+                branch_half_angle=branch_half_angle,
+                ld_ratio=ld_ratio,
+                clip_below_diameter_cm=clip_below_diameter_cm,
+                clip_orientation_attempts=clip_orientation_attempts,
+                domain=domain,
+                rng=rng)
         end
-        pv = tree.parent_vertex[tip_v]
-        dir = tree.vertices[tip_v] - tree.vertices[pv]
-        len = norm(dir)
-        len < 1e-12 && continue
-        chunk = _build_streamed_subdivision_chunk(tree.vertices[tip_v], dir / len, d_cm;
-            target_diameter_cm=target_diameter_cm,
-            gamma=gamma,
-            branch_half_angle=branch_half_angle,
-            ld_ratio=ld_ratio,
-            clip_below_diameter_cm=clip_below_diameter_cm,
-            domain=domain,
-            rng=rng)
         local_to_output_last = zeros(Int, length(chunk.positions))
         local_to_output_last[1] = original_to_output_last[seg]
         for node in 2:length(chunk.positions)
@@ -577,6 +1238,42 @@ function _write_streamed_generated_chunks!(io, branch::String, tree::GrowthTree,
             physical_generated_rows=row_count[] - written_rows_before)
 end
 
+function _arterial_segment_topological_order(tree::GrowthTree;
+                                             include_fixed_arteries::Bool=true,
+                                             include_grown::Bool=true)
+    parent_ids = _segment_parent_ids(tree)
+    children = [Int[] for _ in eachindex(tree.segment_start)]
+    roots = Int[]
+    arterial = falses(length(tree.segment_start))
+    for segment in eachindex(tree.segment_start)
+        arterial[segment] = _is_arterial_segment(tree, segment;
+            include_fixed_arteries=include_fixed_arteries,
+            include_grown=include_grown)
+    end
+    for segment in eachindex(tree.segment_start)
+        arterial[segment] || continue
+        parent = parent_ids[segment]
+        if parent > 0 && arterial[parent]
+            push!(children[parent], segment)
+        else
+            push!(roots, segment)
+        end
+    end
+    order = Int[]
+    sizehint!(order, count(arterial))
+    queue = copy(roots)
+    head = 1
+    while head <= length(queue)
+        segment = queue[head]
+        head += 1
+        push!(order, segment)
+        append!(queue, children[segment])
+    end
+    length(order) == count(arterial) ||
+        error("Cannot topologically order arterial segments; the parent graph is cyclic or inconsistent")
+    return order, parent_ids
+end
+
 """
     write_streamed_subdivided_arterial_csv(path, branch, compact_tree, source_trees, source_segment_offsets, plans; ...)
 
@@ -595,10 +1292,11 @@ function write_streamed_subdivided_arterial_csv(path::AbstractString, branch::St
                                                 gamma::Float64=3.0,
                                                 proximal_gamma::Float64=gamma,
                                                 transition_diameter_cm::Float64=Inf,
-                                                branch_half_angle::Float64=0.4,
+                                                branch_half_angle=nothing,
                                                 ld_ratio::Float64=12.0,
                                                 max_ld_ratio::Float64=0.0,
                                                 clip_below_diameter_cm::Float64=0.0,
+                                                clip_orientation_attempts::Int=8,
                                                 skip_xcat::Bool=false,
                                                 domain::Union{Nothing, VoxelShellDomain}=nothing,
                                                 include_fixed_arteries::Bool=true,
@@ -607,7 +1305,9 @@ function write_streamed_subdivided_arterial_csv(path::AbstractString, branch::St
     length(source_trees) == length(source_segment_offsets) == length(plans) ||
         error("source_trees, source_segment_offsets, and plans must have equal length")
 
-    parent_ids = _segment_parent_ids(compact_tree)
+    segment_order, parent_ids = _arterial_segment_topological_order(compact_tree;
+        include_fixed_arteries=include_fixed_arteries,
+        include_grown=include_grown)
     original_to_output_last = zeros(Int, length(compact_tree.segment_start))
     next_segment_id = Ref(0)
     row_count = Ref(0)
@@ -616,10 +1316,7 @@ function write_streamed_subdivided_arterial_csv(path::AbstractString, branch::St
 
     open(path, "w") do io
         println(io, "branch,segment_id,parent_segment_id,x1_cm,y1_cm,z1_cm,x2_cm,y2_cm,z2_cm,xmid_cm,ymid_cm,zmid_cm,length_mm,diameter_um,label")
-        for s in eachindex(compact_tree.segment_start)
-            _is_arterial_segment(compact_tree, s;
-                include_fixed_arteries=include_fixed_arteries,
-                include_grown=include_grown) || continue
+        for s in segment_order
             parent = parent_ids[s]
             if parent > 0 && !_is_arterial_segment(compact_tree, parent;
                     include_fixed_arteries=include_fixed_arteries,
@@ -654,6 +1351,7 @@ function write_streamed_subdivided_arterial_csv(path::AbstractString, branch::St
                 ld_ratio=ld_ratio,
                 max_ld_ratio=max_ld_ratio,
                 clip_below_diameter_cm=clip_below_diameter_cm,
+                clip_orientation_attempts=clip_orientation_attempts,
                 skip_xcat=skip_xcat,
                 domain=domain,
                 chunk_rows=chunk_rows,

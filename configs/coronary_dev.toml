@@ -44,6 +44,7 @@ surface_names = ["dias_lad1", "dias_lad2", "dias_lad3"]
 color = "#1f77ff"
 root_anchor_surface = "dias_aorta"
 # target_flow_ml_min omitted → uniform 1:1:1 round-robin
+root_capacity_diameter_cm = 0.37
 root_diameter_override_cm = 0.37
 
 [[vessel_trees]]
@@ -51,6 +52,7 @@ name = "LCX"
 surface_names = ["dias_lcx"]
 color = "#e3342f"
 root_anchor_surface = "dias_aorta"
+root_capacity_diameter_cm = 0.34
 root_diameter_override_cm = 0.34
 
 [[vessel_trees]]
@@ -58,6 +60,7 @@ name = "RCA"
 surface_names = ["dias_rca1", "dias_rca2"]
 color = "#22aa44"
 root_anchor_surface = "dias_aorta"
+root_capacity_diameter_cm = 0.39
 root_diameter_override_cm = 0.39
 
 [domain]
@@ -65,6 +68,7 @@ voxel_spacing_cm = 0.05         # DEV: coarser (full: 0.02)
 outer_samples = [48, 36]        # DEV: halved (full: [96, 72])
 cavity_samples = [28, 20]       # DEV: halved (full: [56, 40])
 dilation_radius = 1
+tube_cavity_max_distance_cm = 2.0  # SAME as full
 coarse_seed_cm = [14.085, 21.628, 26.966]   # Works for 0.05 cm voxels (was computed at that scale)
 
 [growth]
@@ -87,6 +91,7 @@ spline_density = 5
 coverage_stride = 12                   # DEV: coarser (full: 4)
 graph_stride = 36                      # DEV: coarser (full: 12)
 graph_jitter_cm = 0.08
-turn_penalty = 0.5
+graph_jitter_seed = 0
+turn_penalty = 0.0
 target_p95_distance_cm = 0.05          # DEV: relaxed 10× (full: 0.005)
 target_max_distance_cm = 0.1           # DEV: relaxed 10× (full: 0.01)

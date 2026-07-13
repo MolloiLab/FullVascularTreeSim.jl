@@ -198,7 +198,7 @@ function make_xcat_femoral_seed_tree(paths::Vector{XCATSeedPath}; terminal_diame
         connector_gaps[path.surface] = append_seed_path!(arrays, path)
     end
 
-    root_diameter_cm = maximum(segment_diameter_cm)
+    root_diameter_cm = isempty(segment_diameter_cm) ? 0.0 : first(segment_diameter_cm)
     tree = GrowthTree(
         "XCATFemoral100um",
         vertices,
@@ -246,12 +246,10 @@ function restore_xcat_seed_diameters!(tree::GrowthTree, paths::Vector{XCATSeedPa
         path === nothing && continue
         a = tree.vertices[tree.segment_start[s]]
         b = tree.vertices[tree.segment_end[s]]
-        # Keep the larger of the NRB-measured anatomy and the current (post-Murray)
-        # diameter. An unconditional reset would shrink a distal XCAT segment that now
-        # feeds a large grown subtree back below its Murray demand, recreating the
-        # bottleneck that _recompute_all_murray!'s max() was meant to prevent (R ~ 1/r^4).
-        tree.segment_diameter_cm[s] = max(tree.segment_diameter_cm[s],
-            nearest_path_diameter_cm(path, 0.5 .* (a .+ b)))
+        # Fixed centerline diameters are measured inputs, not optimization variables.
+        # Growth must respect their local Murray capacity instead of widening anatomy
+        # after the fact to accommodate an incompatible predicted subtree.
+        tree.segment_diameter_cm[s] = nearest_path_diameter_cm(path, 0.5 .* (a .+ b))
     end
     return tree
 end
@@ -387,11 +385,11 @@ function main_xcat_femoral_100um()
         target_p95_distance_cm=0.50,
         frontier_batch=16,
         gamma=3.0,
-        smooth_passes=10,
-        spline_density=4,
+        smooth_passes=0,
+        spline_density=1,
         max_segment_length_cm=0.20,
-        turn_penalty=0.35,
-        graph_jitter_cm=0.025,
+        turn_penalty=0.0,
+        graph_jitter_cm=0.0,
         use_gpu=false)
 
     restore_xcat_seed_diameters!(tree, ordered_seed_paths)

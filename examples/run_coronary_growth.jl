@@ -63,6 +63,7 @@ domain = build_voxel_shell_domain_floodfill(outer_surface, cavity_surface_list;
     outer_samples=config.outer_samples,
     cavity_samples=config.cavity_samples,
     dilation_radius=config.dilation_radius,
+    tube_cavity_max_distance_cm=config.tube_cavity_max_distance_cm,
     coarse_seed_cm=config.coarse_seed_cm)
 
 n_domain = count(domain.mask)
@@ -204,7 +205,9 @@ if config.growth_mode == :continue_from_xcat
     for spec in config.vessel_trees
         haskey(xcat_trees, spec.name) || continue
         growth_trees[spec.name] = growth_tree_from_xcat(spec.name, xcat_trees[spec.name];
-            terminal_diameter_cm=config.terminal_diameter_cm)
+            terminal_diameter_cm=config.terminal_diameter_cm,
+            root_diameter_cm=spec.root_capacity_diameter_cm > 0.0 ? spec.root_capacity_diameter_cm : nothing,
+            root_capacity_diameter_mode=spec.root_capacity_diameter_mode)
         n_seg = length(growth_trees[spec.name].segment_start)
         n_vert = length(growth_trees[spec.name].vertices)
         println("  $(spec.name): $(n_seg) XCAT segments, $(n_vert) vertices")
@@ -221,7 +224,8 @@ else
 end
 isempty(growth_trees) && error("No vessel trees initialized! Check config.")
 flush(stdout)
-# Note: root_diameter_override_cm is applied AFTER growth (not here), because
+# Note: root_capacity_diameter_cm is already bound into each tree's Murray
+# growth budget. root_diameter_override_cm is applied AFTER growth, because
 # `_strict_murray_propagate!` runs during grow_trees_mcp! and directly
 # overwrites XCAT segment diameters via `d = terminal_d × N^(1/γ)`. Any
 # pre-growth scaling would be lost. Applying post-growth + pre-subdivide
@@ -234,11 +238,15 @@ flush(stdout)
 println("\n[Step 3/5] Growing trees (competitive round-robin)...")
 flush(stdout)
 
-coverage_block = max(config.coverage_stride, 1)
+config.coverage_stride > 0 || error("coverage_stride must be positive")
+config.graph_stride >= 0 || error("graph_stride must be nonnegative; use 0 to match coverage_stride")
+coverage_block = config.coverage_stride
 route_block = config.graph_stride <= 0 ? coverage_block : config.graph_stride
 coverage_points = coverage_target_points_blockwise(domain; block_size=coverage_block)
 graph_points = coverage_target_points_blockwise(domain; block_size=route_block)
-graph_points = VascularTreeSim._jitter_points_in_domain(graph_points, domain; max_jitter_cm=config.graph_jitter_cm)
+graph_points = VascularTreeSim._jitter_points_in_domain(graph_points, domain;
+    max_jitter_cm=config.graph_jitter_cm,
+    rng=Random.MersenneTwister(config.graph_jitter_seed))
 println("  Coverage points: $(size(coverage_points, 1))")
 println("  Graph points: $(size(graph_points, 1))")
 flush(stdout)
@@ -260,11 +268,13 @@ println("  tree_weights_arg = $(tree_weights_arg)"); flush(stdout)
 # a bigger root diameter (= larger anatomical supply capacity) claims points
 # up to (d_i / d_j) times farther away than a competitor, producing territory
 # volume ∝ d^3 — consistent with Murray's law (Q ∝ d^3).  If no tree has
-# `root_diameter_override_cm` set, fall back to uniform (pure-geometric)
-# territory assignment.
+# `root_capacity_diameter_cm` set, fall back to post-growth override diameters,
+# then to uniform (pure-geometric) territory assignment.
 territory_weights = Dict{String, Float64}()
 for spec in config.vessel_trees
-    if spec.root_diameter_override_cm > 0
+    if spec.root_capacity_diameter_cm > 0
+        territory_weights[spec.name] = spec.root_capacity_diameter_cm
+    elseif spec.root_diameter_override_cm > 0
         territory_weights[spec.name] = spec.root_diameter_override_cm
     end
 end
@@ -290,6 +300,7 @@ graph, territories, stats = grow_trees_mcp!(growth_trees, domain;
     target_max_distance_cm=config.target_max_distance_cm,
     turn_penalty=config.turn_penalty,
     graph_jitter_cm=0.0,  # jitter already applied above
+    graph_jitter_seed=config.graph_jitter_seed,
     tree_weights=tree_weights_arg,
     territory_weights=territory_weights_arg)
 

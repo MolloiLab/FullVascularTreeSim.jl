@@ -312,11 +312,11 @@ function main()
         max_path_nodes=18,
         frontier_batch=10,
         gamma=3.0,
-        smooth_passes=8,
-        spline_density=4,
+        smooth_passes=0,
+        spline_density=1,
         max_segment_length_cm=0.18,
-        turn_penalty=0.35,
-        graph_jitter_cm=0.03,
+        turn_penalty=0.0,
+        graph_jitter_cm=0.0,
         use_gpu=false)
 
     preserve_side_tube_diameter!(tree)

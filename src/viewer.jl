@@ -130,7 +130,8 @@ function _write_fallback_growth_viewer(path::AbstractString, domain, trees::Dict
         stats::Dict{String, NamedTuple}, color_map::Dict{String, String};
         domain_stride::Int=1, max_domain_points::Int=40_000)
 
-    domain_points = _sample_points_for_viewer(coverage_target_points_blockwise(domain; block_size=max(domain_stride, 1));
+    domain_stride > 0 || error("viewer domain_stride must be positive")
+    domain_points = _sample_points_for_viewer(coverage_target_points_blockwise(domain; block_size=domain_stride);
         max_points=max_domain_points)
     dx = _viewer_number_array(domain_points[:, 1])
     dy = _viewer_number_array(domain_points[:, 2])

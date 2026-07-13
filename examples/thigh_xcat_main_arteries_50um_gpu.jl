@@ -25,7 +25,7 @@ const DEFAULT_50UM_MIN_FRONTIER_SEPARATION_CM = 0.01
 const DEFAULT_50UM_MAX_SEGMENT_LENGTH_CM = 0.05
 const DEFAULT_50UM_GRAPH_NEIGHBORS = 24
 const DEFAULT_50UM_MAX_PATH_NODES = 48
-const DEFAULT_50UM_GRAPH_JITTER_CM = 0.005
+const DEFAULT_50UM_GRAPH_JITTER_CM = 0.0
 const DEFAULT_50UM_SNAP_TERMINAL_TO_TARGET = true
 const DEFAULT_50UM_MAX_TERMINAL_SNAP_CM = 0.15
 const DEFAULT_50UM_COVERAGE_MULTIPLIER = 1.10
@@ -171,6 +171,7 @@ function main_50um_gpu()
     snap_terminal_to_target = length(ARGS) >= 15 ? parse_bool_arg(ARGS[15]) : DEFAULT_50UM_SNAP_TERMINAL_TO_TARGET
     max_terminal_snap_cm = length(ARGS) >= 16 ? parse(Float64, ARGS[16]) : DEFAULT_50UM_MAX_TERMINAL_SNAP_CM
     coverage_multiplier = length(ARGS) >= 17 ? parse(Float64, ARGS[17]) : DEFAULT_50UM_COVERAGE_MULTIPLIER
+    coverage_multiplier >= 1.0 || error("coverage_multiplier must be at least 1.0")
     use_indexed_anchor = length(ARGS) >= 18 ? parse_bool_arg(ARGS[18]) : DEFAULT_50UM_USE_INDEXED_ANCHOR
     use_astar_routing = length(ARGS) >= 19 ? parse_bool_arg(ARGS[19]) : DEFAULT_50UM_USE_ASTAR_ROUTING
     frontier_candidate_factor = length(ARGS) >= 20 ? parse(Int, ARGS[20]) : DEFAULT_50UM_FRONTIER_CANDIDATE_FACTOR
@@ -194,7 +195,8 @@ function main_50um_gpu()
     target_branches = lowercase(target_arg) == "auto" ?
         ceil(Int, (tree.root_diameter_cm / terminal_cm)^3) :
         parse(Int, target_arg)
-    coverage_count = max(target_branches, ceil(Int, target_branches * coverage_multiplier))
+    target_branches > 0 || error("target branch count must be positive")
+    coverage_count = ceil(Int, target_branches * coverage_multiplier)
     trees = Dict("XCATMainArteries50um" => tree)
 
     println("=" ^ 78)
@@ -240,10 +242,10 @@ function main_50um_gpu()
         target_max_distance_cm=Inf,
         frontier_batch=frontier_batch,
         gamma=3.0,
-        smooth_passes=8,
-        spline_density=3,
+        smooth_passes=0,
+        spline_density=1,
         max_segment_length_cm=max_segment_length_cm,
-        turn_penalty=0.35,
+        turn_penalty=0.0,
         graph_jitter_cm=graph_jitter_cm,
         snap_terminal_to_target=snap_terminal_to_target,
         max_terminal_snap_cm=max_terminal_snap_cm,

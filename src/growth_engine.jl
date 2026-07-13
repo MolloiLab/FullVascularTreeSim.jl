@@ -8,7 +8,8 @@ Optimized with multi-threading and spatial segment indexing.
 _domain_points(domain::VoxelShellDomain) = coverage_target_points(domain; stride=1)
 
 function _viewer_domain_points(domain::VoxelShellDomain; stride::Int=3)
-    return coverage_target_points_blockwise(domain; block_size=max(stride, 1))
+    stride > 0 || error("viewer domain stride must be positive")
+    return coverage_target_points_blockwise(domain; block_size=stride)
 end
 
 function _surface_sample_matrices(surface::XCATNurbsSurface; n_u::Int, n_v::Int, orient_outward::Bool)
@@ -331,7 +332,9 @@ function _territory_floor_counts(branch_names::Vector{String},
     n_trees = length(branch_names)
     min_counts = zeros(Int, n_trees)
     n_points <= 0 && return min_counts
-    frac = clamp(min_initial_territory_fraction, 0.0, 1.0)
+    0.0 <= min_initial_territory_fraction <= 1.0 ||
+        error("min_initial_territory_fraction must be in [0, 1]")
+    frac = min_initial_territory_fraction
     frac <= 0.0 && return min_counts
     max_per_tree = max(max_initial_territory_points_per_tree, 0)
     max_per_tree == 0 && return min_counts
@@ -362,11 +365,13 @@ function _redistribute_branch_caps_by_territory!(branch_caps::Dict{String, Int},
                                                  total_added::Dict{String, Int};
                                                  total_budget::Int,
                                                  weights::Vector{Float64})
-    total_budget = max(total_budget, 0)
+    total_budget >= 0 || error("adaptive branch-cap total_budget must be nonnegative")
     n_trees = length(branch_names)
     n_trees == 0 && return false
     length(owner_counts) == n_trees || error("owner_counts length does not match branch_names")
     length(weights) == n_trees || error("weights length does not match branch_names")
+    all(w -> isfinite(w) && w > 0.0, weights) ||
+        error("adaptive branch-cap weights must be finite and positive")
 
     old_caps = [get(branch_caps, name, 0) for name in branch_names]
     added = [get(total_added, name, 0) for name in branch_names]
@@ -379,9 +384,8 @@ function _redistribute_branch_caps_by_territory!(branch_caps::Dict{String, Int},
     new_caps = copy(floors)
 
     if allocatable > 0
-        weighted = [residual[i] * max(weights[i], 1e-12) for i in 1:n_trees]
+        weighted = [residual[i] * weights[i] for i in 1:n_trees]
         total_weight = sum(weighted)
-        total_weight <= 0.0 && (weighted = Float64.(residual); total_weight = sum(weighted))
         if total_weight > 0.0
             shares = weighted ./ total_weight .* allocatable
             additions = min.(floor.(Int, shares), residual)
@@ -475,7 +479,11 @@ function _enforce_initial_territory_floor!(global_min_dist::Vector{Float64},
             end
             isfinite(d_raw) || continue
             d_eff = d_raw / territory_w_arr[ti]
-            _push_closest_candidate!(candidates, (d_eff, idx, d_eff), candidate_limit)
+            current_eff = isfinite(global_min_dist[idx]) ? global_min_dist[idx] : 0.0
+            # Approximate the constrained territory projection by moving the
+            # points that add the least weighted-distance cost, rather than the
+            # points that are simply closest to the underfilled receiver.
+            _push_closest_candidate!(candidates, (d_eff - current_eff, idx, d_eff), candidate_limit)
         end
 
         sort!(candidates, by=first)
@@ -614,6 +622,19 @@ function _growth_path_resistance_to_vertex(tree::GrowthTree, vertex::Int;
     return resistance
 end
 
+function _growth_path_resistance_to_anchor(tree::GrowthTree, anchor::GrowthAnchor;
+                                           viscosity_poise::Float64=0.035)
+    anchor.segment == 0 && return _growth_path_resistance_to_vertex(tree, anchor.vertex;
+        viscosity_poise=viscosity_poise)
+    seg = anchor.segment
+    start_v = tree.segment_start[seg]
+    partial_length = norm(anchor.point - tree.vertices[start_v])
+    return _growth_path_resistance_to_vertex(tree, start_v;
+            viscosity_poise=viscosity_poise) +
+        _growth_poiseuille_resistance(partial_length, tree.segment_diameter_cm[seg];
+            viscosity_poise=viscosity_poise)
+end
+
 function _growth_vertex_path_resistances(tree::GrowthTree;
                                          viscosity_poise::Float64=0.035)
     path_resistance = zeros(Float64, length(tree.vertices))
@@ -688,6 +709,14 @@ function _growth_path_length_to_vertex(tree::GrowthTree, vertex::Int)
     return path_length
 end
 
+function _growth_path_length_to_anchor(tree::GrowthTree, anchor::GrowthAnchor)
+    anchor.segment == 0 && return _growth_path_length_to_vertex(tree, anchor.vertex)
+    seg = anchor.segment
+    start_v = tree.segment_start[seg]
+    return _growth_path_length_to_vertex(tree, start_v) +
+        norm(anchor.point - tree.vertices[start_v])
+end
+
 function _growth_branchpoint_generation_to_vertex(tree::GrowthTree, vertex::Int)
     branch_gen = 0
     v = vertex
@@ -701,47 +730,42 @@ function _growth_branchpoint_generation_to_vertex(tree::GrowthTree, vertex::Int)
     return max(branch_gen, vertex == tree.root_vertex ? 0 : 1)
 end
 
+function _growth_branchpoint_generation_to_anchor(tree::GrowthTree, anchor::GrowthAnchor)
+    anchor.segment == 0 && return _growth_branchpoint_generation_to_vertex(tree, anchor.vertex)
+    return _growth_branchpoint_generation_to_vertex(tree, tree.segment_start[anchor.segment])
+end
+
 function _candidate_anchor_info(tree::GrowthTree, seg_idx::SegmentSpatialIndex,
                                 point::SVector{3, Float64},
                                 vertex_path_resistance::Vector{Float64},
                                 vertex_path_length::Vector{Float64},
                                 vertex_branch_generation::Vector{Int};
                                 use_indexed_anchor::Bool=false,
-                                split_range=(0.2, 0.8),
+                                split_range=(0.0, 1.0),
+                                terminal_bifurcation_split_fraction::Float64=0.5,
                                 viscosity_poise::Float64=0.035)
-    if isempty(tree.segment_start)
-        root = tree.root_vertex
-        return tree.vertices[root], vertex_path_resistance[root],
-            vertex_path_length[root], vertex_branch_generation[root]
-    end
-
-    seg_id, t, proj, _ = use_indexed_anchor ?
-        _indexed_nearest_segment_projection(seg_idx, point) :
-        _nearest_tree_segment_projection(tree, point)
-    if seg_id == 0
-        root = tree.root_vertex
-        return tree.vertices[root], vertex_path_resistance[root],
-            vertex_path_length[root], vertex_branch_generation[root]
-    end
-
-    start_v = tree.segment_start[seg_id]
-    end_v = tree.segment_end[seg_id]
-    if split_range[1] <= t <= split_range[2]
-        a = tree.vertices[start_v]
-        partial_len = norm(proj - a)
+    split_range = _validate_anchor_split_range(split_range)
+    anchor = use_indexed_anchor ?
+        _find_growth_anchor_indexed(tree, seg_idx, point;
+            split_range=split_range,
+            terminal_bifurcation_split_fraction=terminal_bifurcation_split_fraction) :
+        _find_growth_anchor(tree, point;
+            split_range=split_range,
+            terminal_bifurcation_split_fraction=terminal_bifurcation_split_fraction)
+    if anchor.segment != 0
+        seg_id = anchor.segment
+        start_v = tree.segment_start[seg_id]
+        partial_len = norm(anchor.point - tree.vertices[start_v])
         partial_r = _growth_poiseuille_resistance(partial_len, tree.segment_diameter_cm[seg_id];
             viscosity_poise=viscosity_poise)
-        return proj,
+        return anchor.point,
             vertex_path_resistance[start_v] + partial_r,
             vertex_path_length[start_v] + partial_len,
             vertex_branch_generation[start_v]
     end
-
-    ds = norm(point - tree.vertices[start_v])
-    de = norm(point - tree.vertices[end_v])
-    vid = ds <= de ? start_v : end_v
-    return tree.vertices[vid], vertex_path_resistance[vid],
-        vertex_path_length[vid], vertex_branch_generation[vid]
+    vertex = anchor.vertex
+    return anchor.point, vertex_path_resistance[vertex],
+        vertex_path_length[vertex], vertex_branch_generation[vertex]
 end
 
 function _rank_frontiers_by_hydraulic_score(frontiers::Vector{Int}, tree::GrowthTree,
@@ -759,6 +783,8 @@ function _rank_frontiers_by_hydraulic_score(frontiers::Vector{Int}, tree::Growth
                                             branchpoint_depth_cost_weight::Float64,
                                             hydraulic_reference_length_cm::Float64,
                                             blood_viscosity_poise::Float64,
+                                            anchor_split_range::Tuple{Float64, Float64},
+                                            terminal_bifurcation_split_fraction::Float64,
                                             use_indexed_anchor::Bool)
     rank_candidate_factor <= 0 && return frontiers
     (hydraulic_cost_weight <= 0.0 &&
@@ -779,6 +805,8 @@ function _rank_frontiers_by_hydraulic_score(frontiers::Vector{Int}, tree::Growth
         anchor_point, anchor_r, anchor_len, anchor_branch_gen = _candidate_anchor_info(
             tree, seg_idx, p, vertex_r, vertex_len, vertex_branch_gen;
             use_indexed_anchor=use_indexed_anchor,
+            split_range=anchor_split_range,
+            terminal_bifurcation_split_fraction=terminal_bifurcation_split_fraction,
             viscosity_poise=blood_viscosity_poise)
         route_len = max(norm(p - anchor_point), global_min_dist[idx] * weight)
         new_branch_r = _growth_poiseuille_resistance(route_len, max(tree.terminal_diameter_cm, eps(Float64));
@@ -807,6 +835,23 @@ end
 function _p95_or_nan(values::Vector{Float64})
     isempty(values) && return NaN
     return Statistics.quantile(copy(values), 0.95)
+end
+
+function _stall_progress_update(current_p95::Float64,
+                                reference_p95::Float64,
+                                target_p95::Float64,
+                                min_improvement_cm::Float64,
+                                min_gap_reduction_fraction::Float64)
+    if !isfinite(reference_p95)
+        return (reference=current_p95, rounds=0, observed=0.0, required=0.0)
+    end
+    remaining_gap = isfinite(target_p95) ? max(reference_p95 - target_p95, 0.0) : 0.0
+    required = max(min_improvement_cm, min_gap_reduction_fraction * remaining_gap)
+    observed = reference_p95 - current_p95
+    if observed >= required
+        return (reference=current_p95, rounds=0, observed=observed, required=required)
+    end
+    return (reference=reference_p95, rounds=1, observed=observed, required=required)
 end
 
 function _prune_growth_checkpoints!(checkpoint_dir::AbstractString, keep_last::Int)
@@ -868,7 +913,7 @@ function _write_growth_checkpoint!(checkpoint_dir::AbstractString,
 end
 
 function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
-        effective_supply_radius_cm::Float64=1.25e-3,
+        effective_supply_radius_cm::Float64=0.0,
         capillary_diameter_cm::Float64=8e-4,
         max_new_branches_per_tree::Union{Int, Dict{String, Int}}=120,
         adaptive_branch_caps::Bool=false,
@@ -880,20 +925,27 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         max_path_nodes::Int=20,
         target_p95_distance_cm::Float64=Inf,
         target_max_distance_cm::Float64=Inf,
+        stop_on_coverage_goal::Bool=true,
+        max_stall_rounds::Int=0,
+        stall_warmup_rounds::Int=0,
         frontier_batch::Int=8,
-        smooth_passes::Int=20,
-        spline_density::Int=5,
+        smooth_passes::Int=0,
+        spline_density::Int=1,
         max_segment_length_cm::Float64=0.1,
         max_branch_length_cm::Float64=Inf,
         max_route_tortuosity::Float64=Inf,
         coverage_points_cm::Union{Nothing, Matrix{Float64}}=nothing,
         graph_points_cm::Union{Nothing, Matrix{Float64}}=nothing,
         use_gpu::Bool=gpu_available(),
-        turn_penalty::Float64=0.5,
-        graph_jitter_cm::Float64=-1.0,
+        turn_penalty::Float64=0.0,
+        route_shell_balance_weight::Float64=0.0,
+        graph_jitter_cm::Float64=0.0,
+        graph_jitter_seed::Int=0,
         snap_terminal_to_target::Bool=false,
         max_terminal_snap_cm::Float64=Inf,
-        max_anchor_gap_cm::Float64=-1.0,
+        max_anchor_gap_cm::Float64=0.0,
+        anchor_split_range::Tuple{Float64, Float64}=(0.0, 1.0),
+        terminal_bifurcation_split_fraction::Float64=0.5,
         use_indexed_anchor::Bool=false,
         use_astar_routing::Bool=false,
         frontier_candidate_factor::Int=0,
@@ -914,9 +966,13 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         blood_viscosity_poise::Float64=0.035,
         min_initial_territory_fraction::Float64=0.0,
         max_initial_territory_points_per_tree::Int=1024,
+        maintain_initial_territory_floor::Bool=false,
         precompute_target_graph_indices::Bool=false,
+        max_target_graph_snap_cm::Float64=Inf,
         min_graph_largest_component_fraction::Float64=0.0,
         max_unclaimed_target_fraction::Float64=1.0,
+        stall_min_improvement_cm::Float64=1.0e-6,
+        stall_min_gap_reduction_fraction::Float64=0.0,
         progress_csv_path::Union{Nothing, AbstractString}=nothing,
         checkpoint_dir::Union{Nothing, AbstractString}=nothing,
         checkpoint_interval_seconds::Real=Inf,
@@ -924,14 +980,85 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
 
     points_cm = coverage_points_cm === nothing ? _domain_points(domain) : coverage_points_cm
     route_points_cm = graph_points_cm === nothing ? points_cm : graph_points_cm
-    # Auto-jitter graph points to break grid alignment (default: 1/3 of domain spacing)
-    if graph_jitter_cm < 0.0
-        graph_jitter_cm = domain.spacing_cm[1] * 0.33
+    branch_names = sort(collect(keys(trees)))
+    isempty(branch_names) && error("At least one growth tree is required")
+    n_trees = length(branch_names)
+    n_points = size(points_cm, 1)
+    effective_supply_radius_cm >= 0.0 || error("effective_supply_radius_cm must be nonnegative")
+    capillary_diameter_cm > 0.0 || error("capillary_diameter_cm must be positive")
+    graph_neighbors > 0 || error("graph_neighbors must be positive")
+    min_frontier_separation_cm >= 0.0 || error("min_frontier_separation_cm must be nonnegative")
+    max_path_nodes >= 2 || error("max_path_nodes must be at least 2")
+    target_p95_distance_cm >= 0.0 || error("target_p95_distance_cm must be nonnegative or Inf")
+    target_max_distance_cm >= 0.0 || error("target_max_distance_cm must be nonnegative or Inf")
+    frontier_batch > 0 || error("frontier_batch must be positive")
+    max_segment_length_cm > 0.0 || error("max_segment_length_cm must be positive")
+    max_branch_length_cm >= 0.0 || error("max_branch_length_cm must be nonnegative or Inf")
+    (isinf(max_route_tortuosity) || max_route_tortuosity >= 1.0) ||
+        error("max_route_tortuosity must be at least 1.0 or Inf")
+    max_anchor_gap_cm >= 0.0 || error("max_anchor_gap_cm must be nonnegative; pass an explicit finite value for external fixed-vessel entry")
+    turn_penalty == 0.0 || error("turn_penalty must be 0.0: a direction-dependent cost requires directed-edge path state")
+    route_shell_balance_weight >= 0.0 || error("route_shell_balance_weight must be nonnegative; pass 0.0 for pure graph path cost")
+    graph_jitter_cm >= 0.0 || error("graph_jitter_cm must be nonnegative; pass 0.0 for deterministic graph nodes")
+    graph_jitter_seed >= 0 || error("graph_jitter_seed must be nonnegative")
+    smooth_passes >= 0 || error("smooth_passes must be nonnegative")
+    spline_density >= 1 || error("spline_density must be at least 1")
+    isfinite(terminal_bifurcation_split_fraction) &&
+        0.0 < terminal_bifurcation_split_fraction < 1.0 ||
+        error("terminal_bifurcation_split_fraction must be finite and in (0, 1)")
+    anchor_split_range = _validate_anchor_split_range(anchor_split_range)
+    hydraulic_cost_weight >= 0.0 || error("hydraulic_cost_weight must be nonnegative")
+    hydraulic_rank_candidate_factor >= 0 || error("hydraulic_rank_candidate_factor must be nonnegative")
+    hydraulic_existing_path_weight >= 0.0 || error("hydraulic_existing_path_weight must be nonnegative")
+    path_length_cost_weight >= 0.0 || error("path_length_cost_weight must be nonnegative")
+    branchpoint_depth_cost_weight >= 0.0 || error("branchpoint_depth_cost_weight must be nonnegative")
+    min_hydraulic_score_cm >= 0.0 || error("min_hydraulic_score_cm must be nonnegative")
+    max_branchpoint_generation >= 1 || error("max_branchpoint_generation must be at least 1")
+    0.0 <= min_initial_territory_fraction <= 1.0 ||
+        error("min_initial_territory_fraction must be in [0, 1]")
+    max_initial_territory_points_per_tree >= 0 ||
+        error("max_initial_territory_points_per_tree must be nonnegative")
+    max_target_graph_snap_cm >= 0.0 || error("max_target_graph_snap_cm must be nonnegative or Inf")
+    max_terminal_snap_cm >= 0.0 || error("max_terminal_snap_cm must be nonnegative or Inf")
+    frontier_candidate_factor >= 0 || error("frontier_candidate_factor must be nonnegative")
+    hydraulic_reference_length_cm > 0.0 || error("hydraulic_reference_length_cm must be positive")
+    max_new_branch_resistance_rel >= 0.0 || error("max_new_branch_resistance_rel must be nonnegative or Inf")
+    max_terminal_path_resistance_rel >= 0.0 || error("max_terminal_path_resistance_rel must be nonnegative or Inf")
+    max_terminal_path_length_cm >= 0.0 || error("max_terminal_path_length_cm must be nonnegative or Inf")
+    blood_viscosity_poise > 0.0 || error("blood_viscosity_poise must be positive")
+    0.0 <= min_graph_largest_component_fraction <= 1.0 ||
+        error("min_graph_largest_component_fraction must be in [0, 1]")
+    0.0 <= max_unclaimed_target_fraction <= 1.0 ||
+        error("max_unclaimed_target_fraction must be in [0, 1]")
+    max_stall_rounds >= 0 || error("max_stall_rounds must be nonnegative; pass 0 to disable stall stopping")
+    stall_warmup_rounds >= 0 || error("stall_warmup_rounds must be nonnegative")
+    stall_min_improvement_cm >= 0.0 || error("stall_min_improvement_cm must be nonnegative")
+    0.0 <= stall_min_gap_reduction_fraction <= 1.0 ||
+        error("stall_min_gap_reduction_fraction must be in [0, 1]")
+    max_stall_rounds > 0 && stall_min_improvement_cm == 0.0 && stall_min_gap_reduction_fraction == 0.0 &&
+        error("enabled stall stopping requires a positive absolute or remaining-gap improvement threshold")
+    for name in branch_names
+        cap = max_new_branches_per_tree isa Dict ?
+            get(max_new_branches_per_tree, name, 0) :
+            max_new_branches_per_tree
+        cap >= 0 || error("max_new_branches_per_tree for `$name` must be nonnegative")
+        if tree_weights !== nothing
+            w = Float64(get(tree_weights, name, 1.0))
+            isfinite(w) && w > 0.0 || error("tree_weights[`$name`] must be finite and positive")
+        end
+        if territory_weights !== nothing
+            w = Float64(get(territory_weights, name, 1.0))
+            isfinite(w) && w > 0.0 || error("territory_weights[`$name`] must be finite and positive")
+        end
     end
     if graph_jitter_cm > 0.0
-        route_points_cm = _jitter_points_in_domain(route_points_cm, domain; max_jitter_cm=graph_jitter_cm)
+        route_points_cm = _jitter_points_in_domain(route_points_cm, domain;
+            max_jitter_cm=graph_jitter_cm,
+            rng=Random.MersenneTwister(graph_jitter_seed))
     end
-    graph = build_domain_graph(route_points_cm, domain; k=graph_neighbors)
+    graph = build_domain_graph(route_points_cm, domain;
+        k=graph_neighbors,
+        shell_balance_weight=route_shell_balance_weight)
     sgrid = _build_graph_spatial_grid(graph)
     route_workspace = use_astar_routing ? RouteWorkspace(length(graph.points)) : nothing
     nt = Threads.nthreads()
@@ -939,9 +1066,6 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
     println("[growth] graph spatial grid ready — backend: $(backend_str)")
     flush(stdout)
 
-    branch_names = sort(collect(keys(trees)))
-    n_trees = length(branch_names)
-    n_points = size(points_cm, 1)
     progress_csv = progress_csv_path === nothing ? nothing : String(progress_csv_path)
     checkpoint_dir_str = checkpoint_dir === nothing ? nothing : String(checkpoint_dir)
     checkpoint_interval = Float64(checkpoint_interval_seconds)
@@ -953,7 +1077,7 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         dir = dirname(progress_csv)
         !isempty(dir) && mkpath(dir)
         open(progress_csv, "w") do io
-            println(io, "round,round_seconds,total_added,global_p95_cm,global_max_cm,unclaimed_targets,per_tree_added,per_tree_p95,territory_counts,stall_rounds,hydraulic_rejected,new_branch_resistance_rel_p95,terminal_path_resistance_rel_p95,branch_cap_total,branch_cap_unfilled")
+            println(io, "round,round_seconds,total_added,global_p95_cm,global_max_cm,unclaimed_targets,per_tree_added,per_tree_p95,territory_counts,stall_rounds,stall_reference_p95_cm,stall_observed_improvement_cm,stall_required_improvement_cm,hydraulic_rejected,new_branch_resistance_rel_p95,terminal_path_resistance_rel_p95,branch_cap_total,branch_cap_unfilled")
         end
     end
     branch_caps = Dict{String, Int}()
@@ -961,7 +1085,7 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         cap = max_new_branches_per_tree isa Dict ?
             get(max_new_branches_per_tree, name, 0) :
             max_new_branches_per_tree
-        branch_caps[name] = max(0, cap)
+        branch_caps[name] = cap
     end
     initial_branch_caps = copy(branch_caps)
     branch_cap_budget = sum(values(initial_branch_caps))
@@ -974,16 +1098,13 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
     # per-round growth).
     raw_weights = Float64[]
     for name in branch_names
-        w = tree_weights === nothing ? 1.0 : get(tree_weights, name, 1.0)
-        push!(raw_weights, max(w, 0.0))
+        w = tree_weights === nothing ? 1.0 : Float64(get(tree_weights, name, 1.0))
+        push!(raw_weights, w)
     end
     total_raw_w = sum(raw_weights)
-    if total_raw_w <= 0.0
-        norm_weights = fill(1.0, n_trees)
-    else
-        # Normalize so weights sum to n_trees → per-tree factor ~1 on average
-        norm_weights = raw_weights .* (n_trees / total_raw_w)
-    end
+    total_raw_w > 0.0 || error("sum(tree_weights) must be positive")
+    # Normalize so weights sum to n_trees → per-tree factor ~1 on average
+    norm_weights = raw_weights .* (n_trees / total_raw_w)
     per_tree_batch = [max(1, round(Int, frontier_batch * w)) for w in norm_weights]
     tree_to_batch = Dict(branch_names[i] => per_tree_batch[i] for i in 1:n_trees)
     if tree_weights !== nothing
@@ -998,7 +1119,7 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
     # Without territory_weights, all w=1 (geometric Voronoi = original).
     territory_w_arr = Float64[
         territory_weights === nothing ? 1.0 :
-            max(get(territory_weights, name, 1.0), 1e-9)
+            Float64(get(territory_weights, name, 1.0))
         for name in branch_names
     ]
     # Normalize so max weight = 1, keeping effective distances in a sane range.
@@ -1011,20 +1132,6 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
                 join(["$(branch_names[i])=$(round(territory_w_arr[i]; digits=3))" for i in 1:n_trees], " "))
         flush(stdout)
     end
-
-    hydraulic_cost_weight = max(hydraulic_cost_weight, 0.0)
-    hydraulic_rank_candidate_factor = max(hydraulic_rank_candidate_factor, 0)
-    hydraulic_existing_path_weight = max(hydraulic_existing_path_weight, 0.0)
-    path_length_cost_weight = max(path_length_cost_weight, 0.0)
-    branchpoint_depth_cost_weight = max(branchpoint_depth_cost_weight, 0.0)
-    min_hydraulic_score_cm = max(min_hydraulic_score_cm, 0.0)
-    max_branchpoint_generation = max(max_branchpoint_generation, 1)
-    min_initial_territory_fraction = clamp(min_initial_territory_fraction, 0.0, 1.0)
-    max_initial_territory_points_per_tree = max(max_initial_territory_points_per_tree, 0)
-    min_graph_largest_component_fraction = clamp(min_graph_largest_component_fraction, 0.0, 1.0)
-    max_unclaimed_target_fraction = clamp(max_unclaimed_target_fraction, 0.0, 1.0)
-    hydraulic_reference_length_cm > 0.0 || error("hydraulic_reference_length_cm must be positive")
-    blood_viscosity_poise > 0.0 || error("blood_viscosity_poise must be positive")
     murray_terminal_capacity(capillary_diameter_cm, capillary_diameter_cm;
         gamma=gamma,
         proximal_gamma=proximal_gamma,
@@ -1058,7 +1165,7 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
     hydraulic_ranking_enabled && frontier_candidate_factor <= 1 &&
         @warn "Hydraulic candidate ranking works best with frontier_candidate_factor > 1" frontier_candidate_factor hydraulic_rank_candidate_factor
     if min_initial_territory_fraction > 0.0 && max_initial_territory_points_per_tree > 0
-        println("[growth] initial territory bootstrap: fraction=$(min_initial_territory_fraction) max_points_per_tree=$(max_initial_territory_points_per_tree)")
+        println("[growth] initial territory bootstrap: fraction=$(min_initial_territory_fraction) max_points_per_tree=$(max_initial_territory_points_per_tree) maintain_after_init=$(maintain_initial_territory_floor)")
         flush(stdout)
     end
     if adaptive_branch_caps
@@ -1086,6 +1193,7 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
     if component_reachability
         t_comp = time()
         graph_component, graph_component_count = graph_connected_components(graph)
+        _store_graph_component_labels!(graph, graph_component)
         graph_diag = _graph_component_diagnostics(graph, graph_component, graph_component_count)
         println("[growth] graph connectivity: components=$(graph_diag.components) largest=$(graph_diag.largest_component_nodes)/$(length(graph.points)) ($(round(100 * graph_diag.largest_component_fraction; digits=2))%) isolated=$(graph_diag.isolated_nodes) edges=$(graph_diag.edges)")
         if graph_diag.largest_component_fraction < min_graph_largest_component_fraction
@@ -1099,9 +1207,8 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
             println("[growth] graph components=1 reachability filter not needed ($(round(time()-t_comp; digits=2))s)")
         else
             point_components, target_graph_indices = _coverage_graph_components_and_indices(points_cm, sgrid, graph_component)
-            effective_seed_gap_cm = max_anchor_gap_cm < 0.0 ? max(4.0 * max_segment_length_cm, 0.25) : max_anchor_gap_cm
             tree_components = [
-                _tree_graph_components(trees[name], sgrid, graph_component, effective_seed_gap_cm)
+                _tree_graph_components(trees[name], sgrid, graph_component, max_anchor_gap_cm)
                 for name in branch_names
             ]
             comp_summary = join([
@@ -1121,6 +1228,29 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         flush(stdout)
     elseif !isempty(target_graph_indices)
         println("[growth] target graph indices reused from reachability precompute")
+        flush(stdout)
+    end
+    if !isempty(target_graph_indices)
+        used_graph_nodes = falses(length(graph.points))
+        max_graph_snap_cm = 0.0
+        @inbounds for i in eachindex(target_graph_indices)
+            graph_idx = target_graph_indices[i]
+            used_graph_nodes[graph_idx] = true
+            p = graph.points[graph_idx]
+            dx = points_cm[i, 1] - p[1]
+            dy = points_cm[i, 2] - p[2]
+            dz = points_cm[i, 3] - p[3]
+            max_graph_snap_cm = max(max_graph_snap_cm, sqrt(dx * dx + dy * dy + dz * dz))
+        end
+        unique_target_nodes = count(used_graph_nodes)
+        unique_target_fraction = n_points == 0 ? 1.0 : unique_target_nodes / n_points
+        println("[growth] target-to-graph mapping: unique_nodes=$(unique_target_nodes)/$(n_points) " *
+                "($(round(100 * unique_target_fraction; digits=3))%) max_snap=$(round(max_graph_snap_cm * 10; digits=4)) mm")
+        max_graph_snap_cm <= max_target_graph_snap_cm ||
+            error("[growth] target-to-graph snap guard failed: maximum target snap " *
+                  "$(round(max_graph_snap_cm * 10; digits=4)) mm exceeds limit " *
+                  "$(round(max_target_graph_snap_cm * 10; digits=4)) mm. " *
+                  "Coverage targets must lie on, or locally within, the legal route graph.")
         flush(stdout)
     end
 
@@ -1235,8 +1365,11 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
     end
     round_num = 0
     best_p95 = Inf
+    stall_reference_p95 = Inf
     stall_rounds = 0
-    max_stall_rounds = 20   # stop if p95 hasn't improved in this many rounds
+    stall_observed_improvement_cm = 0.0
+    stall_required_improvement_cm = 0.0
+    stall_stopping_enabled = max_stall_rounds > 0
     raw_dists = Vector{Float64}(undef, n_points)
     owner_counts = copy(initial_owner_counts)
     per_tree_dist_buffers = [Float64[] for _ in 1:n_trees]
@@ -1252,16 +1385,19 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
     last_tree_max = fill(NaN, n_trees)
 
     # Per-tree saturation tracking. Each tree's p95 is computed over its own
-    # owned points (raw distance). When a tree's p95 stalls for max_stall_rounds
-    # rounds, that tree is marked saturated and skipped in subsequent rounds.
+    # owned points (raw distance). If explicitly enabled, a tree whose p95 stalls
+    # for max_stall_rounds after the warmup is marked saturated and skipped.
     # This prevents fast-territory trees (small Voronoi cell) from "catching
     # up" by stretching into already-filled regions while slow-territory trees
     # (big Voronoi cell) are still genuinely improving — the observed effect
     # that previously equalized terminal counts despite weighted-Voronoi
     # initial territory differences.
     tree_best_p95 = Dict(name => Inf for name in branch_names)
+    tree_stall_reference_p95 = Dict(name => Inf for name in branch_names)
     tree_stall = Dict(name => 0 for name in branch_names)
     tree_saturated = Dict(name => false for name in branch_names)
+    stop_reason = "running"
+    coverage_goal_reached = false
 
     while true
         round_started_at = time()
@@ -1270,6 +1406,11 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         round_hydraulic_rejected = 0
         round_new_branch_resistance_rel = Float64[]
         round_terminal_path_resistance_rel = Float64[]
+        round_frontier_seconds = 0.0
+        round_growth_seconds = 0.0
+        round_distance_seconds = 0.0
+        round_floor_seconds = 0.0
+        round_stats_seconds = 0.0
         round_batches = zeros(Int, n_trees)
         for (ti, name) in enumerate(branch_names)
             tree_saturated[name] && continue
@@ -1284,6 +1425,7 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
             expected = round_cap_total > 0 ? n_points * cap / round_cap_total : 0.0
             expected <= 0.0 ? -Inf : (expected - owner_counts[ti]) / max(expected, 1.0)
         end, rev=true)
+        frontier_started_at = time()
         round_frontiers = _choose_competitive_frontiers_by_tree(
             global_min_dist, owner, points_cm;
             max_targets_by_tree=round_batches,
@@ -1291,6 +1433,7 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
             effective_supply_radius_cm=effective_supply_radius_cm,
             weights=territory_w_arr,
             candidate_factor=frontier_candidate_factor)
+        round_frontier_seconds = time() - frontier_started_at
 
         for ti in process_order
             name = branch_names[ti]
@@ -1316,6 +1459,8 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
                     branchpoint_depth_cost_weight=branchpoint_depth_cost_weight,
                     hydraulic_reference_length_cm=hydraulic_reference_length_cm,
                     blood_viscosity_poise=blood_viscosity_poise,
+                    anchor_split_range=anchor_split_range,
+                    terminal_bifurcation_split_fraction=terminal_bifurcation_split_fraction,
                     use_indexed_anchor=use_indexed_anchor)
             end
 
@@ -1326,16 +1471,20 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
             route_geometry_rejected = 0
             hydraulic_rejected = 0
             add_rejected = 0
+            growth_started_at = time()
             for idx in frontiers
                 owner[idx] == ti || continue
                 # global_min_dist is effective; compare raw against supply radius
                 (global_min_dist[idx] * w_ti) <= effective_supply_radius_cm && continue
                 p = SVector(points_cm[idx, 1], points_cm[idx, 2], points_cm[idx, 3])
-                if use_indexed_anchor
-                    anchor_vertex, anchor_point = _choose_anchor_vertex_indexed!(tree, seg_indices[name], p)
-                else
-                    anchor_vertex, anchor_point = _choose_anchor_vertex(tree, p)
-                end
+                anchor = use_indexed_anchor ?
+                    _find_growth_anchor_indexed(tree, seg_indices[name], p;
+                        split_range=anchor_split_range,
+                        terminal_bifurcation_split_fraction=terminal_bifurcation_split_fraction) :
+                    _find_growth_anchor(tree, p;
+                        split_range=anchor_split_range,
+                        terminal_bifurcation_split_fraction=terminal_bifurcation_split_fraction)
+                anchor_point = anchor.point
                 path_seg_before = length(tree.segment_start)
                 source_idx, _ = _nearest_graph_index(sgrid, anchor_point)
                 target_idx = isempty(target_graph_indices) ? first(_nearest_graph_index(sgrid, p)) : target_graph_indices[idx]
@@ -1354,7 +1503,7 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
                 end
                 if snap_terminal_to_target && !isempty(path_points)
                     snap_distance = norm(p - path_points[end])
-                    if snap_distance > 1e-8 &&
+                    if snap_distance > DEGENERATE_SEGMENT_LENGTH_CM &&
                             snap_distance <= max_terminal_snap_cm &&
                             _segment_stays_in_domain(domain, path_points[end], p)
                         push!(path_points, p)
@@ -1377,13 +1526,13 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
                         isfinite(max_terminal_path_resistance_rel)
                     anchor_path_length_cm = (path_length_cost_weight > 0.0 ||
                         isfinite(max_terminal_path_length_cm)) ?
-                        _growth_path_length_to_vertex(tree, anchor_vertex) : 0.0
+                        _growth_path_length_to_anchor(tree, anchor) : 0.0
                     terminal_path_length_cm = anchor_path_length_cm + route_length
                     branchpoint_generation = (branchpoint_depth_cost_weight > 0.0 ||
                         max_branchpoint_generation < typemax(Int)) ?
-                        _growth_branchpoint_generation_to_vertex(tree, anchor_vertex) + 1 : 1
+                        _growth_branchpoint_generation_to_anchor(tree, anchor) + 1 : 1
                     anchor_rel = need_anchor_resistance ?
-                        _growth_path_resistance_to_vertex(tree, anchor_vertex;
+                        _growth_path_resistance_to_anchor(tree, anchor;
                             viscosity_poise=blood_viscosity_poise) / hydraulic_reference_resistance :
                         0.0
                     terminal_path_rel = anchor_rel + new_branch_rel
@@ -1406,14 +1555,18 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
                         continue
                     end
                 end
-                if _add_branch_path!(tree, anchor_vertex, path_points;
+                if _add_branch_path!(tree, anchor, path_points;
                         gamma=gamma,
                         proximal_gamma=proximal_gamma,
                         transition_diameter_cm=murray_transition_diameter_cm,
                         max_branch_length_cm=max_branch_length_cm,
                         max_segment_length_cm=max_segment_length_cm,
-                        domain=domain, max_anchor_gap_cm=max_anchor_gap_cm)
+                        domain=domain,
+                        max_anchor_gap_cm=max_anchor_gap_cm,
+                        terminal_bifurcation_split_fraction=terminal_bifurcation_split_fraction)
                     if use_indexed_anchor && length(tree.segment_start) > path_seg_before
+                        anchor.segment != 0 &&
+                            _refresh_segment_index_segment!(seg_indices[name], tree, anchor.segment)
                         seg_indices[name] = update_segment_index!(seg_indices[name], tree, path_seg_before + 1)
                     end
                     total_added[name] += 1
@@ -1421,12 +1574,11 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
                     round_progress = true
                     local_added >= batch && break
                     total_added[name] >= branch_caps[name] && break
-                elseif use_indexed_anchor && length(tree.segment_start) > path_seg_before
-                    seg_indices[name] = update_segment_index!(seg_indices[name], tree, path_seg_before + 1)
                 else
                     add_rejected += 1
                 end
             end
+            round_growth_seconds += time() - growth_started_at
             if local_added == 0
                 println("[growth-debug] $(name) round=$(round_num) frontiers=$(length(frontiers)) route_empty=$(route_empty) prepared_empty=$(prepared_empty) route_geometry_rejected=$(route_geometry_rejected) hydraulic_rejected=$(hydraulic_rejected) add_rejected=$(add_rejected)")
                 flush(stdout)
@@ -1435,6 +1587,7 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
             # Incremental distance update
             seg_after = length(tree.segment_start)
             if seg_after > seg_before
+                distance_started_at = time()
                 if !use_indexed_anchor
                     seg_indices[name] = update_segment_index!(seg_indices[name], tree, seg_before + 1)
                 end
@@ -1457,12 +1610,14 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
                             seg_indices, branch_names, territory_w_arr)
                     end
                 end
+                round_distance_seconds += time() - distance_started_at
             end
         end
 
         # Status report (convert effective → raw for p95/max so physical
         # thresholds and stall detection remain in cm).
-        if territory_floor_active
+        if territory_floor_active && maintain_initial_territory_floor
+            floor_started_at = time()
             reassigned, unfilled, added_by_tree, floor_counts_now = _enforce_initial_territory_floor!(
                 global_min_dist, owner, points_cm, point_components, tree_components,
                 seg_indices, trees, branch_names, territory_w_arr, territory_floor_counts)
@@ -1478,8 +1633,10 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
                 println("[growth] territory floor maintenance round=$(round_num) reassigned=$(reassigned) unfilled=$(unfilled) floor=[$(floor_summary)]")
                 flush(stdout)
             end
+            round_floor_seconds = time() - floor_started_at
         end
 
+        stats_started_at = time()
         dist_stats = _round_distance_stats!(raw_dists, owner_counts, per_tree_dist_buffers,
             global_min_dist, owner, territory_w_arr)
         current_p50 = dist_stats.p50
@@ -1500,47 +1657,83 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
                 flush(stdout)
             end
         end
+        round_stats_seconds = time() - stats_started_at
 
-        # Per-tree p95 + saturation update. Compute p95 over owned points
-        # only, advance per-tree stall counter, mark tree saturated when its
-        # local stall reaches the threshold.
-        if n_trees == 1
-            name = branch_names[1]
-            tree_p95 = tree_saturated[name] ? tree_best_p95[name] : last_tree_p95[1]
-            last_tree_p95[1] = tree_p95
-            if !tree_saturated[name]
-                if tree_p95 < tree_best_p95[name] - 1e-6
-                    tree_best_p95[name] = tree_p95
-                    tree_stall[name] = 0
-                else
-                    tree_stall[name] += 1
-                end
-                if round_num > 10 && tree_stall[name] >= max_stall_rounds
-                    tree_saturated[name] = true
-                    println("[growth] $(name) saturated: p95 stalled at $(round(tree_best_p95[name]; digits=5)) cm after $(total_added[name]) branches")
-                    flush(stdout)
-                end
-            end
-        else
-            for (ti, name) in enumerate(branch_names)
-                if tree_saturated[name]
-                    last_tree_p95[ti] = tree_best_p95[name]
-                    continue
-                end
-                tree_p95 = last_tree_p95[ti]
-                if tree_p95 < tree_best_p95[name] - 1e-6
-                    tree_best_p95[name] = tree_p95
-                    tree_stall[name] = 0
-                else
-                    tree_stall[name] += 1
-                end
-                if round_num > 10 && tree_stall[name] >= max_stall_rounds
-                    tree_saturated[name] = true
-                    println("[growth] $(name) saturated: p95 stalled at $(round(tree_best_p95[name]; digits=5)) cm after $(total_added[name]) branches")
-                    flush(stdout)
-                end
+        p95_enabled_now = isfinite(target_p95_distance_cm)
+        max_enabled_now = isfinite(target_max_distance_cm)
+        coverage_goal_now = (p95_enabled_now || max_enabled_now) &&
+            (!p95_enabled_now || current_p95 <= target_p95_distance_cm) &&
+            (!max_enabled_now || current_max <= target_max_distance_cm)
+        if coverage_goal_now && !stop_on_coverage_goal
+            for name in branch_names
+                tree_saturated[name] = false
+                tree_stall[name] = 0
             end
         end
+
+        # A stall reset requires cumulative progress from a fixed reference,
+        # not a numerically tiny one-round improvement. The relative term is
+        # measured against the remaining distance to the declared p95 goal.
+        for (ti, name) in enumerate(branch_names)
+            if tree_saturated[name]
+                last_tree_p95[ti] = tree_best_p95[name]
+                continue
+            end
+            tree_p95 = last_tree_p95[ti]
+            isfinite(tree_p95) && (tree_best_p95[name] = min(tree_best_p95[name], tree_p95))
+            if round_num <= stall_warmup_rounds
+                tree_stall_reference_p95[name] = tree_p95
+                tree_stall[name] = 0
+            else
+                progress = _stall_progress_update(tree_p95, tree_stall_reference_p95[name],
+                    target_p95_distance_cm, stall_min_improvement_cm,
+                    stall_min_gap_reduction_fraction)
+                tree_stall_reference_p95[name] = progress.reference
+                tree_stall[name] = progress.rounds == 0 ? 0 : tree_stall[name] + 1
+            end
+            if stall_stopping_enabled && !(coverage_goal_now && !stop_on_coverage_goal) &&
+                    round_num > stall_warmup_rounds &&
+                    tree_stall[name] >= max_stall_rounds
+                tree_saturated[name] = true
+                println("[growth] $(name) saturated: p95 failed the cumulative progress criterion " *
+                        "for $(tree_stall[name]) rounds at $(round(tree_p95; digits=5)) cm " *
+                        "after $(total_added[name]) branches")
+                flush(stdout)
+            end
+        end
+
+        # Stopping criteria and global cumulative-progress state are updated
+        # before the CSV row so monitoring always sees the current counter.
+        all_maxed = all(total_added[name] >= branch_caps[name] for name in branch_names)
+        p95_enabled = isfinite(target_p95_distance_cm)
+        max_enabled = isfinite(target_max_distance_cm)
+        p95_ok = !p95_enabled || current_p95 <= target_p95_distance_cm
+        max_ok = !max_enabled || current_max <= target_max_distance_cm
+        coverage_goal_reached = (p95_enabled || max_enabled) && p95_ok && max_ok
+        all_saturated = all(values(tree_saturated))
+        isfinite(current_p95) && (best_p95 = min(best_p95, current_p95))
+        if coverage_goal_reached && !stop_on_coverage_goal
+            stall_reference_p95 = current_p95
+            stall_rounds = 0
+            stall_observed_improvement_cm = 0.0
+            stall_required_improvement_cm = 0.0
+        elseif round_num <= stall_warmup_rounds
+            stall_reference_p95 = current_p95
+            stall_rounds = 0
+            stall_observed_improvement_cm = 0.0
+            stall_required_improvement_cm = 0.0
+        else
+            progress = _stall_progress_update(current_p95, stall_reference_p95,
+                target_p95_distance_cm, stall_min_improvement_cm,
+                stall_min_gap_reduction_fraction)
+            stall_reference_p95 = progress.reference
+            stall_rounds = progress.rounds == 0 ? 0 : stall_rounds + 1
+            stall_observed_improvement_cm = progress.observed
+            stall_required_improvement_cm = progress.required
+        end
+        coverage_stalled = stall_stopping_enabled &&
+            round_num > stall_warmup_rounds &&
+            stall_rounds >= max_stall_rounds
 
         if round_num <= 3 || round_num % 5 == 0
             round_seconds = round(time() - round_started_at; digits=2)
@@ -1552,7 +1745,8 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
             hydraulic_msg = hydraulic_guards_enabled ?
                 " hydraulic_rejected=$(round_hydraulic_rejected) newR95=$(round(new_branch_rel_p95; digits=3)) pathR95=$(round(terminal_path_rel_p95; digits=3))" :
                 ""
-            println("[growth] round=$(round_num) seconds=$(round_seconds) added=[$(added_str)] global_p95=$(round(current_p95; digits=5)) tree_p95=[$(tree_p95_str)] territory=[$(territory_counts)]$(hydraulic_msg)")
+            timing_msg = " timings=[frontier=$(round(round_frontier_seconds; digits=2))s growth=$(round(round_growth_seconds; digits=2))s distance=$(round(round_distance_seconds; digits=2))s floor=$(round(round_floor_seconds; digits=2))s stats=$(round(round_stats_seconds; digits=2))s]"
+            println("[growth] round=$(round_num) seconds=$(round_seconds) added=[$(added_str)] global_p95=$(round(current_p95; digits=5)) tree_p95=[$(tree_p95_str)] territory=[$(territory_counts)]$(hydraulic_msg)$(timing_msg)")
             if progress_csv !== nothing
                 open(progress_csv, "a") do io
                     println(io, join((
@@ -1566,6 +1760,9 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
                         csv_cell(tree_p95_str),
                         csv_cell(territory_counts),
                         stall_rounds,
+                        stall_reference_p95,
+                        stall_observed_improvement_cm,
+                        stall_required_improvement_cm,
                         round_hydraulic_rejected,
                         new_branch_rel_p95,
                         terminal_path_rel_p95,
@@ -1577,28 +1774,39 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
             flush(stdout)
         end
 
-        # Stopping criteria
-        all_maxed = all(total_added[name] >= branch_caps[name] for name in branch_names)
-        p95_ok = isfinite(target_p95_distance_cm) && current_p95 <= target_p95_distance_cm
-        max_ok = isfinite(target_max_distance_cm) && current_max <= target_max_distance_cm
-        all_saturated = all(values(tree_saturated))
-
-        # Global stall detection (fallback for unweighted runs / sanity check)
-        if current_p95 < best_p95 - 1e-6
-            best_p95 = current_p95
-            stall_rounds = 0
-        else
-            stall_rounds += 1
+        should_stop = false
+        if coverage_goal_reached && stop_on_coverage_goal
+            stop_reason = "coverage_goal_reached"
+            println("[growth] STOP: coverage goal reached p95=$(round(current_p95; digits=5)) cm max=$(round(current_max; digits=5)) cm")
+            should_stop = true
+        elseif all_maxed
+            if coverage_goal_reached
+                stop_reason = "branch_cap_reached_with_coverage"
+                println("[growth] STOP: requested branch cap reached with coverage goal satisfied p95=$(round(current_p95; digits=5)) cm")
+            else
+                stop_reason = "branch_cap_reached_before_coverage"
+                println("[growth] STOP: branch cap reached before coverage goal p95=$(round(current_p95; digits=5)) cm")
+            end
+            should_stop = true
+        elseif all_saturated && !coverage_goal_reached
+            stop_reason = "all_trees_stalled"
+            println("[growth] STOP: all trees failed the cumulative p95 progress criterion")
+            should_stop = true
+        elseif !round_progress
+            stop_reason = coverage_goal_reached ?
+                "no_branch_progress_before_count" : "no_branch_progress"
+            println("[growth] STOP: no valid branch could be added " *
+                (coverage_goal_reached ? "before the requested branch count" : "before coverage goal"))
+            should_stop = true
+        elseif coverage_stalled && !coverage_goal_reached
+            stop_reason = "global_p95_stalled"
+            println("[growth] STOP: global p95 failed cumulative progress for $(stall_rounds) rounds; " *
+                    "reference=$(round(stall_reference_p95; digits=5)) cm " *
+                    "observed=$(round(stall_observed_improvement_cm; digits=6)) cm " *
+                    "required=$(round(stall_required_improvement_cm; digits=6)) cm")
+            should_stop = true
         end
-        coverage_stalled = stall_rounds >= max_stall_rounds
-
-        if all_saturated
-            println("[growth] STOP: all trees saturated (per-tree p95 stalled)")
-            flush(stdout)
-        elseif coverage_stalled && round_num > 10
-            println("[growth] STOP: global p95 stalled at $(round(best_p95; digits=5)) cm for $(stall_rounds) rounds")
-            flush(stdout)
-        end
+        should_stop && flush(stdout)
 
         if checkpoint_enabled && (time() - last_checkpoint_at) >= checkpoint_interval
             try
@@ -1625,7 +1833,7 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
             end
         end
 
-        (all_saturated || all_maxed || (p95_ok && max_ok) || !round_progress || (coverage_stalled && round_num > 10)) && break
+        should_stop && break
     end
 
     # Free GPU resources if used
@@ -1633,9 +1841,20 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         _gpu_free!(gpu_state)
     end
 
-    # Note: XCAT segment diameters are Murray-derived during growth (same as grown
-    # segments). Only the root (ostium) segment retains its original XCAT diameter.
-    # No post-processing junction smoothing needed.
+    # Fail closed before export if growth violated the rooted-tree or supplied
+    # fixed-anatomy capacity contracts.
+    for name in branch_names
+        topology = assert_tree_topology!(trees[name])
+        capacity = assert_fixed_segment_capacity!(trees[name];
+            gamma=gamma,
+            proximal_gamma=proximal_gamma,
+            transition_diameter_cm=murray_transition_diameter_cm)
+        domain_audit = assert_growth_domain!(trees[name], domain;
+            max_xcat_entry_gap_cm=max_anchor_gap_cm)
+        println("[growth-audit] $(name) topology=valid max_children=$(topology.max_children) " *
+                "fixed_capacity=valid max_utilization=$(round(capacity.max_utilization; digits=6)) " *
+                "domain=valid fixed_entries=$(domain_audit.allowed_xcat_entries)")
+    end
 
     # Final per-tree stats (THREADED distance computation)
     territories = Dict(name => Int[] for name in branch_names)
@@ -1665,6 +1884,20 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         initial_branch_cap_total=branch_cap_budget,
         branch_cap_unfilled=sum(max(branch_caps[name] - total_added[name], 0) for name in branch_names),
         adaptive_branch_caps=adaptive_branch_caps,
+        maintain_initial_territory_floor=maintain_initial_territory_floor,
+        stop_reason=stop_reason,
+        coverage_goal_reached=coverage_goal_reached,
+        stop_on_coverage_goal=stop_on_coverage_goal,
+        target_p95_distance_cm=target_p95_distance_cm,
+        target_max_distance_cm=target_max_distance_cm,
+        max_stall_rounds=max_stall_rounds,
+        stall_warmup_rounds=stall_warmup_rounds,
+        stall_min_improvement_cm=stall_min_improvement_cm,
+        stall_min_gap_reduction_fraction=stall_min_gap_reduction_fraction,
+        stall_reference_p95_cm=stall_reference_p95,
+        stall_observed_improvement_cm=stall_observed_improvement_cm,
+        stall_required_improvement_cm=stall_required_improvement_cm,
+        stall_stopping_enabled=stall_stopping_enabled,
     )
     for (ti, name) in enumerate(branch_names)
         idxs = territories[name]
@@ -1729,6 +1962,7 @@ function run_growth(config::OrganConfig; output_dir::String="output")
         outer_samples=config.outer_samples,
         cavity_samples=config.cavity_samples,
         dilation_radius=config.dilation_radius,
+        tube_cavity_max_distance_cm=config.tube_cavity_max_distance_cm,
         coarse_seed_cm=config.coarse_seed_cm)
 
     println("[run_growth] initializing vessel trees (mode=$(config.growth_mode))...")
@@ -1748,7 +1982,9 @@ function run_growth(config::OrganConfig; output_dir::String="output")
         for spec in config.vessel_trees
             haskey(xcat_trees, spec.name) || continue
             growth_trees[spec.name] = growth_tree_from_xcat(spec.name, xcat_trees[spec.name];
-                terminal_diameter_cm=config.terminal_diameter_cm)
+                terminal_diameter_cm=config.terminal_diameter_cm,
+                root_diameter_cm=spec.root_capacity_diameter_cm > 0.0 ? spec.root_capacity_diameter_cm : nothing,
+                root_capacity_diameter_mode=spec.root_capacity_diameter_mode)
         end
     elseif config.growth_mode == :seed_point
         for spec in config.vessel_trees
@@ -1760,11 +1996,15 @@ function run_growth(config::OrganConfig; output_dir::String="output")
     end
     isempty(growth_trees) && error("No vessel trees were initialized. Check config.")
 
-    coverage_block = max(config.coverage_stride, 1)
+    config.coverage_stride > 0 || error("coverage_stride must be positive")
+    config.graph_stride >= 0 || error("graph_stride must be nonnegative; use 0 to match coverage_stride")
+    coverage_block = config.coverage_stride
     route_block = config.graph_stride <= 0 ? coverage_block : config.graph_stride
     coverage_points = coverage_target_points_blockwise(domain; block_size=coverage_block)
     graph_points = coverage_target_points_blockwise(domain; block_size=route_block)
-    graph_points = _jitter_points_in_domain(graph_points, domain; max_jitter_cm=config.graph_jitter_cm)
+    graph_points = _jitter_points_in_domain(graph_points, domain;
+        max_jitter_cm=config.graph_jitter_cm,
+        rng=Random.MersenneTwister(config.graph_jitter_seed))
     println("[run_growth] coverage=$(size(coverage_points,1)) graph=$(size(graph_points,1)) points")
     flush(stdout)
 
@@ -1785,6 +2025,8 @@ function run_growth(config::OrganConfig; output_dir::String="output")
         max_segment_length_cm=config.max_segment_length_cm,
         target_p95_distance_cm=config.target_p95_distance_cm,
         target_max_distance_cm=config.target_max_distance_cm,
+        max_stall_rounds=config.max_stall_rounds,
+        stall_warmup_rounds=config.stall_warmup_rounds,
         hydraulic_cost_weight=config.hydraulic_cost_weight,
         hydraulic_rank_candidate_factor=config.hydraulic_rank_candidate_factor,
         hydraulic_reference_length_cm=config.hydraulic_reference_length_cm,
@@ -1795,8 +2037,13 @@ function run_growth(config::OrganConfig; output_dir::String="output")
         blood_viscosity_poise=config.blood_viscosity_poise,
         min_initial_territory_fraction=config.min_initial_territory_fraction,
         max_initial_territory_points_per_tree=config.max_initial_territory_points_per_tree,
+        maintain_initial_territory_floor=config.maintain_initial_territory_floor,
         turn_penalty=config.turn_penalty,
-        graph_jitter_cm=0.0)  # jitter already applied above from config
+        route_shell_balance_weight=config.route_shell_balance_weight,
+        anchor_split_range=config.anchor_split_range,
+        terminal_bifurcation_split_fraction=config.terminal_bifurcation_split_fraction,
+        graph_jitter_cm=0.0,
+        graph_jitter_seed=config.graph_jitter_seed)  # jitter already applied above from config
 
     println("[run_growth] exporting CSVs...")
     flush(stdout)

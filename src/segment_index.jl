@@ -31,6 +31,41 @@ end
     return ix + (iy - 1) * idx.dims[1] + (iz - 1) * idx.dims[1] * idx.dims[2]
 end
 
+function _segment_index_max_ring(idx::SegmentSpatialIndex, cx::Int, cy::Int, cz::Int)
+    return max(cx - 1, idx.dims[1] - cx,
+               cy - 1, idx.dims[2] - cy,
+               cz - 1, idx.dims[3] - cz)
+end
+
+function _segment_index_unvisited_distance2(idx::SegmentSpatialIndex,
+                                            cx::Int, cy::Int, cz::Int, ring::Int,
+                                            x::Float64, y::Float64, z::Float64)
+    lo_x = max(1, cx - ring); hi_x = min(idx.dims[1], cx + ring)
+    lo_y = max(1, cy - ring); hi_y = min(idx.dims[2], cy + ring)
+    lo_z = max(1, cz - ring); hi_z = min(idx.dims[3], cz + ring)
+    cs = idx.cell_size
+    lower2 = Inf
+    if lo_x > 1
+        lower2 = min(lower2, max(x - (idx.origin[1] + (lo_x - 1) * cs), 0.0)^2)
+    end
+    if hi_x < idx.dims[1]
+        lower2 = min(lower2, max(idx.origin[1] + hi_x * cs - x, 0.0)^2)
+    end
+    if lo_y > 1
+        lower2 = min(lower2, max(y - (idx.origin[2] + (lo_y - 1) * cs), 0.0)^2)
+    end
+    if hi_y < idx.dims[2]
+        lower2 = min(lower2, max(idx.origin[2] + hi_y * cs - y, 0.0)^2)
+    end
+    if lo_z > 1
+        lower2 = min(lower2, max(z - (idx.origin[3] + (lo_z - 1) * cs), 0.0)^2)
+    end
+    if hi_z < idx.dims[3]
+        lower2 = min(lower2, max(idx.origin[3] + hi_z * cs - z, 0.0)^2)
+    end
+    return lower2
+end
+
 """
     build_segment_index(tree::GrowthTree; cell_size=0.0) -> SegmentSpatialIndex
 
@@ -113,12 +148,11 @@ function _indexed_segment_distance(idx::SegmentSpatialIndex, px::Float64, py::Fl
 
     cix, ciy, ciz = _seg_cell_idx(idx, px, py, pz)
     best_d2 = Inf
-    cs = idx.cell_size
+    max_ring = _segment_index_max_ring(idx, cix, ciy, ciz)
 
-    # Search expanding rings; stop when ring distance exceeds current best
-    for ring in 0:max(idx.dims[1], idx.dims[2], idx.dims[3])
-        ring_dist = (ring - 1) * cs
-        ring_dist * ring_dist > best_d2 && ring > 0 && break
+    # Search expanding rings and stop only when the unvisited-cell lower bound
+    # proves that no unseen segment bounding box can improve the result.
+    for ring in 0:max_ring
 
         for dz in -ring:ring
             iz = ciz + dz
@@ -140,6 +174,8 @@ function _indexed_segment_distance(idx::SegmentSpatialIndex, px::Float64, py::Fl
                 end
             end
         end
+        best_d2 < _segment_index_unvisited_distance2(
+            idx, cix, ciy, ciz, ring, px, py, pz) && break
     end
 
     return sqrt(best_d2)
@@ -159,7 +195,7 @@ Squared distance from point to segment s (inlined for speed).
     apy = py - idx.ay[s]
     apz = pz - idx.az[s]
     denom = abx*abx + aby*aby + abz*abz
-    if denom <= 1e-24
+    if denom <= DEGENERATE_SEGMENT_LENGTH2_CM
         return apx*apx + apy*apy + apz*apz
     end
     t = clamp((apx*abx + apy*aby + apz*abz) / denom, 0.0, 1.0)
@@ -178,7 +214,7 @@ end
     apy = py - idx.ay[s]
     apz = pz - idx.az[s]
     denom = abx*abx + aby*aby + abz*abz
-    t = denom <= 1e-24 ? 0.0 : clamp((apx*abx + apy*aby + apz*abz) / denom, 0.0, 1.0)
+    t = denom <= DEGENERATE_SEGMENT_LENGTH2_CM ? 0.0 : clamp((apx*abx + apy*aby + apz*abz) / denom, 0.0, 1.0)
     qx = idx.ax[s] + t * abx
     qy = idx.ay[s] + t * aby
     qz = idx.az[s] + t * abz
@@ -197,11 +233,9 @@ function _indexed_nearest_segment_projection(idx::SegmentSpatialIndex,
     best_seg = 0
     best_t = 0.0
     best_q = point
-    cs = idx.cell_size
+    max_ring = _segment_index_max_ring(idx, cix, ciy, ciz)
 
-    for ring in 0:max(idx.dims[1], idx.dims[2], idx.dims[3])
-        ring_dist = (ring - 1) * cs
-        ring_dist * ring_dist > best_d2 && ring > 0 && break
+    for ring in 0:max_ring
 
         for dz in -ring:ring
             iz = ciz + dz
@@ -227,6 +261,8 @@ function _indexed_nearest_segment_projection(idx::SegmentSpatialIndex,
                 end
             end
         end
+        best_d2 < _segment_index_unvisited_distance2(
+            idx, cix, ciy, ciz, ring, px, py, pz) && break
     end
 
     best_seg == 0 && return 0, 0.0, point, Inf
@@ -242,25 +278,35 @@ function _refresh_segment_index_segment!(idx::SegmentSpatialIndex, tree::GrowthT
     return idx
 end
 
-function _choose_anchor_vertex_indexed!(tree::GrowthTree, idx::SegmentSpatialIndex,
-                                        point::SVector{3, Float64}; split_range=(0.2, 0.8))
+function _find_growth_anchor_indexed(tree::GrowthTree, idx::SegmentSpatialIndex,
+                                     point::SVector{3, Float64};
+                                     split_range=(0.0, 1.0),
+                                     terminal_bifurcation_split_fraction::Float64=0.5)
+    split_range = _validate_anchor_split_range(split_range)
     seg_id, t, proj, _ = _indexed_nearest_segment_projection(idx, point)
     if seg_id == 0
-        return tree.root_vertex, tree.vertices[tree.root_vertex]
+        return GrowthAnchor(tree.root_vertex, 0, tree.vertices[tree.root_vertex])
     end
-    if split_range[1] <= t <= split_range[2]
-        old_nseg = length(tree.segment_start)
-        mid = _split_segment!(tree, seg_id, proj)
+    return _growth_anchor_from_projection(tree, seg_id, t, proj, point;
+        split_range=split_range,
+        terminal_bifurcation_split_fraction=terminal_bifurcation_split_fraction)
+end
+
+function _choose_anchor_vertex_indexed!(tree::GrowthTree, idx::SegmentSpatialIndex,
+                                        point::SVector{3, Float64};
+                                        split_range=(0.0, 1.0),
+                                        terminal_bifurcation_split_fraction::Float64=0.5)
+    anchor = _find_growth_anchor_indexed(tree, idx, point;
+        split_range=split_range,
+        terminal_bifurcation_split_fraction=terminal_bifurcation_split_fraction)
+    old_nseg = length(tree.segment_start)
+    vertex = _commit_growth_anchor!(tree, anchor)
+    if anchor.segment != 0 && old_nseg < length(tree.segment_start)
+        seg_id = anchor.segment
         _refresh_segment_index_segment!(idx, tree, seg_id)
-        old_nseg < length(tree.segment_start) && update_segment_index!(idx, tree, old_nseg + 1)
-        return mid, proj
+        update_segment_index!(idx, tree, old_nseg + 1)
     end
-    start_v = tree.segment_start[seg_id]
-    end_v = tree.segment_end[seg_id]
-    ds = norm(point - tree.vertices[start_v])
-    de = norm(point - tree.vertices[end_v])
-    vid = ds <= de ? start_v : end_v
-    return vid, tree.vertices[vid]
+    return vertex, tree.vertices[vertex]
 end
 
 """

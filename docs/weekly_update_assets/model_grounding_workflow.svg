@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900">
+  <defs>
+    <marker id="arrow" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto">
+      <path d="M0,0 L12,6 L0,12 Z" fill="#64748b"/>
+    </marker>
+    <style>
+      .bg { fill: #f8fafc; }
+      .title { font: 700 44px Helvetica, Arial, sans-serif; fill: #0f172a; }
+      .subtitle { font: 400 22px Helvetica, Arial, sans-serif; fill: #475569; }
+      .box { fill: #ffffff; stroke: #cbd5e1; stroke-width: 2.5; rx: 18; }
+      .box-blue { fill: #eff6ff; stroke: #93c5fd; stroke-width: 2.5; rx: 18; }
+      .box-green { fill: #ecfdf5; stroke: #86efac; stroke-width: 2.5; rx: 18; }
+      .box-amber { fill: #fffbeb; stroke: #fcd34d; stroke-width: 2.5; rx: 18; }
+      .box-red { fill: #fef2f2; stroke: #fca5a5; stroke-width: 2.5; rx: 18; }
+      .label { font: 700 22px Helvetica, Arial, sans-serif; fill: #0f172a; }
+      .body { font: 400 17px Helvetica, Arial, sans-serif; fill: #334155; }
+      .small { font: 400 15px Helvetica, Arial, sans-serif; fill: #64748b; }
+      .arrow { stroke: #64748b; stroke-width: 3; fill: none; marker-end: url(#arrow); }
+      .section { font: 700 20px Helvetica, Arial, sans-serif; fill: #2563eb; }
+    </style>
+  </defs>
+  <rect class="bg" width="1600" height="900"/>
+  <text class="title" x="92" y="92">Grounded simulation workflow after this week</text>
+  <text class="subtitle" x="92" y="132">Input anatomy stays fixed; derived quantities are explicit equations and audited outputs</text>
+
+  <text class="section" x="115" y="205">Supplied inputs</text>
+  <rect class="box-blue" x="92" y="225" width="310" height="175"/>
+  <text class="label" x="120" y="270">XCAT anatomy</text>
+  <text class="body" x="120" y="304">NRB soft-tissue surfaces</text>
+  <text class="body" x="120" y="330">fixed artery centerlines</text>
+  <text class="body" x="120" y="356">fixed vein centerlines</text>
+  <text class="small" x="120" y="383">not derived or removed</text>
+
+  <rect class="box-blue" x="92" y="485" width="310" height="160"/>
+  <text class="label" x="120" y="530">Run design inputs</text>
+  <text class="body" x="120" y="564">terminal diameter</text>
+  <text class="body" x="120" y="590">target count / mode</text>
+  <text class="body" x="120" y="616">route mask and output policy</text>
+
+  <line class="arrow" x1="420" y1="312" x2="515" y2="312"/>
+  <line class="arrow" x1="420" y1="565" x2="515" y2="565"/>
+
+  <text class="section" x="540" y="205">Derived model</text>
+  <rect class="box" x="515" y="225" width="330" height="170"/>
+  <text class="label" x="545" y="270">Domain and sampling</text>
+  <text class="body" x="545" y="304">voxel masks from surfaces</text>
+  <text class="body" x="545" y="330">deterministic target samples</text>
+  <text class="body" x="545" y="356">r = (3V / 4 pi N)^(1/3)</text>
+
+  <rect class="box-green" x="515" y="485" width="330" height="160"/>
+  <text class="label" x="545" y="530">Connected scaffold</text>
+  <text class="body" x="545" y="564">single arterial graph</text>
+  <text class="body" x="545" y="590">nearest endpoint attachments</text>
+  <text class="body" x="545" y="616">5 mm max-gap guard</text>
+
+  <line class="arrow" x1="865" y1="312" x2="960" y2="312"/>
+  <line class="arrow" x1="865" y1="565" x2="960" y2="565"/>
+
+  <rect class="box" x="960" y="225" width="350" height="170"/>
+  <text class="label" x="990" y="270">Territory growth</text>
+  <text class="body" x="990" y="304">weighted nearest-tree owner</text>
+  <text class="body" x="990" y="330">frontiers outside supply radius</text>
+  <text class="body" x="990" y="356">shortest feasible route paths</text>
+
+  <rect class="box" x="960" y="485" width="350" height="160"/>
+  <text class="label" x="990" y="530">Physics relations</text>
+  <text class="body" x="990" y="564">Murray diameter law</text>
+  <text class="body" x="990" y="590">Poiseuille resistance audits</text>
+  <text class="body" x="990" y="616">hydraulic and path penalties</text>
+
+  <line class="arrow" x1="1318" y1="312" x2="1410" y2="385"/>
+  <line class="arrow" x1="1318" y1="565" x2="1410" y2="510"/>
+
+  <text class="section" x="1410" y="205">Outputs</text>
+  <rect class="box-amber" x="1360" y="225" width="150" height="420"/>
+  <text class="label" x="1385" y="270">Audits</text>
+  <text class="body" x="1385" y="310">p95 final</text>
+  <text class="body" x="1385" y="336">geometry</text>
+  <text class="body" x="1385" y="382">topology</text>
+  <text class="body" x="1385" y="408">diameter</text>
+  <text class="body" x="1385" y="454">terminal</text>
+  <text class="body" x="1385" y="480">paths</text>
+  <text class="body" x="1385" y="526">FlowSim</text>
+  <text class="body" x="1385" y="552">arterial</text>
+  <text class="body" x="1385" y="578">CSV</text>
+
+  <rect class="box-red" x="410" y="720" width="780" height="95"/>
+  <text class="label" x="440" y="760">New acceptance rule</text>
+  <text class="body" x="440" y="792">A fast subdivision run is not accepted unless the exported final arterial CSV independently audits near the 8um target scale.</text>
+</svg>

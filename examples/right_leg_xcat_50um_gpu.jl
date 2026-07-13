@@ -10,7 +10,8 @@ Usage:
     julia --project=. examples/right_leg_xcat_50um_gpu.jl [terminal_um] [output_dir] [nrb_path] [target_branches_or_auto] [frontier_batch] [graph_block_size] [min_frontier_separation_cm] [max_segment_length_cm] [graph_neighbors] [max_path_nodes] [graph_jitter_cm] [snap_terminal_to_target] [max_terminal_snap_cm] [coverage_multiplier] [use_indexed_anchor] [use_astar_routing] [frontier_candidate_factor] [fixed_vein_exports] [max_anchor_gap_cm] [growth_artery_seeds] [growth_artery_min_length_cm] [fixed_artery_min_length_cm] [fixed_vein_min_length_cm]
 """
 
-include(joinpath(@__DIR__, "right_leg_xcat_trial.jl"))
+isdefined(@__MODULE__, :XCATSeedPath) ||
+    include(joinpath(@__DIR__, "right_leg_xcat_trial.jl"))
 
 using CUDA
 using Dates
@@ -25,28 +26,40 @@ const RIGHT_LEG_50UM_TREE_NAME = "XCATRightLegCorrected50um"
 const RIGHT_LEG_50UM_NRB_COORDINATE_SCALE = 0.1
 const RIGHT_LEG_50UM_NRB_DOMAIN_VOXEL_SPACING_CM = 0.1
 const RIGHT_LEG_50UM_NRB_DOMAIN_SAMPLES = (48, 48)
-const RIGHT_LEG_50UM_EXPLICIT_TERMINAL_UM = 200.0
+const RIGHT_LEG_50UM_EXPLICIT_TERMINAL_UM = 8.0 * cbrt(16.0)
 const RIGHT_LEG_50UM_MIN_EXPLICIT_ROUTED_TERMINAL_UM = 20.0
 const RIGHT_LEG_50UM_TERMINAL_BED_LENGTH_CM = 0.05
 const RIGHT_LEG_50UM_DISTAL_MURRAY_GAMMA = 3.0
 const RIGHT_LEG_50UM_PROXIMAL_MURRAY_GAMMA = 2.0
-const RIGHT_LEG_50UM_MURRAY_TRANSITION_UM = RIGHT_LEG_50UM_EXPLICIT_TERMINAL_UM
+const RIGHT_LEG_50UM_MURRAY_TRANSITION_UM = 200.0
+const RIGHT_LEG_50UM_SUBDIVISION_LD_RATIO = 12.0
 const RIGHT_LEG_50UM_SUBDIVISION_MAX_LD_RATIO = 25.0
 const RIGHT_LEG_50UM_SUBDIVISION_CLIP_BELOW_UM = 0.0
+const RIGHT_LEG_50UM_SUBDIVISION_CLIP_ORIENTATION_ATTEMPTS = 8
+const RIGHT_LEG_50UM_SUBDIVISION_MODE = "demand_conditioned"
+const RIGHT_LEG_50UM_GROWTH_P95_BENCHMARK = "centered_cube"
+const RIGHT_LEG_50UM_MIN_STREAMED_FINAL_LEAF_FRACTION = 1.0
 const RIGHT_LEG_50UM_SUBDIVIDE_XCAT_TERMINALS = false
 const RIGHT_LEG_50UM_FRONTIER_BATCH = 4096
 const RIGHT_LEG_50UM_GRAPH_BLOCK_SIZE = 1
 const RIGHT_LEG_50UM_MIN_FRONTIER_SEPARATION_CM = 0.01
 const RIGHT_LEG_50UM_MAX_SEGMENT_LENGTH_CM = 0.05
-const RIGHT_LEG_50UM_GRAPH_NEIGHBORS = 24
+const RIGHT_LEG_50UM_GRAPH_NEIGHBORS = 26
 const RIGHT_LEG_50UM_MAX_PATH_NODES = 48
-const RIGHT_LEG_50UM_GRAPH_JITTER_CM = 0.005
+const RIGHT_LEG_50UM_SMOOTH_PASSES = 0
+const RIGHT_LEG_50UM_SPLINE_DENSITY = 1
+const RIGHT_LEG_50UM_GRAPH_JITTER_CM = 0.0
+const RIGHT_LEG_50UM_TURN_PENALTY = 0.0
+const RIGHT_LEG_50UM_ROUTE_SHELL_BALANCE_WEIGHT = 0.0
+const RIGHT_LEG_50UM_ANCHOR_SPLIT_RANGE = (0.0, 1.0)
+const RIGHT_LEG_50UM_TERMINAL_BIFURCATION_SPLIT_FRACTION = 0.5
 const RIGHT_LEG_50UM_SNAP_TERMINAL_TO_TARGET = true
 const RIGHT_LEG_50UM_MAX_TERMINAL_SNAP_CM = 0.15
 const RIGHT_LEG_50UM_MAX_BRANCH_LENGTH_CM = Inf
 const RIGHT_LEG_50UM_MAX_ROUTE_TORTUOSITY = 8.0
 const RIGHT_LEG_50UM_MAX_ANCHOR_GAP_CM = MAX_FIXED_VESSEL_DISTANCE_TO_MUSCLE_CM
-const RIGHT_LEG_50UM_COVERAGE_MULTIPLIER = 1.10
+const RIGHT_LEG_50UM_EFFECTIVE_SUPPLY_RADIUS_CM = "auto"
+const RIGHT_LEG_50UM_COVERAGE_MULTIPLIER = 1.0
 const RIGHT_LEG_50UM_USE_INDEXED_ANCHOR = true
 const RIGHT_LEG_50UM_USE_ASTAR_ROUTING = true
 const RIGHT_LEG_50UM_FRONTIER_CANDIDATE_FACTOR = 32
@@ -57,15 +70,19 @@ const RIGHT_LEG_50UM_FIXED_ARTERY_MIN_LENGTH_CM = 3.0
 const RIGHT_LEG_50UM_FIXED_VEIN_MIN_LENGTH_CM = 8.0
 const RIGHT_LEG_50UM_ROUTE_DILATION_VOXELS = 0
 const RIGHT_LEG_50UM_ROUTE_VESSEL_RADIUS_VOXELS = 1
+const RIGHT_LEG_50UM_ROUTE_REPAIR_RADIUS_VOXELS = 2
+const RIGHT_LEG_50UM_ROUTE_REPAIR_PASSES = 3
 const RIGHT_LEG_50UM_MAX_DEFAULT_COVERAGE_POINTS = 50_000_000
 const RIGHT_LEG_50UM_FLOW_EXPLICIT_MIN_DIAMETER_UM = 50.0
 const RIGHT_LEG_50UM_TARGET_TISSUE_MODE = "soft"
-const RIGHT_LEG_50UM_TARGET_DEMAND_MODE = "weighted"
-const RIGHT_LEG_50UM_TARGET_DEMAND_WEIGHTS = "muscle=1.0,skin=0.2,fat=0.05,envelope=0.1,other_soft=0.1"
-const RIGHT_LEG_50UM_HYDRAULIC_COST_WEIGHT = 0.25
-const RIGHT_LEG_50UM_HYDRAULIC_RANK_CANDIDATE_FACTOR = 2
+const RIGHT_LEG_50UM_TARGET_DEMAND_MODE = "uniform"
+const RIGHT_LEG_50UM_TARGET_DEMAND_PROFILE = "uniform_voxel_volume"
+const RIGHT_LEG_50UM_TARGET_DEMAND_WEIGHTS = "muscle=1.0,nonmuscle_soft=1.0"
+const RIGHT_LEG_50UM_TARGET_SAMPLING_METHOD = "deterministic"
+const RIGHT_LEG_50UM_HYDRAULIC_COST_WEIGHT = 0.0
+const RIGHT_LEG_50UM_HYDRAULIC_RANK_CANDIDATE_FACTOR = 0
 const RIGHT_LEG_50UM_HYDRAULIC_REFERENCE_LENGTH_CM = 1.0
-const RIGHT_LEG_50UM_HYDRAULIC_EXISTING_PATH_WEIGHT = 0.5
+const RIGHT_LEG_50UM_HYDRAULIC_EXISTING_PATH_WEIGHT = 0.0
 const RIGHT_LEG_50UM_PATH_LENGTH_COST_WEIGHT = 0.0
 const RIGHT_LEG_50UM_BRANCHPOINT_DEPTH_COST_WEIGHT = 0.0
 const RIGHT_LEG_50UM_MIN_HYDRAULIC_SCORE_CM = 0.0
@@ -74,10 +91,16 @@ const RIGHT_LEG_50UM_MAX_TERMINAL_PATH_RESISTANCE_REL = Inf
 const RIGHT_LEG_50UM_MAX_TERMINAL_PATH_LENGTH_CM = Inf
 const RIGHT_LEG_50UM_MAX_BRANCHPOINT_GENERATION = typemax(Int)
 const RIGHT_LEG_50UM_BLOOD_VISCOSITY_POISE = 0.035
-const RIGHT_LEG_50UM_MIN_INITIAL_TERRITORY_FRACTION = 0.05
+const RIGHT_LEG_50UM_MIN_INITIAL_TERRITORY_FRACTION = 0.0
 const RIGHT_LEG_50UM_MAX_INITIAL_TERRITORY_POINTS = 4096
+const RIGHT_LEG_50UM_MAINTAIN_INITIAL_TERRITORY_FLOOR = false
 const RIGHT_LEG_50UM_MIN_GRAPH_LARGEST_COMPONENT_FRACTION = 0.50
 const RIGHT_LEG_50UM_MAX_UNCLAIMED_TARGET_FRACTION = 0.05
+const RIGHT_LEG_50UM_MAX_STALL_ROUNDS = 25
+const RIGHT_LEG_50UM_STALL_WARMUP_ROUNDS = 25
+const RIGHT_LEG_50UM_STALL_MIN_IMPROVEMENT_CM = 1.0e-5
+const RIGHT_LEG_50UM_STALL_MIN_GAP_REDUCTION_FRACTION = 0.01
+const RIGHT_LEG_50UM_REQUIRE_COVERAGE_GOAL = true
 const RIGHT_LEG_50UM_EXTREME_EXPORT_CUTOFF_UM = 20.0
 const RIGHT_LEG_50UM_EXTREME_TERMINAL_PATH_AUDIT_MAX_ROWS = 250_000
 const RIGHT_LEG_50UM_VESSEL_SOURCE = "nrb"
@@ -85,6 +108,9 @@ const RIGHT_LEG_50UM_BIOLOGY_FIRST = false
 const RIGHT_LEG_50UM_TARGET_BRANCH_COUNT_MODE = "final_subdivision"
 const RIGHT_LEG_50UM_ALLOW_POST_GROWTH_SUBDIVISION = true
 const RIGHT_LEG_50UM_ADAPTIVE_BRANCH_CAPS = false
+const RIGHT_LEG_50UM_ARTERIAL_SCAFFOLD_MODE = "connected"
+const RIGHT_LEG_50UM_ARTERIAL_SCAFFOLD_MAX_CONNECTOR_CM = 0.5
+const RIGHT_LEG_50UM_REQUIRE_SINGLE_ARTERIAL_COMPONENT = true
 
 function parse_bool_arg(value::AbstractString)
     text = lowercase(strip(String(value)))
@@ -97,6 +123,40 @@ function parse_pair_arg(value::AbstractString)
     parts = split(strip(String(value)), ',')
     length(parts) == 2 || error("Expected pair `a,b`, got `$value`")
     return (parse(Int, strip(parts[1])), parse(Int, strip(parts[2])))
+end
+
+function parse_fraction_pair_arg(value::AbstractString)
+    parts = split(strip(String(value)), ',')
+    length(parts) == 2 || error("Expected fraction pair `a,b`, got `$value`")
+    lo = parse(Float64, strip(parts[1]))
+    hi = parse(Float64, strip(parts[2]))
+    isfinite(lo) && isfinite(hi) && 0.0 <= lo < hi <= 1.0 ||
+        error("Fraction pair must satisfy 0 <= low < high <= 1, got `$value`")
+    return (lo, hi)
+end
+
+function parse_optional_bounds_cm(value::AbstractString)
+    text = strip(String(value))
+    isempty(text) && return nothing
+    parts = split(text, ',')
+    length(parts) == 6 ||
+        error("Expected ROI bounds `xmin,xmax,ymin,ymax,zmin,zmax` in cm, got `$value`")
+    values = parse.(Float64, strip.(parts))
+    all(isfinite, values) || error("Target ROI bounds must be finite, got `$value`")
+    lo = SVector(values[1], values[3], values[5])
+    hi = SVector(values[2], values[4], values[6])
+    all(lo .< hi) ||
+        error("Target ROI lower bounds must be smaller than upper bounds, got `$value`")
+    return (lo=lo, hi=hi)
+end
+
+function parse_optional_angle_deg(value::AbstractString)
+    text = lowercase(strip(String(value)))
+    text in ("", "auto", "murray", "minimum_work") && return nothing
+    angle_deg = parse(Float64, text)
+    isfinite(angle_deg) && 0.0 <= angle_deg < 90.0 ||
+        error("Subdivision branch half-angle must be in [0, 90) degrees, got `$value`")
+    return angle_deg * π / 180.0
 end
 
 function enforce_graph_resolution_guard!(graph_block_size::Int, spacing_cm::SVector{3, Float64},
@@ -137,6 +197,73 @@ function target_demand_mode_from_env()
     return mode
 end
 
+function target_demand_profile_from_env(demand_mode::AbstractString=RIGHT_LEG_50UM_TARGET_DEMAND_MODE)
+    default_profile = lowercase(strip(String(demand_mode))) == "uniform" ?
+        "uniform_voxel_volume" : RIGHT_LEG_50UM_TARGET_DEMAND_PROFILE
+    profile = lowercase(strip(get(ENV, "VTS_TARGET_DEMAND_PROFILE", default_profile)))
+    profile in ("legacy_relative_prior", "explicit_user_prior", "resting_metabolic_proxy", "uniform_voxel_volume") ||
+        error("VTS_TARGET_DEMAND_PROFILE must be legacy_relative_prior, explicit_user_prior, resting_metabolic_proxy, or uniform_voxel_volume; got `$profile`")
+    return profile
+end
+
+function default_target_demand_weights_spec(profile::AbstractString)
+    profile == "uniform_voxel_volume" &&
+        return "muscle=1.0,nonmuscle_soft=1.0"
+    profile == "resting_metabolic_proxy" &&
+        return "muscle=1.0,nonmuscle_soft=0.923076923"
+    return RIGHT_LEG_50UM_TARGET_DEMAND_WEIGHTS
+end
+
+function target_demand_weights_spec_from_env(profile::AbstractString)
+    if haskey(ENV, "VTS_TARGET_DEMAND_WEIGHTS") && !isempty(strip(ENV["VTS_TARGET_DEMAND_WEIGHTS"]))
+        return ENV["VTS_TARGET_DEMAND_WEIGHTS"]
+    end
+    profile == "explicit_user_prior" &&
+        error("VTS_TARGET_DEMAND_PROFILE=explicit_user_prior requires an explicit nonempty VTS_TARGET_DEMAND_WEIGHTS value")
+    return default_target_demand_weights_spec(profile)
+end
+
+function target_demand_basis_for_profile(profile::AbstractString)
+    profile == "uniform_voxel_volume" &&
+        return "uniform voxel-volume demand density; no tissue perfusion prior"
+    profile == "resting_metabolic_proxy" &&
+        return "resting metabolic-rate proxy; muscle=13 and aggregate nonmuscle soft=12 kcal/kg/day; not a direct perfusion law and does not resolve adipose separately"
+    profile == "explicit_user_prior" &&
+        return "explicit user-supplied relative demand density; provenance must be external to the code"
+    return "legacy relative demand prior; muscle-dominant soft-target weighting retained for compatibility; not physiology-derived"
+end
+
+function target_demand_basis_from_env(profile::AbstractString)
+    if haskey(ENV, "VTS_TARGET_DEMAND_BASIS") && !isempty(strip(ENV["VTS_TARGET_DEMAND_BASIS"]))
+        return ENV["VTS_TARGET_DEMAND_BASIS"]
+    end
+    return target_demand_basis_for_profile(profile)
+end
+
+function target_sampling_method_from_env()
+    method = lowercase(strip(get(ENV, "VTS_TARGET_SAMPLING_METHOD", RIGHT_LEG_50UM_TARGET_SAMPLING_METHOD)))
+    method in ("deterministic", "systematic", "quadrature", "random", "monte_carlo", "legacy_random") ||
+        error("VTS_TARGET_SAMPLING_METHOD must be deterministic or random, got `$method`")
+    method in ("systematic", "quadrature") && return "deterministic"
+    method in ("monte_carlo", "legacy_random") && return "random"
+    return method
+end
+
+function resolve_effective_supply_radius(value::AbstractString, target_volume_cm3::Float64,
+                                         terminal_count::Int;
+                                         count_basis::AbstractString="terminal count")
+    text = lowercase(strip(String(value)))
+    if text in ("auto", "volume", "equal_volume", "equivalent_sphere")
+        radius = equivalent_sphere_supply_radius_cm(target_volume_cm3, terminal_count)
+        return radius, "auto equal-volume sphere from target mask volume / $(count_basis) ($(terminal_count))"
+    end
+    radius = parse(Float64, text)
+    isfinite(radius) && radius >= 0.0 ||
+        error("VTS_EFFECTIVE_SUPPLY_RADIUS_CM must be nonnegative, finite, or `auto`; got `$value`")
+    basis = radius == 0.0 ? "explicit zero legacy coverage radius" : "explicit user radius"
+    return radius, basis
+end
+
 function target_branch_count_mode_from_env(biology_first::Bool)
     default_mode = biology_first ? "explicit" : RIGHT_LEG_50UM_TARGET_BRANCH_COUNT_MODE
     mode = lowercase(strip(get(ENV, "VTS_TARGET_BRANCH_COUNT_MODE", default_mode)))
@@ -147,11 +274,12 @@ end
 
 function parse_target_demand_weights(spec::AbstractString)
     weights = Dict{String, Float64}(
-        "muscle" => 1.0,
-        "skin" => 0.2,
-        "fat" => 0.05,
-        "envelope" => 0.1,
-        "other_soft" => 0.1,
+        "muscle" => 0.0,
+        "nonmuscle_soft" => 0.0,
+        "skin" => 0.0,
+        "fat" => 0.0,
+        "envelope" => 0.0,
+        "other_soft" => 0.0,
     )
     for item in split(spec, ',')
         text = strip(item)
@@ -169,10 +297,15 @@ function parse_target_demand_weights(spec::AbstractString)
 end
 
 function branch_caps_from_weights(names::Vector{String}, weights::Vector{Float64}, total_cap::Int)
+    length(names) == length(weights) || error("branch cap names/weights length mismatch")
+    for (name, weight) in zip(names, weights)
+        isfinite(weight) && weight >= 0.0 || error("Branch-cap weight for `$name` must be finite and nonnegative")
+    end
     caps = Dict(name => 0 for name in names)
     total_cap <= 0 && return caps
     total_weight = sum(weights)
-    shares = total_weight > 0.0 ? weights ./ total_weight .* total_cap : fill(total_cap / length(names), length(names))
+    total_weight > 0.0 || error("At least one branch-cap weight must be positive")
+    shares = weights ./ total_weight .* total_cap
     floors = floor.(Int, shares)
     for (name, cap) in zip(names, floors)
         caps[name] = cap
@@ -190,8 +323,46 @@ function subdivision_leaf_factor(growth_terminal_cm::Float64, final_terminal_cm:
     growth_terminal_cm > 0.0 || error("growth terminal diameter must be positive")
     final_terminal_cm > 0.0 || error("final terminal diameter must be positive")
     final_terminal_cm < growth_terminal_cm || return 1
-    levels = max(0, ceil(Int, gamma * log2(growth_terminal_cm / final_terminal_cm)) - 1)
+    levels = murray_binary_subdivision_levels(growth_terminal_cm, final_terminal_cm; gamma=gamma)
     return 2 ^ levels
+end
+
+function subdivision_chain_diameter_sum_cm(growth_terminal_cm::Float64, final_terminal_cm::Float64;
+                                           gamma::Float64=3.0)
+    growth_terminal_cm > 0.0 || error("growth terminal diameter must be positive")
+    final_terminal_cm > 0.0 || error("final terminal diameter must be positive")
+    final_terminal_cm < growth_terminal_cm || return 0.0
+    levels = murray_binary_subdivision_levels(growth_terminal_cm, final_terminal_cm; gamma=gamma)
+    return sum(final_terminal_cm * 2.0^(k / gamma) for k in 0:(levels - 1))
+end
+
+function resolve_subdivision_ld_ratio(value::AbstractString,
+                                      growth_terminal_cm::Float64,
+                                      final_terminal_cm::Float64,
+                                      gamma::Float64,
+                                      effective_supply_radius_cm::Float64,
+                                      subdivision_factor::Int)
+    text = lowercase(strip(String(value)))
+    if text in ("auto", "auto_equal_volume", "equal_volume", "equal_volume_reach")
+        if !(final_terminal_cm < growth_terminal_cm) || subdivision_factor <= 1
+            return RIGHT_LEG_50UM_SUBDIVISION_LD_RATIO,
+                "default; no post-growth subdivision active"
+        end
+        chain_diameter_sum_cm = subdivision_chain_diameter_sum_cm(growth_terminal_cm, final_terminal_cm;
+            gamma=gamma)
+        chain_diameter_sum_cm > 0.0 ||
+            error("Cannot derive subdivision L/D ratio because Murray subdivision depth is zero")
+        parent_territory_radius_cm = effective_supply_radius_cm * cbrt(Float64(subdivision_factor))
+        ld_ratio = parent_territory_radius_cm / chain_diameter_sum_cm
+        isfinite(ld_ratio) && ld_ratio > 0.0 ||
+            error("Derived nonpositive subdivision L/D ratio from equal-volume reach")
+        return ld_ratio,
+            "auto equal-volume reach: parent territory radius / Murray-chain diameter sum"
+    end
+    ld_ratio = parse(Float64, text)
+    isfinite(ld_ratio) && ld_ratio > 0.0 ||
+        error("VTS_SUBDIVISION_LD_RATIO must be positive, finite, or `auto_equal_volume`; got `$value`")
+    return ld_ratio, "explicit VTS_SUBDIVISION_LD_RATIO"
 end
 
 function requested_target_count_from_arg(target_arg::AbstractString)
@@ -210,6 +381,7 @@ function resolve_growth_target_branches(target_arg::AbstractString,
                                         distal_murray_gamma::Float64,
                                         proximal_murray_gamma::Float64,
                                         murray_transition_cm::Float64)
+    subdivision_factor > 0 || error("subdivision_factor must be positive")
     requested_count = requested_target_count_from_arg(target_arg)
     if requested_count === nothing
         capacities = [
@@ -219,11 +391,16 @@ function resolve_growth_target_branches(target_arg::AbstractString,
                 transition_diameter_cm=murray_transition_cm)
             for d in root_diameters
         ]
-        return max(1, sum(floor(Int, cap) for cap in capacities)), requested_count
+        auto_count = sum(floor(Int, cap) for cap in capacities)
+        auto_count > 0 ||
+            error("Auto target branch count resolved to zero under the selected Murray/root-capacity law. " *
+                  "Select larger growth roots, increase the root capacity diameters, decrease the routed growth terminal diameter, " *
+                  "or pass an explicit positive target branch count.")
+        return auto_count, requested_count
     elseif target_branch_count_mode == "explicit"
         return requested_count, requested_count
     elseif target_branch_count_mode == "final_subdivision"
-        return max(1, ceil(Int, requested_count / subdivision_factor)), requested_count
+        return ceil(Int, requested_count / subdivision_factor), requested_count
     else
         error("Unknown target branch count mode `$target_branch_count_mode`")
     end
@@ -238,15 +415,13 @@ function root_capacity_branch_caps(names::Vector{String},
                                    murray_transition_cm::Float64)
     caps = Dict{String, Int}()
     for (name, d) in zip(names, root_diameters)
-        if d <= 0.0
-            caps[name] = target_branches
-        else
-            cap = floor(Int, murray_terminal_capacity(d, growth_terminal_cm;
-                gamma=distal_murray_gamma,
-                proximal_gamma=proximal_murray_gamma,
-                transition_diameter_cm=murray_transition_cm))
-            caps[name] = max(cap, 0)
-        end
+        isfinite(d) && d > 0.0 || error("Root diameter for `$name` must be finite and positive")
+        cap = floor(Int, murray_terminal_capacity(d, growth_terminal_cm;
+            gamma=distal_murray_gamma,
+            proximal_gamma=proximal_murray_gamma,
+            transition_diameter_cm=murray_transition_cm))
+        cap >= 0 || error("Root capacity for `$name` resolved negative, which is invalid")
+        caps[name] = cap
     end
     return caps
 end
@@ -270,16 +445,20 @@ function constrain_branch_caps_to_root_capacity(branch_caps::Dict{String, Int},
     while remaining > 0
         available = [name for name in names if constrained[name] < capacity_caps[name]]
         isempty(available) && error("Internal branch-cap allocation error: no root capacity remains")
-        total_weight = sum(max(get(weights, name, 0.0), 1e-12) for name in available)
+        for name in available
+            weight = get(weights, name, 0.0)
+            isfinite(weight) && weight > 0.0 || error("Capacity weight for `$name` must be finite and positive")
+        end
+        total_weight = sum(get(weights, name, 0.0) for name in available)
         additions = Dict(name => 0 for name in available)
         for name in available
             spare = capacity_caps[name] - constrained[name]
-            share = remaining * max(get(weights, name, 0.0), 1e-12) / total_weight
+            share = remaining * get(weights, name, 0.0) / total_weight
             additions[name] = min(spare, floor(Int, share))
         end
         added = sum(values(additions))
         if added == 0
-            order = sort(available; by=name -> (-max(get(weights, name, 0.0), 1e-12), name))
+            order = sort(available; by=name -> (-get(weights, name, 0.0), name))
             for name in order
                 constrained[name] += 1
                 remaining -= 1
@@ -310,38 +489,16 @@ function make_right_leg_growth_trees(paths::Vector{XCATSeedPath}; terminal_diame
     return trees, names
 end
 
-function random_points_in_mask(domain::VoxelShellDomain, n::Int; rng_seed::Int=42)
-    mask = domain.mask
-    dims = size(mask)
-    foreground = Vector{UInt32}(undef, count(mask))
-    idx = 0
-    lin = UInt32(0)
-    for k in 1:dims[3], j in 1:dims[2], i in 1:dims[1]
-        lin += UInt32(1)
-        mask[i, j, k] || continue
-        idx += 1
-        foreground[idx] = lin
-    end
-    idx == length(foreground) || resize!(foreground, idx)
+sample_points_in_mask(domain::VoxelShellDomain, n::Int; rng_seed::Int=42,
+                      method::AbstractString=RIGHT_LEG_50UM_TARGET_SAMPLING_METHOD) =
+    sample_domain_points(domain, n; method=method, rng_seed=rng_seed)
 
-    rng = MersenneTwister(rng_seed)
-    pts = Matrix{Float64}(undef, n, 3)
-    nx, ny, _ = dims
-    @inbounds for row in 1:n
-        idx0 = Int(foreground[rand(rng, eachindex(foreground))]) - 1
-        i = (idx0 % nx) + 1
-        j = (div(idx0, nx) % ny) + 1
-        k = div(idx0, nx * ny) + 1
-        pts[row, 1] = domain.origin_cm[1] + (i - rand(rng)) * domain.spacing_cm[1]
-        pts[row, 2] = domain.origin_cm[2] + (j - rand(rng)) * domain.spacing_cm[2]
-        pts[row, 3] = domain.origin_cm[3] + (k - rand(rng)) * domain.spacing_cm[3]
-    end
-    return pts
-end
+random_points_in_mask(domain::VoxelShellDomain, n::Int; rng_seed::Int=42) =
+    sample_domain_points(domain, n; method=:random, rng_seed=rng_seed)
 
 function write_target_demand_audit_csv(path::AbstractString, audit)
     open(path, "w") do io
-        println(io, "class,voxel_count,demand_weight,demand_mass,expected_fraction,sampled_count,sampled_fraction")
+        println(io, "class,voxel_count,demand_weight,demand_mass,expected_fraction,sampled_count,sampled_fraction,sampling_method,demand_profile,demand_basis")
         for row in audit
             println(io, join((
                 row.class,
@@ -351,13 +508,20 @@ function write_target_demand_audit_csv(path::AbstractString, audit)
                 row.expected_fraction,
                 row.sampled_count,
                 row.sampled_fraction,
+                row.sampling_method,
+                row.demand_profile,
+                row.demand_basis,
             ), ","))
         end
     end
     return path
 end
 
-function nrb_target_audit(domain::VoxelShellDomain, sampled_count::Int; class_name::AbstractString="nrb_target")
+function nrb_target_audit(domain::VoxelShellDomain, sampled_count::Int;
+                          class_name::AbstractString="nrb_target",
+                          sampling_method::AbstractString="deterministic",
+                          demand_profile::AbstractString="uniform_voxel_volume",
+                          demand_basis::AbstractString="uniform voxel-volume density")
     voxels = count(domain.mask)
     return [(
         class=String(class_name),
@@ -367,62 +531,106 @@ function nrb_target_audit(domain::VoxelShellDomain, sampled_count::Int; class_na
         expected_fraction=1.0,
         sampled_count=sampled_count,
         sampled_fraction=sampled_count == 0 ? 0.0 : 1.0,
+        sampling_method=String(sampling_method),
+        demand_profile=String(demand_profile),
+        demand_basis=String(demand_basis),
     )]
 end
 
-function nrb_nonmuscle_soft_domain(target_domain::VoxelShellDomain,
-                                   muscle_domain::VoxelShellDomain)
-    mask = copy(target_domain.mask)
-    removed = 0
+function _domain_with_mask(template::VoxelShellDomain, mask::BitArray{3})
+    size(mask) == size(template.mask) || error("Replacement mask must match template domain dimensions")
+    return VoxelShellDomain(mask,
+        template.origin_cm,
+        template.spacing_cm,
+        template.center_cm,
+        template.outer_surface_points,
+        template.outer_surface_normals,
+        template.cavity_surface_points,
+        template.cavity_surface_normals,
+        template.outer_query_grid,
+        template.cavity_query_grids)
+end
+
+function crop_target_domain_to_bounds(domain::VoxelShellDomain, bounds)
+    bounds === nothing && return domain
+    cropped = copy(domain.mask)
+    before = count(cropped)
+    @inbounds for k in axes(cropped, 3), j in axes(cropped, 2), i in axes(cropped, 1)
+        cropped[i, j, k] || continue
+        point = VascularTreeSim.voxel_center_cm(domain, i, j, k)
+        if any(point .< bounds.lo) || any(point .> bounds.hi)
+            cropped[i, j, k] = false
+        end
+    end
+    after = count(cropped)
+    after > 0 || error("VTS_TARGET_ROI_BOUNDS_CM removed every target voxel")
+    println("[target-roi] bounds_cm=$(bounds.lo)->$(bounds.hi) target_voxels=$(after)/$(before)")
+    flush(stdout)
+    return _domain_with_mask(domain, cropped)
+end
+
+function nrb_target_partition_domains(target_domain::VoxelShellDomain,
+                                      muscle_domain::VoxelShellDomain)
+    muscle_mask = falses(size(target_domain.mask))
+    nonmuscle_mask = copy(target_domain.mask)
     sx, sy, sz = target_domain.spacing_cm
     ox, oy, oz = target_domain.origin_cm
-    @inbounds for k in axes(mask, 3), j in axes(mask, 2), i in axes(mask, 1)
-        mask[i, j, k] || continue
+    @inbounds for k in axes(nonmuscle_mask, 3), j in axes(nonmuscle_mask, 2), i in axes(nonmuscle_mask, 1)
+        nonmuscle_mask[i, j, k] || continue
         p = SVector(ox + (i - 0.5) * sx,
                     oy + (j - 0.5) * sy,
                     oz + (k - 0.5) * sz)
         if point_in_domain(muscle_domain, p)
-            mask[i, j, k] = false
-            removed += 1
+            muscle_mask[i, j, k] = true
+            nonmuscle_mask[i, j, k] = false
         end
     end
-    println("[target-demand] nonmuscle soft mask: target=$(count(target_domain.mask)) removed_muscle=$(removed) remaining=$(count(mask))")
+    partition_count = count(muscle_mask) + count(nonmuscle_mask)
+    partition_count == count(target_domain.mask) ||
+        error("Aligned muscle/nonmuscle target partition does not conserve target voxels")
+    println("[target-demand] aligned target partition: target=$(count(target_domain.mask)) muscle=$(count(muscle_mask)) nonmuscle=$(count(nonmuscle_mask))")
     flush(stdout)
-    return VoxelShellDomain(mask,
-        target_domain.origin_cm,
-        target_domain.spacing_cm,
-        target_domain.center_cm,
-        target_domain.outer_surface_points,
-        target_domain.outer_surface_normals,
-        target_domain.cavity_surface_points,
-        target_domain.cavity_surface_normals,
-        target_domain.outer_query_grid,
-        target_domain.cavity_query_grids)
+    return _domain_with_mask(target_domain, muscle_mask),
+        _domain_with_mask(target_domain, nonmuscle_mask)
+end
+
+function nrb_nonmuscle_soft_domain(target_domain::VoxelShellDomain,
+                                   muscle_domain::VoxelShellDomain)
+    _, nonmuscle_domain = nrb_target_partition_domains(target_domain, muscle_domain)
+    return nonmuscle_domain
 end
 
 function random_points_in_nrb_targets(target_domain::VoxelShellDomain, muscle_domain::VoxelShellDomain,
                                       n::Int; rng_seed::Int=42,
                                       target_tissue_mode::AbstractString="soft",
-                                      demand_mode::AbstractString="weighted",
-                                      class_weights::Dict{String, Float64}=parse_target_demand_weights(RIGHT_LEG_50UM_TARGET_DEMAND_WEIGHTS))
+                                      demand_mode::AbstractString=RIGHT_LEG_50UM_TARGET_DEMAND_MODE,
+                                      class_weights::Dict{String, Float64}=parse_target_demand_weights(
+                                          default_target_demand_weights_spec(RIGHT_LEG_50UM_TARGET_DEMAND_PROFILE)),
+                                      sampling_method::AbstractString=RIGHT_LEG_50UM_TARGET_SAMPLING_METHOD,
+                                      demand_profile::AbstractString=RIGHT_LEG_50UM_TARGET_DEMAND_PROFILE,
+                                      demand_basis::AbstractString=target_demand_basis_for_profile(demand_profile))
     if target_tissue_mode == "muscle" || lowercase(String(demand_mode)) == "uniform"
-        pts = random_points_in_mask(target_domain, n; rng_seed=rng_seed)
+        pts = sample_points_in_mask(target_domain, n; rng_seed=rng_seed, method=sampling_method)
         class_name = target_tissue_mode == "muscle" ? "nrb_muscle_target" : "nrb_soft_target"
-        return pts, nrb_target_audit(target_domain, n; class_name=class_name)
+        return pts, nrb_target_audit(target_domain, n;
+            class_name=class_name,
+            sampling_method=sampling_method,
+            demand_profile=demand_profile,
+            demand_basis="uniform voxel-volume density")
     end
 
-    nonmuscle_domain = nrb_nonmuscle_soft_domain(target_domain, muscle_domain)
+    aligned_muscle_domain, nonmuscle_domain =
+        nrb_target_partition_domains(target_domain, muscle_domain)
     classes = ["muscle", "nonmuscle_soft"]
-    domains = Dict("muscle" => muscle_domain, "nonmuscle_soft" => nonmuscle_domain)
+    domains = Dict("muscle" => aligned_muscle_domain, "nonmuscle_soft" => nonmuscle_domain)
     voxel_counts = Dict(cls => count(domains[cls].mask) for cls in classes)
     weights = Dict(
         "muscle" => get(class_weights, "muscle", 1.0),
-        "nonmuscle_soft" =>
-            get(class_weights, "skin", 0.0) +
-            get(class_weights, "fat", 0.0) +
-            get(class_weights, "envelope", 0.0) +
-            get(class_weights, "other_soft", 0.0),
+        "nonmuscle_soft" => get(class_weights, "nonmuscle_soft", 0.0),
     )
+    weights["nonmuscle_soft"] > 0.0 ||
+        error("Weighted soft-target sampling requires an explicit nonmuscle_soft density. " *
+              "The aggregate nonmuscle mask cannot physically use the sum of skin, fat, envelope, and other-soft densities.")
     masses = [voxel_counts[cls] * weights[cls] for cls in classes]
     sum(masses) > 0.0 || error("No NRB target domains have positive sampling demand")
     counts = branch_caps_from_weights(classes, masses, n)
@@ -432,7 +640,9 @@ function random_points_in_nrb_targets(target_domain::VoxelShellDomain, muscle_do
     for (idx, cls) in enumerate(classes)
         count_i = counts[cls]
         count_i <= 0 && continue
-        push!(chunks, random_points_in_mask(domains[cls], count_i; rng_seed=rng_seed + 101 * idx))
+        push!(chunks, sample_points_in_mask(domains[cls], count_i;
+            rng_seed=rng_seed + 101 * idx,
+            method=sampling_method))
         sampled_counts[cls] = count_i
     end
     pts = isempty(chunks) ? Matrix{Float64}(undef, 0, 3) : reduce(vcat, chunks)
@@ -446,6 +656,9 @@ function random_points_in_nrb_targets(target_domain::VoxelShellDomain, muscle_do
             expected_fraction=masses[i] / total_mass,
             sampled_count=sampled_counts[cls],
             sampled_fraction=n == 0 ? 0.0 : sampled_counts[cls] / n,
+            sampling_method=String(sampling_method),
+            demand_profile=String(demand_profile),
+            demand_basis=String(demand_basis),
         )
         for (i, cls) in enumerate(classes)
     ]
@@ -529,6 +742,7 @@ function write_right_leg_full_summary(path::AbstractString,
                                       vessel_source::AbstractString,
                                       biology_first::Bool,
                                       target_branch_count_mode::AbstractString,
+                                      stop_on_coverage_goal::Bool,
                                       requested_target_count::Union{Nothing, Int},
                                       allow_post_growth_subdivision::Bool,
                                       terminal_bed_mode::Bool,
@@ -541,12 +755,32 @@ function write_right_leg_full_summary(path::AbstractString,
                                       proximal_murray_gamma::Float64,
                                       murray_transition_um::Float64,
                                       subdivision_factor::Int,
+                                      subdivision_mode::AbstractString,
+                                      subdivision_ld_ratio::Float64,
+                                      subdivision_ld_ratio_source::AbstractString,
+                                      subdivision_branch_half_angle_rad::Float64,
+                                      subdivision_branch_half_angle_source::AbstractString,
+                                      subdivision_clip_orientation_attempts::Int,
                                       subdivide_xcat_terminals::Bool,
                                       target_branches::Int,
+                                      projected_final_terminals::Int,
+                                      supply_radius_terminal_count::Int,
                                       target_tissue_mode::AbstractString,
                                       target_demand_mode::AbstractString,
+                                      target_demand_profile::AbstractString,
                                       target_demand_weights::AbstractString,
+                                      target_demand_basis::AbstractString,
+                                      target_sampling_method::AbstractString,
+                                      target_roi_bounds_cm,
+                                      target_roi_source_voxels::Int,
                                       seed_territory_audit_csv::AbstractString,
+                                      arterial_scaffold_mode::AbstractString,
+                                      arterial_scaffold_max_connector_cm::Float64,
+                                      arterial_scaffold_connector_count::Int,
+                                      arterial_scaffold_max_gap_cm::Union{Nothing, Float64},
+                                      arterial_scaffold_audit_csv::AbstractString,
+                                      require_single_arterial_component::Bool,
+                                      arterial_component_count::Int,
                                       flow_explicit_min_diameter_um::Float64,
                                       muscle_tissue_voxels::Int,
                                       muscle_label_count::Int,
@@ -556,10 +790,19 @@ function write_right_leg_full_summary(path::AbstractString,
                                       fixed_artery_min_length_cm::Float64,
                                       fixed_vein_min_length_cm::Float64,
                                       fixed_vessel_radius_voxels::Int,
+                                      route_repair_radius_voxels::Int,
+                                      route_repair_passes::Int,
+                                      effective_supply_radius_cm::Float64,
+                                      effective_supply_radius_basis::AbstractString,
+                                      growth_supply_radius_cm::Float64,
+                                      growth_supply_radius_basis::AbstractString,
+                                      growth_p95_acceptance_cm::Float64,
+                                      growth_p95_acceptance_basis::AbstractString,
                                       route_repair_stats,
                                       growth_stats::Dict,
                                       branch_caps::Dict{String, Int},
                                       coverage_count::Int,
+                                      coverage_count_basis::AbstractString,
                                       graph_count::Int,
                                       frontier_batch::Int,
                                       graph_block_size::Int,
@@ -567,7 +810,13 @@ function write_right_leg_full_summary(path::AbstractString,
                                       max_segment_length_cm::Float64,
                                       graph_neighbors::Int,
                                       max_path_nodes::Int,
+                                      smooth_passes::Int,
+                                      spline_density::Int,
                                       graph_jitter_cm::Float64,
+                                      turn_penalty::Float64,
+                                      route_shell_balance_weight::Float64,
+                                      anchor_split_range::Tuple{Float64, Float64},
+                                      terminal_bifurcation_split_fraction::Float64,
                                       snap_terminal_to_target::Bool,
                                       max_terminal_snap_cm::Float64,
                                       max_branch_length_cm::Float64,
@@ -586,9 +835,27 @@ function write_right_leg_full_summary(path::AbstractString,
                                       blood_viscosity_poise::Float64,
                                       min_initial_territory_fraction::Float64,
                                       max_initial_territory_points::Int,
+                                      maintain_initial_territory_floor::Bool,
+                                      max_stall_rounds::Int,
+                                      stall_warmup_rounds::Int,
+                                      stall_min_improvement_cm::Float64,
+                                      stall_min_gap_reduction_fraction::Float64,
+                                      require_coverage_goal::Bool,
                                       full_geometry_exported::Bool,
                                       full_arterial_exported::Bool,
                                       stream_subdivision_export::Bool,
+                                      min_streamed_final_leaf_fraction::Float64,
+                                      streamed_final_leaf_terminals::Union{Nothing, Int},
+                                      streamed_boundary_steered::Union{Nothing, Int},
+                                      streamed_boundary_shortened::Union{Nothing, Int},
+                                      streamed_unplaceable_branches::Union{Nothing, Int},
+                                      streamed_legal_target_fallbacks::Union{Nothing, Int},
+                                      streamed_graph_routed_groups::Union{Nothing, Int},
+                                      streamed_graph_waypoint_segments::Union{Nothing, Int},
+                                      streamed_collision_offset_routes::Union{Nothing, Int},
+                                      streamed_displaced_demand_endpoints::Union{Nothing, Int},
+                                      streamed_max_collision_offset_cm::Union{Nothing, Float64},
+                                      streamed_max_demand_endpoint_offset_cm::Union{Nothing, Float64},
                                       streamed_arterial_rows::Union{Nothing, Int},
                                       streamed_arterial_logical_generated::Union{Nothing, Int},
                                       streamed_arterial_physical_generated::Union{Nothing, Int},
@@ -636,8 +903,24 @@ function write_right_leg_full_summary(path::AbstractString,
         println(io, "- Growth target tissue voxels: $(mask_info.foreground)")
         println(io, "- Growth target surface count: $(target_label_count)")
         println(io, "- Growth target demand mode: $(target_demand_mode)")
+        println(io, "- Growth target demand profile: $(target_demand_profile)")
         println(io, "- Growth target demand weights: $(target_demand_weights)")
+        println(io, "- Growth target demand basis: $(target_demand_basis)")
+        println(io, "- Growth target sampling method: $(target_sampling_method)")
+        println(io, "- Growth target ROI bounds: " * (target_roi_bounds_cm === nothing ?
+            "full target domain" : "$(target_roi_bounds_cm.lo) -> $(target_roi_bounds_cm.hi) cm"))
+        println(io, "- Growth target ROI retained voxels: $(mask_info.foreground)/$(target_roi_source_voxels)")
         println(io, "- Seed territory audit CSV: $(seed_territory_audit_csv)")
+        println(io, "- Arterial scaffold mode: $(arterial_scaffold_mode)")
+        println(io, "- Selected artery centerline paths for growth: $(growth_artery_count)")
+        println(io, "- Arterial scaffold connector gap limit: $(round(arterial_scaffold_max_connector_cm * 10; digits=3)) mm")
+        println(io, "- Arterial scaffold inferred connectors: $(arterial_scaffold_connector_count)")
+        println(io, "- Arterial scaffold maximum inferred connector gap: " *
+            (arterial_scaffold_max_gap_cm === nothing ? "none" :
+             "$(round(arterial_scaffold_max_gap_cm * 10; digits=3)) mm"))
+        println(io, "- Arterial scaffold audit CSV: $(arterial_scaffold_audit_csv)")
+        println(io, "- Flow-facing arterial components after assembly: $(arterial_component_count)")
+        println(io, "- Require single arterial component: $(require_single_arterial_component)")
         println(io, "- Routing mask: right-leg soft-tissue NRB envelope with fixed NRB vessels marked in")
         println(io, "- Routing tissue voxels: $(route_tissue_voxels)")
         println(io, "- Target extent: $(round(ext_cm[1]; digits=2)) x $(round(ext_cm[2]; digits=2)) x $(round(ext_cm[3]; digits=2)) cm")
@@ -647,6 +930,8 @@ function write_right_leg_full_summary(path::AbstractString,
         @printf(io, "- Fixed artery structural export min length: %.2f mm\n", fixed_artery_min_length_cm * 10.0)
         @printf(io, "- Fixed vein export min length: %.2f mm\n", fixed_vein_min_length_cm * 10.0)
         println(io, "- Fixed artery/vein route-mask radius: $(fixed_vessel_radius_voxels) voxel(s)")
+        println(io, "- Post-growth route repair search radius: $(route_repair_radius_voxels) voxel(s)")
+        println(io, "- Post-growth route repair pass limit: $(route_repair_passes)")
         println(io, "- Final terminal branch diameter: $(round(terminal_um; digits=3)) um")
         println(io, "- Explicit routed-growth terminal diameter: $(round(growth_terminal_um; digits=3)) um")
         println(io, "- Terminal microvascular bed mode: $(terminal_bed_mode)")
@@ -658,16 +943,46 @@ function write_right_leg_full_summary(path::AbstractString,
         println(io, "- Diameter law proximal/conduit gamma: $(round(proximal_murray_gamma; digits=3))")
         println(io, "- Diameter law transition: $(round(murray_transition_um; digits=3)) um")
         println(io, "- Post-growth subdivision terminal multiplier: $(subdivision_factor)")
+        println(io, "- Post-growth subdivision geometry mode: $(subdivision_mode)")
+        if subdivision_mode == "demand_conditioned"
+            println(io, "- Post-growth subdivision L/D ratio: not used by demand-conditioned geometry")
+            println(io, "- Post-growth subdivision branch half-angle: not used by demand-conditioned geometry")
+        else
+            println(io, "- Post-growth subdivision L/D ratio: $(round(subdivision_ld_ratio; digits=3))")
+            println(io, "- Post-growth subdivision L/D ratio source: $(subdivision_ld_ratio_source)")
+            println(io, "- Post-growth subdivision branch half-angle: " *
+                "$(round(subdivision_branch_half_angle_rad * 180.0 / π; digits=3)) deg ($(subdivision_branch_half_angle_source))")
+        end
+        println(io, "- Post-growth subdivision clip orientation attempts: $(subdivision_clip_orientation_attempts)")
         println(io, "- Post-growth subdivision allowed: $(allow_post_growth_subdivision)")
         println(io, "- Subdivide fixed XCAT-only terminal outlets: $(subdivide_xcat_terminals)")
         println(io, "- Target branch count mode: $(target_branch_count_mode)")
+        println(io, "- Stop growth when coverage first passes: $(stop_on_coverage_goal)")
         println(io, "- Requested target count: $(requested_target_count === nothing ? "auto" : string(requested_target_count))")
+        println(io, "- Projected final terminal count: $(projected_final_terminals)")
+        println(io, "- Supply-radius terminal count: $(supply_radius_terminal_count)")
         println(io, "- Adaptive territory branch caps: $(adaptive_branch_caps)")
         println(io, "- Flow-ready hemodynamic export explicit minimum diameter: $(round(flow_explicit_min_diameter_um; digits=3)) um")
         println(io, "- Combined geometry CSV includes fixed XCAT veins for visualization/reference; arterial flow should use the arterial/hemodynamic CSV exports.")
         println(io, "- Full combined segment CSV exported: $(full_geometry_exported)")
         println(io, "- Full arterial segment CSV exported: $(full_arterial_exported)")
         println(io, "- Streamed post-growth arterial subdivision export: $(stream_subdivision_export)")
+        println(io, "- Minimum streamed final leaf fraction: $(round(min_streamed_final_leaf_fraction; digits=3))")
+        if streamed_final_leaf_terminals !== nothing
+            println(io, "- Streamed actual final leaf terminals after domain constraints: $(streamed_final_leaf_terminals)")
+            println(io, "- Streamed actual/projected final leaf fraction: " *
+                "$(round(streamed_final_leaf_terminals / max(projected_final_terminals, 1); digits=6))")
+            println(io, "- Streamed boundary-steered bifurcations: $(streamed_boundary_steered)")
+            println(io, "- Streamed boundary-shortened branches: $(streamed_boundary_shortened)")
+            println(io, "- Streamed unplaceable branches: $(streamed_unplaceable_branches)")
+            println(io, "- Streamed centroid-nearest legal-target fallbacks: $(streamed_legal_target_fallbacks)")
+            println(io, "- Streamed nonconvex groups routed on the route graph: $(streamed_graph_routed_groups)")
+            println(io, "- Streamed graph-routing waypoint segments: $(streamed_graph_waypoint_segments)")
+            println(io, "- Streamed subvoxel collision-offset routes: $(streamed_collision_offset_routes)")
+            println(io, "- Streamed displaced demand endpoints: $(streamed_displaced_demand_endpoints)")
+            println(io, "- Streamed maximum collision offset: $(round(streamed_max_collision_offset_cm * 10; digits=4)) mm")
+            println(io, "- Streamed maximum demand-endpoint offset: $(round(streamed_max_demand_endpoint_offset_cm * 10; digits=4)) mm")
+        end
         if streamed_arterial_rows !== nothing
             println(io, "- Streamed arterial CSV rows: $(streamed_arterial_rows)")
             println(io, "- Streamed logical subdivision segments: $(streamed_arterial_logical_generated)")
@@ -678,15 +993,21 @@ function write_right_leg_full_summary(path::AbstractString,
             (terminal_path_audit_max_rows === nothing ? "all" : string(terminal_path_audit_max_rows)))
         println(io, "- Terminal-path audit includes full segment chains: $(terminal_path_audit_include_segments)")
         println(io, "- Target added routed-growth branches: $(target_branches)")
+        println(io, "- Projected final terminal count after subdivision: $(projected_final_terminals)")
         if :initial_branch_cap_total in propertynames(stats)
             println(io, "- Initial branch-cap budget: $(stats.initial_branch_cap_total)")
             println(io, "- Final branch-cap total after adaptation: $(stats.branch_cap_total)")
             println(io, "- Unused branch cap at finish: $(stats.branch_cap_unfilled)")
         end
-        println(io, "- Independent artery growth seeds: $(growth_artery_count)")
+        println(io, "- Active artery centerline paths selected for scaffold/growth: $(growth_artery_count)")
         println(io, "- Growth seed paths are oriented with the higher-z endpoint as the proximal/root side.")
         println(io, "- Seed capacity uses the maximum diameter in the first 8 proximal points, not the full-path maximum.")
-        println(io, "- Growth capacity is distributed by proximal diameter cubed; territory distance weighting uses proximal diameter, so tissue-volume prior scales with diameter cubed rather than diameter to the ninth.")
+        if arterial_scaffold_mode == "connected"
+            println(io, "- Connected scaffold mode treats the selected artery paths as one rooted arterial inlet; growth capacity is evaluated from that root diameter.")
+        else
+            println(io, "- Independent scaffold mode treats each selected artery path as a separate rooted inlet.")
+        end
+        println(io, "- Growth capacity is distributed by proximal diameter cubed across active rooted tree(s); territory distance weighting uses proximal diameter, so tissue-volume prior scales with diameter cubed rather than diameter to the ninth.")
         println(io, "- Component reachability: enabled; tissue targets can be claimed only by seeds connected through the legal route graph.")
         if target_tissue_mode == "muscle"
             println(io, "- Coverage targets are sampled from the NRB muscle target domain.")
@@ -701,7 +1022,11 @@ function write_right_leg_full_summary(path::AbstractString,
         println(io, "- Final per-seed branch caps after adaptation: " *
             join(["$(name)=$(final_branch_caps[name])" for name in sort(collect(keys(final_branch_caps)))], ", "))
         println(io, "- Coverage points: $(coverage_count)")
+        println(io, "- Coverage point basis: $(coverage_count_basis)")
         println(io, "- Coverage multiplier: $(round(coverage_multiplier; digits=3))")
+        println(io, "- Final-geometry supply radius: $(round(effective_supply_radius_cm * 10; digits=3)) mm ($(effective_supply_radius_basis))")
+        println(io, "- Routed-growth supply radius: $(round(growth_supply_radius_cm * 10; digits=3)) mm ($(growth_supply_radius_basis))")
+        println(io, "- Routed-growth p95 acceptance distance: $(round(growth_p95_acceptance_cm * 10; digits=3)) mm ($(growth_p95_acceptance_basis))")
         println(io, "- Graph points: $(graph_count)")
         if :graph_components in propertynames(stats)
             println(io, "- Route graph components: $(stats.graph_components)")
@@ -744,9 +1069,21 @@ function write_right_leg_full_summary(path::AbstractString,
         println(io, "- Blood viscosity for hydraulic diagnostics: $(blood_viscosity_poise) P")
         println(io, "- Minimum initial territory bootstrap fraction: $(min_initial_territory_fraction)")
         println(io, "- Maximum initial territory bootstrap points per seed: $(max_initial_territory_points)")
+        println(io, "- Maintain initial territory floor after bootstrap: $(maintain_initial_territory_floor)")
+        println(io, "- Stall stop rounds: $(max_stall_rounds) (0 = disabled)")
+        println(io, "- Stall warmup rounds: $(stall_warmup_rounds)")
+        println(io, "- Stall minimum cumulative improvement: $(stall_min_improvement_cm) cm")
+        println(io, "- Stall minimum remaining-gap reduction fraction: $(stall_min_gap_reduction_fraction)")
+        println(io, "- Require coverage goal before production export: $(require_coverage_goal)")
         println(io, "- Graph neighbors: $(graph_neighbors)")
         println(io, "- Maximum path nodes: $(max_path_nodes)")
+        println(io, "- Route smoothing passes: $(smooth_passes) (0 = preserve graph polyline)")
+        println(io, "- Route spline density: $(spline_density) (1 = preserve graph polyline)")
         println(io, "- Graph jitter: $(round(graph_jitter_cm * 10; digits=3)) mm")
+        println(io, "- Route turn penalty: $(turn_penalty) (dimensionless numerical smoothness regularizer; 0 = pure graph path cost)")
+        println(io, "- Route shell-balance weight: $(route_shell_balance_weight) (dimensionless geometric regularizer; 0 = pure graph path cost)")
+        println(io, "- Anchor split range: [$(anchor_split_range[1]), $(anchor_split_range[2])] (dimensionless segment fraction; default allows any true interior point)")
+        println(io, "- Terminal bifurcation split fraction: $(terminal_bifurcation_split_fraction) (0.5 = symmetric no-prior split)")
         println(io, "- Snap terminal to target: $(snap_terminal_to_target)")
         println(io, "- Maximum terminal snap: $(round(max_terminal_snap_cm * 10; digits=3)) mm")
         println(io, "- Maximum external anchor entry gap: $(round(max_anchor_gap_cm * 10; digits=3)) mm")
@@ -769,7 +1106,11 @@ function write_right_leg_full_summary(path::AbstractString,
         end
         println(io, "- Fixed non-growth XCAT artery segments exported after growth: $(artery_overlay_segments)")
         println(io, "- All retained fixed artery paths are admitted to the route mask before growth. Non-growth arteries are fixed structural exports, not prediction seeds.")
-        println(io, "- No forced connector segments were created between NRB artery paths.")
+        if arterial_scaffold_mode == "connected"
+            println(io, "- Inferred scaffold connectors join nearby selected NRB artery centerline pieces into one rooted arterial graph before growth; every connector is listed in the scaffold audit CSV.")
+        else
+            println(io, "- No scaffold connector segments were created between NRB artery paths in independent mode.")
+        end
         println(io)
         println(io, "## Fixed Non-growth XCAT Arteries")
         println(io)
@@ -823,25 +1164,48 @@ function main_right_leg_xcat_50um_gpu()
     target_arg = length(ARGS) >= 4 ? ARGS[4] : "auto"
     frontier_batch = length(ARGS) >= 5 ? parse(Int, ARGS[5]) : RIGHT_LEG_50UM_FRONTIER_BATCH
     graph_block_size = length(ARGS) >= 6 ? parse(Int, ARGS[6]) : RIGHT_LEG_50UM_GRAPH_BLOCK_SIZE
-    min_frontier_separation_cm = length(ARGS) >= 7 ? parse(Float64, ARGS[7]) : RIGHT_LEG_50UM_MIN_FRONTIER_SEPARATION_CM
+    min_frontier_separation_spec = length(ARGS) >= 7 ? ARGS[7] :
+        string(RIGHT_LEG_50UM_MIN_FRONTIER_SEPARATION_CM)
+    min_frontier_separation_cm = lowercase(strip(min_frontier_separation_spec)) == "auto" ?
+        NaN : parse(Float64, min_frontier_separation_spec)
     max_segment_length_cm = length(ARGS) >= 8 ? parse(Float64, ARGS[8]) : RIGHT_LEG_50UM_MAX_SEGMENT_LENGTH_CM
     graph_neighbors = length(ARGS) >= 9 ? parse(Int, ARGS[9]) : RIGHT_LEG_50UM_GRAPH_NEIGHBORS
     max_path_nodes = length(ARGS) >= 10 ? parse(Int, ARGS[10]) : RIGHT_LEG_50UM_MAX_PATH_NODES
+    smooth_passes = parse(Int, get(ENV, "VTS_SMOOTH_PASSES", string(RIGHT_LEG_50UM_SMOOTH_PASSES)))
+    spline_density = parse(Int, get(ENV, "VTS_SPLINE_DENSITY", string(RIGHT_LEG_50UM_SPLINE_DENSITY)))
+    smooth_passes >= 0 || error("VTS_SMOOTH_PASSES must be nonnegative")
+    spline_density >= 1 || error("VTS_SPLINE_DENSITY must be at least 1")
     graph_jitter_cm = length(ARGS) >= 11 ? parse(Float64, ARGS[11]) : RIGHT_LEG_50UM_GRAPH_JITTER_CM
+    turn_penalty = parse(Float64, get(ENV, "VTS_TURN_PENALTY", string(RIGHT_LEG_50UM_TURN_PENALTY)))
+    turn_penalty == 0.0 || error("VTS_TURN_PENALTY must be 0.0 because direction-dependent routing requires directed-edge state")
+    route_shell_balance_weight = parse(Float64, get(ENV, "VTS_ROUTE_SHELL_BALANCE_WEIGHT",
+        string(RIGHT_LEG_50UM_ROUTE_SHELL_BALANCE_WEIGHT)))
+    route_shell_balance_weight >= 0.0 || error("VTS_ROUTE_SHELL_BALANCE_WEIGHT must be nonnegative")
+    anchor_split_range_default = "$(RIGHT_LEG_50UM_ANCHOR_SPLIT_RANGE[1]),$(RIGHT_LEG_50UM_ANCHOR_SPLIT_RANGE[2])"
+    anchor_split_range = parse_fraction_pair_arg(get(ENV, "VTS_ANCHOR_SPLIT_RANGE", anchor_split_range_default))
+    terminal_bifurcation_split_fraction = parse(Float64, get(ENV, "VTS_TERMINAL_BIFURCATION_SPLIT_FRACTION",
+        string(RIGHT_LEG_50UM_TERMINAL_BIFURCATION_SPLIT_FRACTION)))
+    isfinite(terminal_bifurcation_split_fraction) &&
+        0.0 < terminal_bifurcation_split_fraction < 1.0 ||
+        error("VTS_TERMINAL_BIFURCATION_SPLIT_FRACTION must be finite and in (0, 1)")
     snap_terminal_to_target = length(ARGS) >= 12 ? parse_bool_arg(ARGS[12]) : RIGHT_LEG_50UM_SNAP_TERMINAL_TO_TARGET
     max_terminal_snap_cm = length(ARGS) >= 13 ? parse(Float64, ARGS[13]) : RIGHT_LEG_50UM_MAX_TERMINAL_SNAP_CM
     coverage_multiplier = length(ARGS) >= 14 ? parse(Float64, ARGS[14]) : RIGHT_LEG_50UM_COVERAGE_MULTIPLIER
+    coverage_multiplier >= 1.0 || error("coverage_multiplier must be at least 1.0")
     use_indexed_anchor = length(ARGS) >= 15 ? parse_bool_arg(ARGS[15]) : RIGHT_LEG_50UM_USE_INDEXED_ANCHOR
     use_astar_routing = length(ARGS) >= 16 ? parse_bool_arg(ARGS[16]) : RIGHT_LEG_50UM_USE_ASTAR_ROUTING
     frontier_candidate_factor = length(ARGS) >= 17 ? parse(Int, ARGS[17]) : RIGHT_LEG_50UM_FRONTIER_CANDIDATE_FACTOR
     fixed_vein_exports = length(ARGS) >= 18 ? parse(Int, ARGS[18]) : RIGHT_LEG_50UM_MAIN_VESSEL_OVERLAYS
-    max_anchor_gap_cm = length(ARGS) >= 19 ? parse(Float64, ARGS[19]) : RIGHT_LEG_50UM_MAX_ANCHOR_GAP_CM
+    max_anchor_gap_spec = length(ARGS) >= 19 ? ARGS[19] : string(RIGHT_LEG_50UM_MAX_ANCHOR_GAP_CM)
+    max_anchor_gap_cm = lowercase(strip(max_anchor_gap_spec)) == "auto" ?
+        NaN : parse(Float64, max_anchor_gap_spec)
     requested_growth_artery_seeds = length(ARGS) >= 20 ? parse(Int, ARGS[20]) : RIGHT_LEG_50UM_GROWTH_ARTERY_SEEDS
     growth_artery_min_length_cm = length(ARGS) >= 21 ? parse(Float64, ARGS[21]) : RIGHT_LEG_50UM_GROWTH_ARTERY_MIN_LENGTH_CM
     fixed_artery_min_length_cm = length(ARGS) >= 22 ? parse(Float64, ARGS[22]) : RIGHT_LEG_50UM_FIXED_ARTERY_MIN_LENGTH_CM
     fixed_vein_min_length_cm = length(ARGS) >= 23 ? parse(Float64, ARGS[23]) : RIGHT_LEG_50UM_FIXED_VEIN_MIN_LENGTH_CM
     biology_first = parse_bool_arg(get(ENV, "VTS_BIOLOGY_FIRST", string(RIGHT_LEG_50UM_BIOLOGY_FIRST)))
     target_branch_count_mode = target_branch_count_mode_from_env(biology_first)
+    stop_on_coverage_goal = target_branch_count_mode != "final_subdivision"
     allow_post_growth_subdivision = parse_bool_arg(get(ENV, "VTS_ALLOW_POST_GROWTH_SUBDIVISION",
         biology_first ? "false" : string(RIGHT_LEG_50UM_ALLOW_POST_GROWTH_SUBDIVISION)))
     adaptive_branch_caps = parse_bool_arg(get(ENV, "VTS_ADAPTIVE_BRANCH_CAPS",
@@ -863,10 +1227,37 @@ function main_right_leg_xcat_50um_gpu()
     blood_viscosity_poise = parse(Float64, get(ENV, "VTS_BLOOD_VISCOSITY_POISE", string(RIGHT_LEG_50UM_BLOOD_VISCOSITY_POISE)))
     min_initial_territory_fraction = parse(Float64, get(ENV, "VTS_MIN_INITIAL_TERRITORY_FRACTION", string(RIGHT_LEG_50UM_MIN_INITIAL_TERRITORY_FRACTION)))
     max_initial_territory_points = parse(Int, get(ENV, "VTS_MAX_INITIAL_TERRITORY_POINTS", string(RIGHT_LEG_50UM_MAX_INITIAL_TERRITORY_POINTS)))
+    maintain_initial_territory_floor = parse_bool_arg(get(ENV, "VTS_MAINTAIN_INITIAL_TERRITORY_FLOOR", string(RIGHT_LEG_50UM_MAINTAIN_INITIAL_TERRITORY_FLOOR)))
     min_graph_largest_component_fraction = parse(Float64, get(ENV, "VTS_MIN_GRAPH_LARGEST_COMPONENT_FRACTION", string(RIGHT_LEG_50UM_MIN_GRAPH_LARGEST_COMPONENT_FRACTION)))
     max_unclaimed_target_fraction = parse(Float64, get(ENV, "VTS_MAX_UNCLAIMED_TARGET_FRACTION", string(RIGHT_LEG_50UM_MAX_UNCLAIMED_TARGET_FRACTION)))
+    max_stall_rounds = parse(Int, get(ENV, "VTS_MAX_STALL_ROUNDS", string(RIGHT_LEG_50UM_MAX_STALL_ROUNDS)))
+    stall_warmup_rounds = parse(Int, get(ENV, "VTS_STALL_WARMUP_ROUNDS", string(RIGHT_LEG_50UM_STALL_WARMUP_ROUNDS)))
+    stall_min_improvement_cm = parse(Float64, get(ENV, "VTS_STALL_MIN_IMPROVEMENT_CM", string(RIGHT_LEG_50UM_STALL_MIN_IMPROVEMENT_CM)))
+    stall_min_gap_reduction_fraction = parse(Float64, get(ENV, "VTS_STALL_MIN_GAP_REDUCTION_FRACTION", string(RIGHT_LEG_50UM_STALL_MIN_GAP_REDUCTION_FRACTION)))
+    require_coverage_goal = parse_bool_arg(get(ENV, "VTS_REQUIRE_COVERAGE_GOAL", string(RIGHT_LEG_50UM_REQUIRE_COVERAGE_GOAL)))
+    route_repair_radius_voxels = parse(Int, get(ENV, "VTS_ROUTE_REPAIR_RADIUS_VOXELS", string(RIGHT_LEG_50UM_ROUTE_REPAIR_RADIUS_VOXELS)))
+    route_repair_passes = parse(Int, get(ENV, "VTS_ROUTE_REPAIR_PASSES", string(RIGHT_LEG_50UM_ROUTE_REPAIR_PASSES)))
+    allow_posthoc_route_repair = parse_bool_arg(get(ENV, "VTS_ALLOW_POSTHOC_ROUTE_REPAIR", "false"))
+    max_stall_rounds >= 0 || error("VTS_MAX_STALL_ROUNDS must be nonnegative")
+    stall_warmup_rounds >= 0 || error("VTS_STALL_WARMUP_ROUNDS must be nonnegative")
+    stall_min_improvement_cm >= 0.0 || error("VTS_STALL_MIN_IMPROVEMENT_CM must be nonnegative")
+    0.0 <= stall_min_gap_reduction_fraction <= 1.0 ||
+        error("VTS_STALL_MIN_GAP_REDUCTION_FRACTION must be in [0, 1]")
+    max_stall_rounds > 0 && stall_min_improvement_cm == 0.0 && stall_min_gap_reduction_fraction == 0.0 &&
+        error("Enabled stall stopping requires a positive absolute improvement or remaining-gap reduction threshold")
+    route_repair_radius_voxels >= 0 || error("VTS_ROUTE_REPAIR_RADIUS_VOXELS must be nonnegative")
+    route_repair_passes >= 1 || error("VTS_ROUTE_REPAIR_PASSES must be at least 1")
     vessel_source = lowercase(strip(get(ENV, "VTS_XCAT_VESSEL_SOURCE", RIGHT_LEG_50UM_VESSEL_SOURCE)))
     vessel_source == "nrb" || error("Right-leg full runs now require VTS_XCAT_VESSEL_SOURCE=nrb; got `$vessel_source`")
+    arterial_scaffold_mode = lowercase(strip(get(ENV, "VTS_ARTERIAL_SCAFFOLD_MODE", RIGHT_LEG_50UM_ARTERIAL_SCAFFOLD_MODE)))
+    arterial_scaffold_mode in ("connected", "independent") ||
+        error("VTS_ARTERIAL_SCAFFOLD_MODE must be `connected` or `independent`, got `$arterial_scaffold_mode`")
+    arterial_scaffold_max_connector_cm = parse(Float64, get(ENV, "VTS_ARTERIAL_SCAFFOLD_MAX_CONNECTOR_CM",
+        string(RIGHT_LEG_50UM_ARTERIAL_SCAFFOLD_MAX_CONNECTOR_CM)))
+    arterial_scaffold_max_connector_cm >= 0.0 ||
+        error("VTS_ARTERIAL_SCAFFOLD_MAX_CONNECTOR_CM must be nonnegative")
+    require_single_arterial_component = parse_bool_arg(get(ENV, "VTS_REQUIRE_SINGLE_ARTERIAL_COMPONENT",
+        string(RIGHT_LEG_50UM_REQUIRE_SINGLE_ARTERIAL_COMPONENT)))
     nrb_voxel_spacing_cm = parse(Float64, get(ENV, "VTS_NRB_DOMAIN_VOXEL_SPACING_CM", string(RIGHT_LEG_50UM_NRB_DOMAIN_VOXEL_SPACING_CM)))
     nrb_domain_samples = parse_pair_arg(get(ENV, "VTS_NRB_DOMAIN_SAMPLES", "$(RIGHT_LEG_50UM_NRB_DOMAIN_SAMPLES[1]),$(RIGHT_LEG_50UM_NRB_DOMAIN_SAMPLES[2])"))
     min_explicit_routed_terminal_um = parse(Float64, get(ENV, "VTS_MIN_EXPLICIT_ROUTED_TERMINAL_UM", string(RIGHT_LEG_50UM_MIN_EXPLICIT_ROUTED_TERMINAL_UM)))
@@ -882,13 +1273,35 @@ function main_right_leg_xcat_50um_gpu()
         get(ENV, "VTS_MURRAY_GAMMA", string(RIGHT_LEG_50UM_DISTAL_MURRAY_GAMMA))))
     proximal_murray_gamma = parse(Float64, get(ENV, "VTS_PROXIMAL_MURRAY_GAMMA", string(RIGHT_LEG_50UM_PROXIMAL_MURRAY_GAMMA)))
     murray_transition_um = parse(Float64, get(ENV, "VTS_MURRAY_TRANSITION_UM", string(RIGHT_LEG_50UM_MURRAY_TRANSITION_UM)))
+    subdivision_ld_ratio_spec = get(ENV, "VTS_SUBDIVISION_LD_RATIO", string(RIGHT_LEG_50UM_SUBDIVISION_LD_RATIO))
+    subdivision_mode = lowercase(strip(get(ENV, "VTS_SUBDIVISION_MODE", RIGHT_LEG_50UM_SUBDIVISION_MODE)))
+    subdivision_mode in ("demand_conditioned", "symmetric_murray") ||
+        error("VTS_SUBDIVISION_MODE must be demand_conditioned or symmetric_murray")
+    growth_p95_benchmark_default = target_branch_count_mode == "final_subdivision" &&
+        subdivision_mode == "demand_conditioned" ?
+        RIGHT_LEG_50UM_GROWTH_P95_BENCHMARK : "equal_sphere"
+    growth_p95_benchmark = lowercase(strip(get(ENV, "VTS_GROWTH_P95_BENCHMARK",
+        growth_p95_benchmark_default)))
+    growth_p95_benchmark in ("equal_sphere", "centered_cube") ||
+        error("VTS_GROWTH_P95_BENCHMARK must be equal_sphere or centered_cube")
     subdivision_max_ld_ratio = parse(Float64, get(ENV, "VTS_SUBDIVISION_MAX_LD_RATIO", string(RIGHT_LEG_50UM_SUBDIVISION_MAX_LD_RATIO)))
+    subdivision_max_ld_ratio >= 0.0 || error("VTS_SUBDIVISION_MAX_LD_RATIO must be nonnegative")
     subdivision_clip_below_um = parse(Float64, get(ENV, "VTS_SUBDIVISION_CLIP_BELOW_UM", string(RIGHT_LEG_50UM_SUBDIVISION_CLIP_BELOW_UM)))
+    subdivision_clip_orientation_attempts = parse(Int, get(ENV, "VTS_SUBDIVISION_CLIP_ORIENTATION_ATTEMPTS", string(RIGHT_LEG_50UM_SUBDIVISION_CLIP_ORIENTATION_ATTEMPTS)))
+    subdivision_clip_orientation_attempts >= 1 || error("VTS_SUBDIVISION_CLIP_ORIENTATION_ATTEMPTS must be at least 1")
+    subdivision_branch_half_angle = parse_optional_angle_deg(get(ENV, "VTS_SUBDIVISION_BRANCH_HALF_ANGLE_DEG", "murray"))
+    resolved_subdivision_branch_half_angle = subdivision_branch_half_angle === nothing ?
+        murray_symmetric_branch_half_angle(gamma=distal_murray_gamma) :
+        subdivision_branch_half_angle
     subdivide_xcat_terminals = parse_bool_arg(get(ENV, "VTS_SUBDIVIDE_XCAT_TERMINALS", string(RIGHT_LEG_50UM_SUBDIVIDE_XCAT_TERMINALS)))
     target_tissue_mode = target_tissue_mode_from_env()
     target_demand_mode = target_demand_mode_from_env()
-    target_demand_weights_spec = get(ENV, "VTS_TARGET_DEMAND_WEIGHTS", RIGHT_LEG_50UM_TARGET_DEMAND_WEIGHTS)
+    target_demand_profile = target_demand_profile_from_env(target_demand_mode)
+    target_sampling_method = target_sampling_method_from_env()
+    target_demand_weights_spec = target_demand_weights_spec_from_env(target_demand_profile)
+    target_demand_basis = target_demand_basis_from_env(target_demand_profile)
     target_demand_weights = parse_target_demand_weights(target_demand_weights_spec)
+    target_roi_bounds_cm = parse_optional_bounds_cm(get(ENV, "VTS_TARGET_ROI_BOUNDS_CM", ""))
     extreme_export_defaults = terminal_um < RIGHT_LEG_50UM_EXTREME_EXPORT_CUTOFF_UM
     export_full_geometry_csv = parse_bool_arg(get(ENV, "VTS_EXPORT_FULL_GEOMETRY_CSV",
         extreme_export_defaults ? "false" : "true"))
@@ -897,6 +1310,10 @@ function main_right_leg_xcat_50um_gpu()
     stream_subdivision_export = parse_bool_arg(get(ENV, "VTS_STREAM_SUBDIVISION_EXPORT",
         (extreme_export_defaults && terminal_um < explicit_terminal_um && !export_full_geometry_csv) ? "true" : "false"))
     stream_subdivision_chunk_rows = parse(Int, get(ENV, "VTS_STREAM_SUBDIVISION_CHUNK_ROWS", "1000000"))
+    min_streamed_final_leaf_fraction = parse(Float64, get(ENV, "VTS_MIN_STREAMED_FINAL_LEAF_FRACTION",
+        string(RIGHT_LEG_50UM_MIN_STREAMED_FINAL_LEAF_FRACTION)))
+    0.0 <= min_streamed_final_leaf_fraction <= 1.0 ||
+        error("VTS_MIN_STREAMED_FINAL_LEAF_FRACTION must be in [0, 1]")
     emit_hemodynamic_csv = parse_bool_arg(get(ENV, "VTS_WRITE_HEMODYNAMIC_CSV", "true"))
     emit_terminal_bed_csv = parse_bool_arg(get(ENV, "VTS_WRITE_TERMINAL_BED_CSV", "true"))
     emit_topology_audit_csv = parse_bool_arg(get(ENV, "VTS_WRITE_TOPOLOGY_AUDIT_CSV", "true"))
@@ -932,6 +1349,8 @@ function main_right_leg_xcat_50um_gpu()
     if stream_subdivision_export && export_full_geometry_csv
         error("VTS_STREAM_SUBDIVISION_EXPORT streams the arterial CSV only. Set VTS_EXPORT_FULL_GEOMETRY_CSV=false for extreme streamed runs.")
     end
+    subdivision_mode == "demand_conditioned" && !stream_subdivision_export &&
+        error("Demand-conditioned subdivision currently requires VTS_STREAM_SUBDIVISION_EXPORT=true")
 
     mkpath(output_dir)
     enforce_graph_resolution_guard!(graph_block_size, SVector(nrb_voxel_spacing_cm, nrb_voxel_spacing_cm, nrb_voxel_spacing_cm), terminal_um)
@@ -949,7 +1368,7 @@ function main_right_leg_xcat_50um_gpu()
         voxel_spacing_cm=nrb_voxel_spacing_cm,
         outer_samples=nrb_domain_samples,
         dilation_radius=1)
-    mask_info = mask_stats(domain.mask, domain.origin_cm, domain.spacing_cm)
+    target_roi_source_voxels = count(domain.mask)
     muscle_domain = target_tissue_mode == "muscle" ? domain : build_multipatch_voxel_domain_floodfill(muscle_surfaces;
         coordinate_scale=RIGHT_LEG_50UM_NRB_COORDINATE_SCALE,
         voxel_spacing_cm=nrb_voxel_spacing_cm,
@@ -960,6 +1379,11 @@ function main_right_leg_xcat_50um_gpu()
         voxel_spacing_cm=nrb_voxel_spacing_cm,
         outer_samples=nrb_domain_samples,
         dilation_radius=1)
+    # A validation ROI changes demand support only. Routing and the supplied
+    # arterial scaffold retain the complete right-leg domain so this does not
+    # create an artificial local inlet or alter production behavior.
+    domain = crop_target_domain_to_bounds(domain, target_roi_bounds_cm)
+    mask_info = mask_stats(domain.mask, domain.origin_cm, domain.spacing_cm)
     route_mask_info = mask_stats(route_domain.mask, route_domain.origin_cm, route_domain.spacing_cm)
 
     target_mask = domain.mask
@@ -972,6 +1396,14 @@ function main_right_leg_xcat_50um_gpu()
     spacing_cm = domain.spacing_cm
     route_origin_cm = route_domain.origin_cm
     route_spacing_cm = route_domain.spacing_cm
+    if isnan(max_anchor_gap_cm)
+        # With graph block size one, route nodes are voxel centers. One voxel
+        # diagonal is a conservative, resolution-derived allowance for entry
+        # from a supplied centerline represented in the marked route mask.
+        max_anchor_gap_cm = norm(route_spacing_cm)
+    end
+    isfinite(max_anchor_gap_cm) && max_anchor_gap_cm >= 0.0 ||
+        error("max anchor gap must be finite and nonnegative, or `auto`")
 
     nhdr_path, mask_raw_path = write_right_leg_mask_artifacts(output_dir, mask, muscle_domain.origin_cm, muscle_domain.spacing_cm)
     target_nhdr_path, target_mask_raw_path = write_right_leg_target_mask_artifacts(output_dir, target_mask, origin_cm, spacing_cm)
@@ -1017,10 +1449,27 @@ function main_right_leg_xcat_50um_gpu()
         route_domain.outer_query_grid, route_domain.cavity_query_grids)
     route_mask_info = mask_stats(route_mask, route_origin_cm, route_spacing_cm)
 
-    trees, growth_tree_names = make_right_leg_growth_trees(growth_artery_paths; terminal_diameter_cm=growth_terminal_cm)
+    scaffold_connector_audit = NamedTuple[]
+    scaffold_ordered_paths = growth_artery_paths
+    trees = Dict{String, GrowthTree}()
+    growth_tree_names = String[]
+    if arterial_scaffold_mode == "connected"
+        scaffold_name = "$(RIGHT_LEG_50UM_TREE_NAME)_arterial_scaffold"
+        scaffold_tree, scaffold_ordered_paths, scaffold_connector_audit =
+            make_connected_raw_seed_tree(scaffold_name, growth_artery_paths;
+                terminal_diameter_cm=growth_terminal_cm,
+                max_connector_cm=arterial_scaffold_max_connector_cm)
+        trees[scaffold_name] = scaffold_tree
+        push!(growth_tree_names, scaffold_name)
+    else
+        trees, growth_tree_names = make_right_leg_growth_trees(growth_artery_paths;
+            terminal_diameter_cm=growth_terminal_cm)
+    end
+    growth_tree_audit_paths = arterial_scaffold_mode == "connected" ?
+        [first(scaffold_ordered_paths)] : growth_artery_paths
     root_diameters = [trees[name].root_diameter_cm for name in growth_tree_names]
-    capacity_weights = Dict(name => artery_weight(path) for (name, path) in zip(growth_tree_names, growth_artery_paths))
-    territory_distance_weights = Dict(name => proximal_root_diameter_cm(path) for (name, path) in zip(growth_tree_names, growth_artery_paths))
+    capacity_weights = Dict(name => root_diameters[idx]^3 for (idx, name) in enumerate(growth_tree_names))
+    territory_distance_weights = Dict(name => root_diameters[idx] for (idx, name) in enumerate(growth_tree_names))
     # Subdivision is a symmetric binary bifurcation. `explicit` target mode means
     # the requested count is the routed CCO branch budget before subdivision.
     # `final_subdivision` means the requested count is the post-subdivision leaf
@@ -1052,12 +1501,62 @@ function main_right_leg_xcat_50um_gpu()
         root_capacity_caps,
         capacity_weights,
         target_branches)
-    coverage_count = max(target_branches, ceil(Int, target_branches * coverage_multiplier))
     # Projected post-subdivision terminal count = grown branches x per-terminal subdivision
     # leaves. The `auto` branch sizes target_branches to the GROWTH stage only, so without
     # this guard the subdivision can materialize hundreds of millions of segments while
     # coverage_count stays small and the coverage check below misses it.
     projected_final_terminals = target_branches * subdivision_factor
+    supply_radius_terminal_count = target_branch_count_mode == "final_subdivision" ?
+        projected_final_terminals : target_branches
+    target_volume_cm3 = domain_volume_cm3(domain)
+    effective_supply_radius_arg = get(ENV, "VTS_EFFECTIVE_SUPPLY_RADIUS_CM", RIGHT_LEG_50UM_EFFECTIVE_SUPPLY_RADIUS_CM)
+    effective_supply_radius_cm, effective_supply_radius_basis =
+        resolve_effective_supply_radius(effective_supply_radius_arg, target_volume_cm3,
+            supply_radius_terminal_count;
+            count_basis=target_branch_count_mode == "final_subdivision" ?
+                "projected final terminal count" : "routed growth terminal count")
+    if target_branch_count_mode == "final_subdivision" && subdivision_factor > 1
+        growth_supply_radius_cm = effective_supply_radius_cm * cbrt(Float64(subdivision_factor))
+        growth_supply_radius_basis =
+            "final-geometry supply radius x cube root of subdivision leaf factor ($(subdivision_factor))"
+    else
+        growth_supply_radius_cm = effective_supply_radius_cm
+        growth_supply_radius_basis = effective_supply_radius_basis
+    end
+    if growth_p95_benchmark == "centered_cube"
+        growth_p95_acceptance_cm = centered_cube_p95_radius_cm(
+            target_volume_cm3, target_branches)
+        growth_p95_acceptance_basis =
+            "exact centered equal-volume cube p95 for $(target_branches) routed beds"
+    else
+        growth_p95_acceptance_cm = growth_supply_radius_cm
+        growth_p95_acceptance_basis = "routed equal-volume sphere radius"
+    end
+    if isnan(min_frontier_separation_cm)
+        # Targets accepted in the same batch see a stale distance field. Using
+        # the routed-stage supply radius prevents redundant same-batch beds.
+        min_frontier_separation_cm = growth_supply_radius_cm
+    end
+    isfinite(min_frontier_separation_cm) && min_frontier_separation_cm >= 0.0 ||
+        error("minimum frontier separation must be finite and nonnegative, or `auto`")
+    subdivision_ld_ratio, subdivision_ld_ratio_source = resolve_subdivision_ld_ratio(
+        subdivision_ld_ratio_spec,
+        growth_terminal_cm,
+        final_terminal_cm,
+        distal_murray_gamma,
+        effective_supply_radius_cm,
+        subdivision_factor)
+    coverage_count_override = strip(get(ENV, "VTS_COVERAGE_SAMPLE_COUNT",
+        get(ENV, "VTS_COVERAGE_COUNT", "")))
+    coverage_count_basis = ""
+    if isempty(coverage_count_override)
+        coverage_count = ceil(Int, supply_radius_terminal_count * coverage_multiplier)
+        coverage_count_basis = "supply-radius terminal count ($(supply_radius_terminal_count)) x coverage multiplier"
+    else
+        coverage_count = parse(Int, coverage_count_override)
+        coverage_count > 0 || error("VTS_COVERAGE_SAMPLE_COUNT must be positive")
+        coverage_count_basis = "explicit VTS_COVERAGE_SAMPLE_COUNT; supply radius still uses $(supply_radius_terminal_count) terminals"
+    end
     max_default_coverage_points = parse(Int, get(ENV, "VTS_MAX_COVERAGE_POINTS", string(RIGHT_LEG_50UM_MAX_DEFAULT_COVERAGE_POINTS)))
     allow_huge_coverage = parse_bool_arg(get(ENV, "VTS_ALLOW_HUGE_COVERAGE", "false"))
     if (coverage_count > max_default_coverage_points || projected_final_terminals > max_default_coverage_points) && !allow_huge_coverage
@@ -1087,11 +1586,24 @@ function main_right_leg_xcat_50um_gpu()
     terminal_bed_mode &&
         println("Terminal microvascular bed diameter: $(round(terminal_bed_diameter_um; digits=3)) um")
     println("Diameter law: distal_gamma=$(distal_murray_gamma) proximal_gamma=$(proximal_murray_gamma) transition=$(round(murray_transition_um; digits=3)) um")
+    println("Arterial scaffold mode: $(arterial_scaffold_mode)")
+    println("Arterial scaffold connector limit: $(round(arterial_scaffold_max_connector_cm * 10; digits=3)) mm")
+    println("Require single arterial component: $(require_single_arterial_component)")
+    arterial_scaffold_mode == "connected" &&
+        println("Connected arterial scaffold connectors: $(length(scaffold_connector_audit))")
     final_terminal_cm < growth_terminal_cm &&
         println("Post-growth subdivision: $(round(growth_terminal_cm * 1e4; digits=3)) um -> $(round(final_terminal_cm * 1e4; digits=3)) um")
+    println("Post-growth subdivision geometry mode: $(subdivision_mode)")
+    if subdivision_mode == "demand_conditioned"
+        println("Post-growth subdivision L/D ratio and branch angle: not used by demand-conditioned geometry")
+    else
+        println("Post-growth subdivision L/D ratio: $(round(subdivision_ld_ratio; digits=3)) ($(subdivision_ld_ratio_source))")
+    end
     println("Post-growth subdivision allowed: $(allow_post_growth_subdivision)")
+    println("Post-growth subdivision clip orientation attempts: $(subdivision_clip_orientation_attempts)")
     println("Subdivide fixed XCAT-only terminal outlets: $(subdivide_xcat_terminals)")
     println("Target branch count mode: $(target_branch_count_mode)")
+    println("Stop growth when coverage first passes: $(stop_on_coverage_goal)")
     println("Requested target count: $(requested_target_count === nothing ? "auto" : string(requested_target_count))")
     println("Adaptive branch caps: $(adaptive_branch_caps)")
     requested_growth_artery_seeds <= 0 &&
@@ -1099,13 +1611,32 @@ function main_right_leg_xcat_50um_gpu()
     println("Growth seeds: " * join([path.surface for path in growth_artery_paths], ", "))
     println("Seed proximal capacity diameters: " * join(["$(round(trees[name].root_diameter_cm * 10; digits=3)) mm" for name in growth_tree_names], ", "))
     println("Target added routed-growth branches: $(target_branches)")
+    println("Projected final terminal count: $(projected_final_terminals)")
+    println("Supply-radius terminal count: $(supply_radius_terminal_count)")
     println("Total root capacity at routed-growth diameter: $(sum(root_capacity_caps[name] for name in growth_tree_names))")
     println("Per-seed root capacities: " * join(["$(name)=$(root_capacity_caps[name])" for name in growth_tree_names], ", "))
     println("Per-seed branch caps: " * join(["$(name)=$(branch_caps[name])" for name in growth_tree_names], ", "))
+    println("Target volume: $(round(target_volume_cm3; digits=3)) cm^3")
     println("Coverage points: $(coverage_count)")
+    println("Coverage point basis: $(coverage_count_basis)")
+    println("Final-geometry supply radius: $(round(effective_supply_radius_cm * 10; digits=3)) mm ($(effective_supply_radius_basis))")
+    println("Routed-growth supply radius: $(round(growth_supply_radius_cm * 10; digits=3)) mm ($(growth_supply_radius_basis))")
+    println("Routed-growth p95 acceptance distance: $(round(growth_p95_acceptance_cm * 10; digits=3)) mm ($(growth_p95_acceptance_basis))")
     println("Target demand mode: $(target_demand_mode)")
+    println("Target demand profile: $(target_demand_profile)")
     println("Target demand weights: $(target_demand_weights_spec)")
+    println("Target demand basis: $(target_demand_basis)")
+    println("Target sampling method: $(target_sampling_method)")
+    println("Target ROI bounds: " * (target_roi_bounds_cm === nothing ? "full target domain" :
+        "$(target_roi_bounds_cm.lo) -> $(target_roi_bounds_cm.hi) cm ($(count(target_mask))/$(target_roi_source_voxels) voxels)"))
     println("Graph block size: $(graph_block_size)")
+    println("Route smoothing passes: $(smooth_passes)")
+    println("Route spline density: $(spline_density)")
+    println("Graph jitter: $(round(graph_jitter_cm * 10; digits=3)) mm")
+    println("Route turn penalty: $(turn_penalty)")
+    println("Route shell-balance weight: $(route_shell_balance_weight)")
+    println("Anchor split range: [$(anchor_split_range[1]), $(anchor_split_range[2])]")
+    println("Terminal bifurcation split fraction: $(terminal_bifurcation_split_fraction)")
     println("Frontier batch: $(frontier_batch)")
     println("Minimum frontier separation: $(round(min_frontier_separation_cm * 10; digits=3)) mm")
     println("Maximum segment length: $(round(max_segment_length_cm * 10; digits=3)) mm")
@@ -1125,11 +1656,18 @@ function main_right_leg_xcat_50um_gpu()
     println("Blood viscosity: $(blood_viscosity_poise) P")
     println("Minimum initial territory fraction: $(min_initial_territory_fraction)")
     println("Maximum initial territory bootstrap points per seed: $(max_initial_territory_points)")
+    println("Maintain initial territory floor after bootstrap: $(maintain_initial_territory_floor)")
     println("Minimum route-graph largest component fraction: $(min_graph_largest_component_fraction)")
     println("Maximum unclaimed target fraction: $(max_unclaimed_target_fraction)")
+    println("Stall stop rounds: $(max_stall_rounds) (0 = disabled)")
+    println("Stall warmup rounds: $(stall_warmup_rounds)")
+    println("Stall minimum cumulative improvement: $(stall_min_improvement_cm) cm")
+    println("Stall minimum remaining-gap reduction fraction: $(stall_min_gap_reduction_fraction)")
+    println("Require coverage goal before production export: $(require_coverage_goal)")
     println("Export full combined geometry CSV: $(export_full_geometry_csv)")
     println("Export full arterial CSV: $(export_full_arterial_csv)")
     println("Stream post-growth subdivision arterial CSV: $(stream_subdivision_export)")
+    println("Minimum streamed final leaf fraction: $(min_streamed_final_leaf_fraction)")
     println("Stream subdivision chunk rows: $(stream_subdivision_chunk_rows)")
     println("Write hemodynamic CSV: $(emit_hemodynamic_csv)")
     println("Write terminal bed CSV: $(emit_terminal_bed_csv)")
@@ -1163,10 +1701,10 @@ function main_right_leg_xcat_50um_gpu()
     println("NRB right-leg soft/route surfaces: $(route_surface_count)")
     println("Target dims: $(size(target_mask)), target_foreground=$(count(target_mask)), target_surfaces=$(target_surface_count)")
     println("Muscle mask foreground=$(count(mask)), muscle_surfaces=$(muscle_surface_count)")
-    println("Route tissue mask foreground=$(count(route_mask)) route_surfaces=$(route_surface_count) dilation_voxels=$(route_dilation_voxels) fixed_vessel_radius_voxels=$(RIGHT_LEG_50UM_ROUTE_VESSEL_RADIUS_VOXELS)")
+    println("Route tissue mask foreground=$(count(route_mask)) route_surfaces=$(route_surface_count) dilation_voxels=$(route_dilation_voxels) fixed_vessel_radius_voxels=$(RIGHT_LEG_50UM_ROUTE_VESSEL_RADIUS_VOXELS) allow_posthoc_repair=$(allow_posthoc_route_repair) repair_radius_voxels=$(route_repair_radius_voxels) repair_passes=$(route_repair_passes)")
     println("[artery paths] growth=$(length(growth_artery_paths)) fixed_non_growth=$(length(artery_overlay_paths)) fixed_total=$(length(fixed_artery_paths)) from $(length(artery_paths_all)) $(vessel_source) artery paths ($(length(artery_paths_near)) near-soft-target clipped paths)")
     println("[fixed veins] selected=$(length(vein_paths)) from $(length(vein_paths_all)) $(vessel_source) vein paths ($(length(vein_paths_near)) near-soft-target clipped paths)")
-    println("[coverage] sampling $(coverage_count) random target points inside the target mask")
+    println("[coverage] sampling $(coverage_count) $(target_sampling_method) target points inside the target mask")
     flush(stdout)
 
     coverage_points, target_demand_audit = random_points_in_nrb_targets(
@@ -1174,30 +1712,45 @@ function main_right_leg_xcat_50um_gpu()
         rng_seed=42,
         target_tissue_mode=target_tissue_mode,
         demand_mode=target_demand_mode,
-        class_weights=target_demand_weights)
+        class_weights=target_demand_weights,
+        sampling_method=target_sampling_method,
+        demand_profile=target_demand_profile,
+        demand_basis=target_demand_basis)
+    outside_route_targets = count(axes(coverage_points, 1)) do i
+        point_in_domain(route_domain,
+            SVector(coverage_points[i, 1], coverage_points[i, 2], coverage_points[i, 3])) == false
+    end
+    outside_route_targets == 0 ||
+        error("Coverage target legality guard failed: $(outside_route_targets) / $(size(coverage_points, 1)) sampled targets lie outside the route domain. " *
+              "Target quadrature and routing must share the same physical support before growth can begin.")
     write_target_demand_audit_csv(target_demand_audit_csv, target_demand_audit)
     graph_points = coverage_target_points_blockwise(route_domain; block_size=graph_block_size)
     println("[growth] coverage=$(size(coverage_points, 1)) graph=$(size(graph_points, 1)) frontier_batch=$(frontier_batch)")
     flush(stdout)
 
-    _, _, growth_stats = grow_trees_mcp!(trees, route_domain;
+    route_graph, _, growth_stats = grow_trees_mcp!(trees, route_domain;
         coverage_points_cm=coverage_points,
         graph_points_cm=graph_points,
-        effective_supply_radius_cm=0.0,
+        effective_supply_radius_cm=growth_supply_radius_cm,
         capillary_diameter_cm=growth_terminal_cm,
         max_new_branches_per_tree=branch_caps,
         adaptive_branch_caps=adaptive_branch_caps,
         graph_neighbors=graph_neighbors,
         min_frontier_separation_cm=min_frontier_separation_cm,
         max_path_nodes=max_path_nodes,
-        target_p95_distance_cm=Inf,
+        target_p95_distance_cm=growth_p95_acceptance_cm > 0.0 ? growth_p95_acceptance_cm : Inf,
         target_max_distance_cm=Inf,
+        stop_on_coverage_goal=stop_on_coverage_goal,
+        max_stall_rounds=max_stall_rounds,
+        stall_warmup_rounds=stall_warmup_rounds,
+        stall_min_improvement_cm=stall_min_improvement_cm,
+        stall_min_gap_reduction_fraction=stall_min_gap_reduction_fraction,
         frontier_batch=frontier_batch,
         gamma=distal_murray_gamma,
         proximal_gamma=proximal_murray_gamma,
         murray_transition_diameter_cm=murray_transition_cm,
-        smooth_passes=8,
-        spline_density=3,
+        smooth_passes=smooth_passes,
+        spline_density=spline_density,
         max_segment_length_cm=max_segment_length_cm,
         max_branch_length_cm=max_branch_length_cm,
         max_route_tortuosity=max_route_tortuosity,
@@ -1215,7 +1768,11 @@ function main_right_leg_xcat_50um_gpu()
         blood_viscosity_poise=blood_viscosity_poise,
         min_initial_territory_fraction=min_initial_territory_fraction,
         max_initial_territory_points_per_tree=max_initial_territory_points,
-        turn_penalty=0.35,
+        maintain_initial_territory_floor=maintain_initial_territory_floor,
+        turn_penalty=turn_penalty,
+        route_shell_balance_weight=route_shell_balance_weight,
+        anchor_split_range=anchor_split_range,
+        terminal_bifurcation_split_fraction=terminal_bifurcation_split_fraction,
         graph_jitter_cm=graph_jitter_cm,
         snap_terminal_to_target=snap_terminal_to_target,
         max_terminal_snap_cm=max_terminal_snap_cm,
@@ -1228,6 +1785,8 @@ function main_right_leg_xcat_50um_gpu()
         tree_weights=capacity_weights,
         territory_weights=territory_distance_weights,
         precompute_target_graph_indices=true,
+        max_target_graph_snap_cm=max(graph_block_size - 0.5, 0.5) *
+            sqrt(sum(abs2, route_domain.spacing_cm)) + 1.0e-8,
         min_graph_largest_component_fraction=min_graph_largest_component_fraction,
         max_unclaimed_target_fraction=max_unclaimed_target_fraction,
         progress_csv_path=progress_csv_path,
@@ -1236,53 +1795,125 @@ function main_right_leg_xcat_50um_gpu()
         checkpoint_keep=checkpoint_keep)
 
     write_seed_territory_audit_csv(seed_territory_audit_csv,
-        growth_tree_names, growth_artery_paths, growth_stats,
+        growth_tree_names, growth_tree_audit_paths, growth_stats,
         branch_caps, capacity_weights, territory_distance_weights)
     stats = growth_stats["__global__"]
+    if require_coverage_goal && !stats.coverage_goal_reached
+        error("Production coverage guard failed before subdivision/export: stop_reason=$(stats.stop_reason), " *
+              "p95=$(stats.p95) cm, required_p95<=$(stats.target_p95_distance_cm) cm, " *
+              "unused_branch_cap=$(stats.branch_cap_unfilled). The run remains diagnostic only.")
+    end
+    if target_branch_count_mode == "final_subdivision" && stats.branch_cap_unfilled != 0
+        error("Production terminal-count guard failed before subdivision/export: " *
+              "$(stats.branch_cap_unfilled) routed beds remain unfilled, " *
+              "stop_reason=$(stats.stop_reason). A requested final terminal count is an input, " *
+              "not a soft coverage target.")
+    end
     route_repair_stats = Dict{String, NamedTuple}()
     stream_subdivision_plans = Any[]
+    streamed_final_leaf_terminals = nothing
+    streamed_boundary_steered = nothing
+    streamed_boundary_shortened = nothing
+    streamed_unplaceable_branches = nothing
+    streamed_legal_target_fallbacks = nothing
+    streamed_graph_routed_groups = nothing
+    streamed_graph_waypoint_segments = nothing
+    streamed_collision_offset_routes = nothing
+    streamed_displaced_demand_endpoints = nothing
+    streamed_max_collision_offset_cm = nothing
+    streamed_max_demand_endpoint_offset_cm = nothing
+    subdivision_mode == "demand_conditioned" && length(growth_tree_names) != 1 &&
+        error("Demand-conditioned right-leg subdivision currently requires one connected arterial scaffold")
     for name in growth_tree_names
-        if stream_subdivision_export
-            route_repair_stats[name] = repair_grown_segments_to_mask!(
+        route_repair_stats[name] = if allow_posthoc_route_repair
+            repair_grown_segments_to_mask!(
                 trees[name], route_mask, route_origin_cm, route_spacing_cm;
-                max_radius_voxels=2,
-                max_passes=3)
+                max_radius_voxels=route_repair_radius_voxels,
+                max_passes=route_repair_passes)
+        else
+            (repaired=0, skipped=0, max_shift_cm=0.0, passes=0)
+        end
+        assert_tree_topology!(trees[name])
+        assert_growth_domain!(trees[name], route_domain;
+            max_xcat_entry_gap_cm=max_anchor_gap_cm)
+        if stream_subdivision_export
             push!(stream_subdivision_plans,
                 prepare_streamed_terminal_subdivision!(trees[name];
                     target_diameter_cm=final_terminal_cm,
                     gamma=distal_murray_gamma,
                     proximal_gamma=proximal_murray_gamma,
                     transition_diameter_cm=murray_transition_cm,
+                    branch_half_angle=subdivision_branch_half_angle,
+                    ld_ratio=subdivision_ld_ratio,
                     clip_below_diameter_cm=subdivision_clip_below_cm,
+                    clip_orientation_attempts=subdivision_clip_orientation_attempts,
                     skip_xcat=true,
-                    domain=route_domain))
+                    domain=route_domain,
+                    routing_graph=route_graph,
+                    target_points_cm=subdivision_mode == "demand_conditioned" ?
+                        coverage_points : nothing))
         elseif final_terminal_cm < growth_terminal_cm && allow_post_growth_subdivision
             subdivide_terminals!(trees[name];
                 target_diameter_cm=final_terminal_cm,
                 gamma=distal_murray_gamma,
                 proximal_gamma=proximal_murray_gamma,
                 transition_diameter_cm=murray_transition_cm,
+                branch_half_angle=subdivision_branch_half_angle,
+                ld_ratio=subdivision_ld_ratio,
                 max_ld_ratio=subdivision_max_ld_ratio,
                 clip_below_diameter_cm=subdivision_clip_below_cm,
+                clip_orientation_attempts=subdivision_clip_orientation_attempts,
                 skip_xcat=true,
                 domain=route_domain)
+            assert_growth_domain!(trees[name], route_domain;
+                max_xcat_entry_gap_cm=max_anchor_gap_cm)
         elseif final_terminal_cm < growth_terminal_cm && terminal_bed_mode
                 println("[terminal-bed] $(name): explicit routed terminal $(round(growth_terminal_cm * 1e4; digits=3)) um represents collapsed $(round(terminal_bed_diameter_um; digits=3)) um microvascular beds; no geometric subdivision applied")
         end
-        if !stream_subdivision_export
-            route_repair_stats[name] = repair_grown_segments_to_mask!(
-                trees[name], route_mask, route_origin_cm, route_spacing_cm;
-                max_radius_voxels=2,
-                max_passes=3)
+    end
+    if stream_subdivision_export
+        streamed_final_leaf_terminals = sum((plan.leaf_terminals for plan in stream_subdivision_plans); init=0)
+        streamed_boundary_steered = sum((plan.steered_branches for plan in stream_subdivision_plans); init=0)
+        streamed_boundary_shortened = sum((plan.shortened_branches for plan in stream_subdivision_plans); init=0)
+        streamed_unplaceable_branches = sum((plan.clipped_branches for plan in stream_subdivision_plans); init=0)
+        streamed_legal_target_fallbacks = sum((plan.legal_target_fallbacks for plan in stream_subdivision_plans); init=0)
+        streamed_graph_routed_groups = sum((plan.graph_routed_groups for plan in stream_subdivision_plans); init=0)
+        streamed_graph_waypoint_segments = sum((plan.graph_waypoint_segments for plan in stream_subdivision_plans); init=0)
+        streamed_collision_offset_routes = sum((plan.collision_offset_routes for plan in stream_subdivision_plans); init=0)
+        streamed_displaced_demand_endpoints = sum((plan.displaced_demand_endpoints for plan in stream_subdivision_plans); init=0)
+        streamed_max_collision_offset_cm = maximum((plan.max_collision_offset_cm for plan in stream_subdivision_plans); init=0.0)
+        streamed_max_demand_endpoint_offset_cm = maximum((plan.max_demand_endpoint_offset_cm for plan in stream_subdivision_plans); init=0.0)
+        streamed_fraction = streamed_final_leaf_terminals / max(projected_final_terminals, 1)
+        println("[stream-subdivide-plan] actual_final_leaves=$(streamed_final_leaf_terminals) projected_final_leaves=$(projected_final_terminals) fraction=$(round(streamed_fraction; digits=6)) boundary_steered=$(streamed_boundary_steered) boundary_shortened=$(streamed_boundary_shortened) unplaceable=$(streamed_unplaceable_branches) legal_target_fallbacks=$(streamed_legal_target_fallbacks) graph_routed_groups=$(streamed_graph_routed_groups) graph_waypoint_segments=$(streamed_graph_waypoint_segments) collision_offset_routes=$(streamed_collision_offset_routes) displaced_demand_endpoints=$(streamed_displaced_demand_endpoints) max_collision_offset_mm=$(round(streamed_max_collision_offset_cm * 10; digits=4)) min_fraction=$(min_streamed_final_leaf_fraction)")
+        flush(stdout)
+        if target_branch_count_mode == "final_subdivision" &&
+           min_streamed_final_leaf_fraction > 0.0 &&
+           streamed_fraction < min_streamed_final_leaf_fraction
+            error("Streamed post-growth subdivision produced only $(streamed_final_leaf_terminals) final leaves " *
+                  "after domain constraints, but $(projected_final_terminals) were claimed by the final_subdivision " *
+                  "terminal-count target (fraction=$(round(streamed_fraction; digits=6)), required>=$(min_streamed_final_leaf_fraction)). " *
+                  "Use a smaller routed terminal diameter, reduce subdivision L/D, use a territory-aware subdivision method, " *
+                  "or set VTS_MIN_STREAMED_FINAL_LEAF_FRACTION=0 only for a labeled failed-approximation experiment.")
         end
     end
     route_repair_total = sum((stat.repaired for stat in values(route_repair_stats)); init=0)
     route_repair_skipped = sum((stat.skipped for stat in values(route_repair_stats)); init=0)
     route_repair_max_shift_cm = isempty(route_repair_stats) ? 0.0 :
         maximum(stat.max_shift_cm for stat in values(route_repair_stats))
-    println("[route repair] repaired=$(route_repair_total) skipped=$(route_repair_skipped) max_shift=$(round(route_repair_max_shift_cm * 10; digits=3)) mm")
-    for (path, name) in zip(growth_artery_paths, growth_tree_names)
-        restore_xcat_seed_diameters!(trees[name], [path])
+    println("[route postcheck] posthoc_repair=$(allow_posthoc_route_repair) repaired=$(route_repair_total) skipped=$(route_repair_skipped) max_shift=$(round(route_repair_max_shift_cm * 10; digits=3)) mm")
+    if arterial_scaffold_mode == "connected"
+        restore_xcat_seed_diameters!(trees[only(growth_tree_names)], scaffold_ordered_paths)
+    else
+        for (path, name) in zip(growth_artery_paths, growth_tree_names)
+            restore_xcat_seed_diameters!(trees[name], [path])
+        end
+    end
+    for name in growth_tree_names
+        assert_tree_topology!(trees[name])
+        assert_fixed_segment_capacity!(trees[name];
+            gamma=distal_murray_gamma,
+            proximal_gamma=proximal_murray_gamma,
+            transition_diameter_cm=murray_transition_cm)
     end
     source_segment_offsets = Int[]
     segment_offset = 0
@@ -1295,6 +1926,15 @@ function main_right_leg_xcat_50um_gpu()
         source_trees; terminal_diameter_cm=final_terminal_cm)
     artery_overlay_segments = append_fixed_overlays!(tree, artery_overlay_paths)
     vein_overlay_segments = append_vein_overlays!(tree, vein_paths)
+    arterial_roots = arterial_root_vertices(tree)
+    arterial_component_count = length(arterial_roots)
+    if require_single_arterial_component && arterial_component_count != 1
+        error("Flow-facing arterial tree has $(arterial_component_count) disconnected arterial components " *
+              "after scaffold assembly. Use VTS_ARTERIAL_SCAFFOLD_MODE=connected or inspect " *
+              "the scaffold connector audit before launching a serious run.")
+    end
+    println("[arterial scaffold] arterial_components=$(arterial_component_count) roots=$(join(arterial_roots, ","))")
+    flush(stdout)
 
     terminal_tag = terminal_tag_um(terminal_um)
     csv_path = joinpath(output_dir, "xcat_right_leg_corrected_$(terminal_tag)_segments.csv")
@@ -1309,11 +1949,14 @@ function main_right_leg_xcat_50um_gpu()
     source_tag = replace(vessel_source, "-" => "_")
     nrb_artery_csv = joinpath(output_dir, "xcat_right_leg_corrected_$(source_tag)_artery_centerlines.csv")
     nrb_vein_csv = joinpath(output_dir, "xcat_right_leg_corrected_$(source_tag)_vein_centerlines.csv")
+    arterial_scaffold_audit_csv = joinpath(output_dir, "xcat_right_leg_corrected_arterial_scaffold_audit.csv")
     growth_artery_audit_csv = joinpath(output_dir, "xcat_right_leg_corrected_growth_artery_path_audit.csv")
     fixed_artery_audit_csv = joinpath(output_dir, "xcat_right_leg_corrected_fixed_artery_path_audit.csv")
     vein_audit_csv = joinpath(output_dir, "xcat_right_leg_corrected_vein_path_audit.csv")
     summary_path = joinpath(output_dir, "summary.md")
     streamed_arterial_export_stats = nothing
+    arterial_scaffold_max_gap_cm = isempty(scaffold_connector_audit) ? nothing :
+        maximum(row.gap_cm for row in scaffold_connector_audit)
 
     if export_full_geometry_csv
         write_growth_csv(csv_path, RIGHT_LEG_50UM_TREE_NAME, tree)
@@ -1329,8 +1972,11 @@ function main_right_leg_xcat_50um_gpu()
                 gamma=distal_murray_gamma,
                 proximal_gamma=proximal_murray_gamma,
                 transition_diameter_cm=murray_transition_cm,
+                branch_half_angle=subdivision_branch_half_angle,
+                ld_ratio=subdivision_ld_ratio,
                 max_ld_ratio=subdivision_max_ld_ratio,
                 clip_below_diameter_cm=subdivision_clip_below_cm,
+                clip_orientation_attempts=subdivision_clip_orientation_attempts,
                 skip_xcat=true,
                 domain=route_domain,
                 chunk_rows=stream_subdivision_chunk_rows)
@@ -1384,6 +2030,7 @@ function main_right_leg_xcat_50um_gpu()
     write_xcat_seed_csv(xcat_fixed_csv, tree)
     write_xcat_paths_csv(nrb_artery_csv, fixed_artery_paths)
     write_xcat_paths_csv(nrb_vein_csv, vein_paths)
+    write_arterial_scaffold_audit_csv(arterial_scaffold_audit_csv, scaffold_connector_audit)
     write_vessel_path_audit_csv(growth_artery_audit_csv, growth_artery_audit;
         mask=route_mask, origin_cm=route_origin_cm, spacing_cm=route_spacing_cm,
         paths=fixed_artery_paths)
@@ -1400,6 +2047,7 @@ function main_right_leg_xcat_50um_gpu()
         vessel_source=vessel_source,
         biology_first=biology_first,
         target_branch_count_mode=target_branch_count_mode,
+        stop_on_coverage_goal=stop_on_coverage_goal,
         requested_target_count=requested_target_count,
         allow_post_growth_subdivision=allow_post_growth_subdivision,
         terminal_bed_mode=terminal_bed_mode,
@@ -1412,12 +2060,33 @@ function main_right_leg_xcat_50um_gpu()
         proximal_murray_gamma=proximal_murray_gamma,
         murray_transition_um=murray_transition_um,
         subdivision_factor=subdivision_factor,
+        subdivision_mode=subdivision_mode,
+        subdivision_ld_ratio=subdivision_ld_ratio,
+        subdivision_ld_ratio_source=subdivision_ld_ratio_source,
+        subdivision_branch_half_angle_rad=resolved_subdivision_branch_half_angle,
+        subdivision_branch_half_angle_source=subdivision_branch_half_angle === nothing ?
+            "Murray symmetric minimum-work default" : "explicit VTS_SUBDIVISION_BRANCH_HALF_ANGLE_DEG",
+        subdivision_clip_orientation_attempts=subdivision_clip_orientation_attempts,
         subdivide_xcat_terminals=subdivide_xcat_terminals,
         target_branches=target_branches,
+        projected_final_terminals=projected_final_terminals,
+        supply_radius_terminal_count=supply_radius_terminal_count,
         target_tissue_mode=target_tissue_mode,
         target_demand_mode=target_demand_mode,
+        target_demand_profile=target_demand_profile,
         target_demand_weights=target_demand_weights_spec,
+        target_demand_basis=target_demand_basis,
+        target_sampling_method=target_sampling_method,
+        target_roi_bounds_cm=target_roi_bounds_cm,
+        target_roi_source_voxels=target_roi_source_voxels,
         seed_territory_audit_csv=seed_territory_audit_csv,
+        arterial_scaffold_mode=arterial_scaffold_mode,
+        arterial_scaffold_max_connector_cm=arterial_scaffold_max_connector_cm,
+        arterial_scaffold_connector_count=length(scaffold_connector_audit),
+        arterial_scaffold_max_gap_cm=arterial_scaffold_max_gap_cm,
+        arterial_scaffold_audit_csv=arterial_scaffold_audit_csv,
+        require_single_arterial_component=require_single_arterial_component,
+        arterial_component_count=arterial_component_count,
         flow_explicit_min_diameter_um=flow_explicit_min_diameter_um,
         muscle_tissue_voxels=count(mask),
         muscle_label_count=muscle_surface_count,
@@ -1427,10 +2096,19 @@ function main_right_leg_xcat_50um_gpu()
         fixed_artery_min_length_cm=fixed_artery_min_length_cm,
         fixed_vein_min_length_cm=fixed_vein_min_length_cm,
         fixed_vessel_radius_voxels=RIGHT_LEG_50UM_ROUTE_VESSEL_RADIUS_VOXELS,
+        route_repair_radius_voxels=route_repair_radius_voxels,
+        route_repair_passes=route_repair_passes,
+        effective_supply_radius_cm=effective_supply_radius_cm,
+        effective_supply_radius_basis=effective_supply_radius_basis,
+        growth_supply_radius_cm=growth_supply_radius_cm,
+        growth_supply_radius_basis=growth_supply_radius_basis,
+        growth_p95_acceptance_cm=growth_p95_acceptance_cm,
+        growth_p95_acceptance_basis=growth_p95_acceptance_basis,
         route_repair_stats=route_repair_stats,
         growth_stats=growth_stats,
         branch_caps=branch_caps,
         coverage_count=size(coverage_points, 1),
+        coverage_count_basis=coverage_count_basis,
         graph_count=size(graph_points, 1),
         frontier_batch=frontier_batch,
         graph_block_size=graph_block_size,
@@ -1438,7 +2116,13 @@ function main_right_leg_xcat_50um_gpu()
         max_segment_length_cm=max_segment_length_cm,
         graph_neighbors=graph_neighbors,
         max_path_nodes=max_path_nodes,
+        smooth_passes=smooth_passes,
+        spline_density=spline_density,
         graph_jitter_cm=graph_jitter_cm,
+        turn_penalty=turn_penalty,
+        route_shell_balance_weight=route_shell_balance_weight,
+        anchor_split_range=anchor_split_range,
+        terminal_bifurcation_split_fraction=terminal_bifurcation_split_fraction,
         snap_terminal_to_target=snap_terminal_to_target,
         max_terminal_snap_cm=max_terminal_snap_cm,
         max_branch_length_cm=max_branch_length_cm,
@@ -1457,9 +2141,27 @@ function main_right_leg_xcat_50um_gpu()
         blood_viscosity_poise=blood_viscosity_poise,
         min_initial_territory_fraction=min_initial_territory_fraction,
         max_initial_territory_points=max_initial_territory_points,
+        maintain_initial_territory_floor=maintain_initial_territory_floor,
+        max_stall_rounds=max_stall_rounds,
+        stall_warmup_rounds=stall_warmup_rounds,
+        stall_min_improvement_cm=stall_min_improvement_cm,
+        stall_min_gap_reduction_fraction=stall_min_gap_reduction_fraction,
+        require_coverage_goal=require_coverage_goal,
         full_geometry_exported=export_full_geometry_csv,
         full_arterial_exported=export_full_arterial_csv,
         stream_subdivision_export=stream_subdivision_export,
+        min_streamed_final_leaf_fraction=min_streamed_final_leaf_fraction,
+        streamed_final_leaf_terminals=streamed_final_leaf_terminals,
+        streamed_boundary_steered=streamed_boundary_steered,
+        streamed_boundary_shortened=streamed_boundary_shortened,
+        streamed_unplaceable_branches=streamed_unplaceable_branches,
+        streamed_legal_target_fallbacks=streamed_legal_target_fallbacks,
+        streamed_graph_routed_groups=streamed_graph_routed_groups,
+        streamed_graph_waypoint_segments=streamed_graph_waypoint_segments,
+        streamed_collision_offset_routes=streamed_collision_offset_routes,
+        streamed_displaced_demand_endpoints=streamed_displaced_demand_endpoints,
+        streamed_max_collision_offset_cm=streamed_max_collision_offset_cm,
+        streamed_max_demand_endpoint_offset_cm=streamed_max_demand_endpoint_offset_cm,
         streamed_arterial_rows=streamed_arterial_export_stats === nothing ? nothing : streamed_arterial_export_stats.rows,
         streamed_arterial_logical_generated=streamed_arterial_export_stats === nothing ? nothing : streamed_arterial_export_stats.logical_generated_segments,
         streamed_arterial_physical_generated=streamed_arterial_export_stats === nothing ? nothing : streamed_arterial_export_stats.physical_generated_rows,
@@ -1504,6 +2206,7 @@ function main_right_leg_xcat_50um_gpu()
     println("  $(target_mask_raw_path)")
     println("  $(target_demand_audit_csv)")
     println("  $(seed_territory_audit_csv)")
+    println("  $(arterial_scaffold_audit_csv)")
     export_full_geometry_csv && println("  $(csv_path)")
     export_full_arterial_csv && println("  $(arterial_csv_path)")
     emit_hemodynamic_csv && println("  $(hemodynamic_csv_path)")

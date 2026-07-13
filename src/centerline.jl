@@ -29,28 +29,98 @@ end
 
 # ── Axis detection ──
 
-function xcat_surface_axis(surface::XCATNurbsSurface)
+function xcat_surface_axis(surface::XCATNurbsSurface;
+                           closure_atol::Float64=1e-9,
+                           closure_rtol::Float64=1e-5)
+    closure_atol >= 0.0 || error("surface-axis closure_atol must be nonnegative")
+    closure_rtol >= 0.0 || error("surface-axis closure_rtol must be nonnegative")
     pts = surface.control_points
     u_closure = mean(norm.(pts[:, 1] .- pts[:, end]))
     v_closure = mean(norm.(pts[1, :] .- pts[end, :]))
-    return u_closure <= v_closure ? :v : :u
+    u_step = size(pts, 2) > 1 ? mean(norm.(pts[:, 2:end] .- pts[:, 1:end-1])) : 0.0
+    v_step = size(pts, 1) > 1 ? mean(norm.(pts[2:end, :] .- pts[1:end-1, :])) : 0.0
+    threshold = max(closure_atol, closure_rtol * max(u_step, v_step))
+    u_closed = u_closure <= threshold
+    v_closed = v_closure <= threshold
+    u_closed != v_closed || error(
+        "Cannot determine a unique tube axis for `$(surface.name)`: " *
+        "u_closure=$(u_closure), v_closure=$(v_closure), threshold=$(threshold)")
+    return u_closed ? :v : :u
 end
 
 # ── Centerline extraction ──
 
-function _trim_centerline_caps(centers::Vector{SVector{3, Float64}}, radii::Vector{Float64}; min_radius_fraction::Float64=0.2)
+function _xcat_ring_center_radius(ring)
+    n = length(ring)
+    n >= 3 || error("XCAT vessel ring must contain at least three points")
+    center_mean = let acc = SVector(0.0, 0.0, 0.0)
+        for p in ring
+            acc += p
+        end
+        acc / n
+    end
+
+    area_vec = SVector(0.0, 0.0, 0.0)
+    for i in 1:n
+        a = ring[i] - center_mean
+        b = ring[mod1(i + 1, n)] - center_mean
+        area_vec += 0.5 * cross(a, b)
+    end
+
+    area = norm(area_vec)
+    if area <= 1e-18
+        spread = maximum(norm(p - center_mean) for p in ring)
+        spread <= 1e-9 || error("XCAT vessel ring has nonzero spread but zero enclosed area")
+        return center_mean, 0.0
+    end
+
+    normal = area_vec / area
+    centroid_acc = SVector(0.0, 0.0, 0.0)
+    signed_area = 0.0
+    for i in 1:n
+        a = ring[i]
+        b = ring[mod1(i + 1, n)]
+        tri_area_vec = 0.5 * cross(a - center_mean, b - center_mean)
+        weight = dot(tri_area_vec, normal)
+        centroid_acc += weight * (center_mean + a + b) / 3
+        signed_area += weight
+    end
+    abs(signed_area) > 1e-18 || error("XCAT vessel ring has cancelling oriented area")
+    center = centroid_acc / signed_area
+    radius = sqrt(area / pi)
+    isfinite(radius) && radius >= 0.0 || error("XCAT vessel ring radius must be finite and nonnegative")
+    return center, radius
+end
+
+function _trim_centerline_caps(centers::Vector{SVector{3, Float64}},
+                               radii::Vector{Float64};
+                               radius_atol::Float64=1e-9,
+                               radius_rtol::Float64=1e-6)
+    length(centers) == length(radii) || error("centerline centers/radii length mismatch")
+    radius_atol >= 0.0 || error("centerline cap radius_atol must be nonnegative")
+    radius_rtol >= 0.0 || error("centerline cap radius_rtol must be nonnegative")
+    all(isfinite, radii) || error("centerline radii must be finite")
+    any(<(0.0), radii) && error("centerline radii must be nonnegative")
     positive = filter(>(0.0), radii)
     isempty(positive) && return centers, radii
-    threshold = min_radius_fraction * median(positive)
-    first_keep = findfirst(r -> r >= threshold, radii)
-    last_keep = findlast(r -> r >= threshold, radii)
+    threshold = max(radius_atol, radius_rtol * median(positive))
+    first_keep = findfirst(r -> r > threshold, radii)
+    last_keep = findlast(r -> r > threshold, radii)
     (first_keep === nothing || last_keep === nothing || first_keep > last_keep) && return centers, radii
     return centers[first_keep:last_keep], radii[first_keep:last_keep]
 end
 
-function xcat_centerline_from_surface(surface::XCATNurbsSurface; circumferential_samples::Int=48, axial_samples::Union{Nothing, Int}=nothing)
+function xcat_centerline_from_surface(surface::XCATNurbsSurface;
+                                      circumferential_samples::Int=48,
+                                      axial_samples::Union{Nothing, Int}=nothing,
+                                      cap_radius_atol::Float64=1e-9,
+                                      cap_radius_rtol::Float64=1e-6,
+                                      axis_closure_atol::Float64=1e-9,
+                                      axis_closure_rtol::Float64=1e-5)
     n_u, n_v = xcat_uv_counts(surface)
-    axial = xcat_surface_axis(surface)
+    axial = xcat_surface_axis(surface;
+        closure_atol=axis_closure_atol,
+        closure_rtol=axis_closure_rtol)
     if axial === :v
         n_axial = something(axial_samples, max(16, n_v * 2))
         n_circ = max(12, circumferential_samples)
@@ -58,15 +128,11 @@ function xcat_centerline_from_surface(surface::XCATNurbsSurface; circumferential
         centers = Vector{SVector{3, Float64}}(undef, n_axial)
         radii = Vector{Float64}(undef, n_axial)
         for j in 1:n_axial
-            row = points[j, :]
-            center = let acc = SVector(0.0, 0.0, 0.0)
-                for p in row; acc += p; end
-                acc / length(row)
-            end
-            centers[j] = center
-            radii[j] = mean(norm.(row .- Ref(center)))
+            centers[j], radii[j] = _xcat_ring_center_radius(points[j, :])
         end
-        centers, radii = _trim_centerline_caps(centers, radii)
+        centers, radii = _trim_centerline_caps(centers, radii;
+            radius_atol=cap_radius_atol,
+            radius_rtol=cap_radius_rtol)
         return XCATCenterline(surface.name, centers, radii, :v)
     else
         n_axial = something(axial_samples, max(16, n_u * 2))
@@ -75,15 +141,11 @@ function xcat_centerline_from_surface(surface::XCATNurbsSurface; circumferential
         centers = Vector{SVector{3, Float64}}(undef, n_axial)
         radii = Vector{Float64}(undef, n_axial)
         for i in 1:n_axial
-            col = points[:, i]
-            center = let acc = SVector(0.0, 0.0, 0.0)
-                for p in col; acc += p; end
-                acc / length(col)
-            end
-            centers[i] = center
-            radii[i] = mean(norm.(col .- Ref(center)))
+            centers[i], radii[i] = _xcat_ring_center_radius(points[:, i])
         end
-        centers, radii = _trim_centerline_caps(centers, radii)
+        centers, radii = _trim_centerline_caps(centers, radii;
+            radius_atol=cap_radius_atol,
+            radius_rtol=cap_radius_rtol)
         return XCATCenterline(surface.name, centers, radii, :u)
     end
 end
@@ -151,9 +213,39 @@ function _xcat_slice_centerline_from(centerline::XCATCenterline, start_idx::Int)
     XCATCenterline(centerline.name, centerline.centers[start_idx:end], centerline.radii[start_idx:end], centerline.axial_param)
 end
 
-function _snap_connection_to_parent_endpoint(parent::XCATCenterline, child::XCATCenterline, parent_idx::Int, child_idx::Int, gap::Float64; max_tail_points::Int=2, max_extra_gap_mm::Float64=1.0)
-    parent_tail_points = length(parent.centers) - parent_idx
-    parent_tail_points <= max_tail_points || return parent_idx, child_idx, gap
+function _centerline_step_scale(centerline::XCATCenterline)
+    length(centerline.centers) >= 2 || return 0.0
+    steps = Float64[]
+    for i in 1:(length(centerline.centers) - 1)
+        d = norm(centerline.centers[i + 1] - centerline.centers[i])
+        d > 0.0 && push!(steps, d)
+    end
+    return isempty(steps) ? 0.0 : median(steps)
+end
+
+function _centerline_tail_length(centerline::XCATCenterline, start_idx::Int)
+    start_idx = clamp(start_idx, 1, length(centerline.centers))
+    total = 0.0
+    for i in start_idx:(length(centerline.centers) - 1)
+        total += norm(centerline.centers[i + 1] - centerline.centers[i])
+    end
+    return total
+end
+
+function _snap_connection_to_parent_endpoint(parent::XCATCenterline,
+                                             child::XCATCenterline,
+                                             parent_idx::Int,
+                                             child_idx::Int,
+                                             gap::Float64;
+                                             endpoint_snap_atol_mm::Float64=1e-9,
+                                             endpoint_snap_rtol::Float64=1e-6)
+    endpoint_snap_atol_mm >= 0.0 || error("endpoint_snap_atol_mm must be nonnegative")
+    endpoint_snap_rtol >= 0.0 || error("endpoint_snap_rtol must be nonnegative")
+    isfinite(gap) && gap >= 0.0 || error("connection gap must be finite and nonnegative")
+    1 <= parent_idx <= length(parent.centers) || error("parent_idx is out of bounds")
+    1 <= child_idx <= length(child.centers) || error("child_idx is out of bounds")
+    parent_idx == length(parent.centers) && return parent_idx, child_idx, gap
+
     endpoint = last(parent.centers)
     best_child_idx = child_idx
     best_gap = Inf
@@ -164,7 +256,10 @@ function _snap_connection_to_parent_endpoint(parent::XCATCenterline, child::XCAT
             best_child_idx = j
         end
     end
-    if best_gap <= gap + max_extra_gap_mm
+    scale = max(gap, best_gap, _centerline_step_scale(parent), _centerline_step_scale(child), 1.0)
+    tolerance = max(endpoint_snap_atol_mm, endpoint_snap_rtol * scale)
+    tail_length = _centerline_tail_length(parent, parent_idx)
+    if tail_length <= tolerance && best_gap <= gap + tolerance
         return length(parent.centers), best_child_idx, best_gap
     end
     return parent_idx, child_idx, gap

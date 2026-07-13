@@ -6,6 +6,29 @@ struct DomainGraph
     points::Vector{SVector{3, Float64}}
     neighbors::Vector{Vector{Int}}
     costs::Vector{Vector{Float64}}
+    voxel_index_map::Union{Nothing, Array{Int32, 3}}
+    component_labels::Vector{Int32}
+end
+
+DomainGraph(points::Vector{SVector{3, Float64}}, neighbors::Vector{Vector{Int}},
+            costs::Vector{Vector{Float64}}) =
+    DomainGraph(points, neighbors, costs, nothing, Int32[])
+
+function _store_graph_component_labels!(graph::DomainGraph,
+                                        components::AbstractVector{<:Integer})
+    length(components) == length(graph.points) ||
+        error("Graph component-label count does not match graph point count")
+    resize!(graph.component_labels, length(components))
+    for index in eachindex(components)
+        graph.component_labels[index] = Int32(components[index])
+    end
+    return graph.component_labels
+end
+
+function _ensure_graph_component_labels!(graph::DomainGraph)
+    isempty(graph.component_labels) || return graph.component_labels
+    components, _ = graph_connected_components(graph)
+    return _store_graph_component_labels!(graph, components)
 end
 
 struct GraphSpatialGrid
@@ -77,23 +100,49 @@ function _sample_k_nearest(points::Vector{SVector{3, Float64}}, i::Int, k::Int)
     return dists[1:min(k, length(dists))]
 end
 
-function _sample_k_nearest_grid(points::Vector{SVector{3, Float64}}, grid::PointCloudGrid, i::Int, k::Int; max_rings::Int=4)
+function _sample_k_nearest_grid(points::Vector{SVector{3, Float64}}, grid::PointCloudGrid,
+                                i::Int, k::Int; max_rings::Int=4)
+    k > 0 || return Tuple{Float64, Int}[]
+    max_rings >= 0 || error("max_rings must be nonnegative")
     pivot = points[i]
-    candidates = _surface_candidates(grid, (pivot[1], pivot[2], pivot[3]); max_rings=max_rings, min_candidates=max(32, 8 * k))
-    if isempty(candidates)
-        return _sample_k_nearest(points, i, k)
-    end
+    x, y, z = pivot
+    cx, cy, cz = _point_grid_coords(grid, x, y, z)
+    full_ring_count = _point_grid_max_ring(grid, cx, cy, cz)
+    wanted = min(k, max(length(points) - 1, 0))
+    wanted == 0 && return Tuple{Float64, Int}[]
     dists = Tuple{Float64, Int}[]
-    sizehint!(dists, length(candidates))
-    for j in candidates
-        i == j && continue
-        push!(dists, (norm(points[j] - pivot), j))
+    sizehint!(dists, max(32, 8 * wanted))
+    for ring in 0:full_ring_count
+        for dz in -ring:ring
+            iz = cz + dz
+            (iz < 1 || iz > grid.dims[3]) && continue
+            for dy in -ring:ring
+                iy = cy + dy
+                (iy < 1 || iy > grid.dims[2]) && continue
+                for dx in -ring:ring
+                    max(abs(dx), abs(dy), abs(dz)) == ring || continue
+                    ix = cx + dx
+                    (ix < 1 || ix > grid.dims[1]) && continue
+                    linear = ix + (iy - 1) * grid.dims[1] +
+                        (iz - 1) * grid.dims[1] * grid.dims[2]
+                    cell = get(grid.cells, linear, nothing)
+                    cell === nothing && continue
+                    for j in cell
+                        i == j && continue
+                        push!(dists, (sqrt(_point_grid_distance2(points, j, x, y, z)), j))
+                    end
+                end
+            end
+        end
+        if length(dists) >= wanted
+            sort!(dists, by=x -> (x[1], x[2]))
+            unseen_lower2 = _point_grid_unvisited_distance2(
+                grid, cx, cy, cz, ring, x, y, z)
+            dists[wanted][1]^2 <= unseen_lower2 && return dists[1:wanted]
+        end
     end
-    if length(dists) < k
-        return _sample_k_nearest(points, i, k)
-    end
-    sort!(dists, by=first)
-    return dists[1:min(k, length(dists))]
+    sort!(dists, by=x -> (x[1], x[2]))
+    return dists[1:min(wanted, length(dists))]
 end
 
 # ── Graph construction ──
@@ -118,6 +167,151 @@ function _path_edges_stay_in_domain(domain, points::Vector{SVector{3, Float64}})
         _edge_stays_in_domain(domain, points[i - 1], points[i]) || return false
     end
     return true
+end
+
+function _max_legal_segment_prefix_cm(domain,
+                                      origin::SVector{3, Float64},
+                                      direction::SVector{3, Float64},
+                                      requested_length_cm::Float64)
+    requested_length_cm > 0.0 || return 0.0
+    _point_in_domain(domain, origin) || return 0.0
+    direction_norm = norm(direction)
+    direction_norm > 0.0 || return 0.0
+    unit_direction = direction / direction_norm
+    requested_end = origin + requested_length_cm * unit_direction
+    _edge_stays_in_domain(domain, origin, requested_end) && return requested_length_cm
+
+    # Locate the first mask exit along the ray at quarter-voxel resolution,
+    # then bisect that boundary. A prefix is used rather than endpoint
+    # projection so a segment can never leave and re-enter the route domain.
+    step_cm = max(minimum(domain.spacing_cm) / 4.0, DEGENERATE_SEGMENT_LENGTH_CM)
+    samples = max(2, ceil(Int, requested_length_cm / step_cm))
+    last_valid_fraction = 0.0
+    first_invalid_fraction = 1.0
+    found_exit = false
+    for sample in 1:samples
+        fraction = sample / samples
+        point = origin + (fraction * requested_length_cm) * unit_direction
+        if !_point_in_domain(domain, point)
+            first_invalid_fraction = fraction
+            found_exit = true
+            break
+        end
+        last_valid_fraction = fraction
+    end
+    found_exit || return 0.0
+    for _ in 1:32
+        midpoint = 0.5 * (last_valid_fraction + first_invalid_fraction)
+        point = origin + (midpoint * requested_length_cm) * unit_direction
+        if _point_in_domain(domain, point)
+            last_valid_fraction = midpoint
+        else
+            first_invalid_fraction = midpoint
+        end
+    end
+    candidate = requested_length_cm * last_valid_fraction * (1.0 - 1.0e-9)
+    for _ in 1:12
+        candidate <= DEGENERATE_SEGMENT_LENGTH_CM && return 0.0
+        endpoint = origin + candidate * unit_direction
+        _edge_stays_in_domain(domain, origin, endpoint) && return candidate
+        candidate *= 0.9
+    end
+    return 0.0
+end
+
+function _subdivision_axis_candidates(domain,
+                                      origin::SVector{3, Float64},
+                                      parent_direction::SVector{3, Float64},
+                                      segment_length_cm::Float64)
+    parent_axis = LinearAlgebra.normalize(parent_direction)
+    axes = SVector{3, Float64}[parent_axis]
+    spacing = domain.spacing_cm
+    dims = size(domain.mask)
+    i0 = floor(Int, (origin[1] - domain.origin_cm[1]) / spacing[1]) + 1
+    j0 = floor(Int, (origin[2] - domain.origin_cm[2]) / spacing[2]) + 1
+    k0 = floor(Int, (origin[3] - domain.origin_cm[3]) / spacing[3]) + 1
+    radius = max(1, ceil(Int, segment_length_cm / minimum(spacing)) + 1)
+    centroid_sum = SVector(0.0, 0.0, 0.0)
+    voxel_count = 0
+    for k in max(1, k0 - radius):min(dims[3], k0 + radius),
+        j in max(1, j0 - radius):min(dims[2], j0 + radius),
+        i in max(1, i0 - radius):min(dims[1], i0 + radius)
+        domain.mask[i, j, k] || continue
+        centroid_sum += domain.origin_cm +
+            SVector((i - 0.5) * spacing[1],
+                    (j - 0.5) * spacing[2],
+                    (k - 0.5) * spacing[3])
+        voxel_count += 1
+    end
+    voxel_count == 0 && return axes
+    inward = centroid_sum / voxel_count - origin
+    norm(inward) > DEGENERATE_SEGMENT_LENGTH_CM || return axes
+    inward_axis = LinearAlgebra.normalize(inward)
+    blended = parent_axis + inward_axis
+    if norm(blended) > DEGENERATE_SEGMENT_LENGTH_CM
+        blended_axis = LinearAlgebra.normalize(blended)
+        dot(blended_axis, parent_axis) < 1.0 - 1.0e-12 && push!(axes, blended_axis)
+    end
+    all(axis -> dot(axis, inward_axis) < 1.0 - 1.0e-12, axes) &&
+        push!(axes, inward_axis)
+    return axes
+end
+
+"""
+    growth_domain_audit(tree, domain; max_xcat_entry_gap_cm=0.0)
+
+Verify every predicted segment against the complete voxel route. A single
+bounded segment may enter the route from a fixed XCAT attachment point; all
+other predicted edges must remain in-domain along their full length.
+"""
+function growth_domain_audit(tree::GrowthTree, domain;
+                             max_xcat_entry_gap_cm::Float64=0.0)
+    max_xcat_entry_gap_cm >= 0.0 || error("max_xcat_entry_gap_cm must be nonnegative")
+    domain === nothing && return (
+        valid=true,
+        predicted_segments=count(!, tree.is_xcat),
+        allowed_xcat_entries=0,
+        invalid_segments=Int[],
+        invalid_count=0,
+        max_invalid_length_cm=0.0,
+    )
+    predicted_segments = 0
+    allowed_xcat_entries = 0
+    invalid_segments = Int[]
+    max_invalid_length_cm = 0.0
+    for seg in eachindex(tree.segment_start)
+        tree.is_xcat[seg] && continue
+        predicted_segments += 1
+        start_v = tree.segment_start[seg]
+        end_v = tree.segment_end[seg]
+        a = tree.vertices[start_v]
+        b = tree.vertices[end_v]
+        _edge_stays_in_domain(domain, a, b) && continue
+        length_cm = norm(b - a)
+        fixed_entry = _anchor_touches_xcat(tree, start_v) &&
+            length_cm <= max_xcat_entry_gap_cm && _point_in_domain(domain, b)
+        if fixed_entry
+            allowed_xcat_entries += 1
+        else
+            push!(invalid_segments, seg)
+            max_invalid_length_cm = max(max_invalid_length_cm, length_cm)
+        end
+    end
+    return (
+        valid=isempty(invalid_segments),
+        predicted_segments=predicted_segments,
+        allowed_xcat_entries=allowed_xcat_entries,
+        invalid_segments=invalid_segments,
+        invalid_count=length(invalid_segments),
+        max_invalid_length_cm=max_invalid_length_cm,
+    )
+end
+
+function assert_growth_domain!(tree::GrowthTree, domain; kwargs...)
+    audit = growth_domain_audit(tree, domain; kwargs...)
+    audit.valid && return audit
+    preview = join(first(audit.invalid_segments, min(10, audit.invalid_count)), ", ")
+    error("$(tree.name) has $(audit.invalid_count) predicted segment(s) outside the route domain; first ids: $(preview)")
 end
 
 function _domain_valid_neighbors(points::Vector{SVector{3, Float64}},
@@ -148,36 +342,143 @@ function _sample_domain_neighbors_grid(points::Vector{SVector{3, Float64}},
                                        brute_force_limit::Int=100_000)
     n = length(points)
     n <= 1 && return Tuple{Float64, Int}[]
-
-    max_possible_rings = max(grid.dims[1], grid.dims[2], grid.dims[3])
-    rings = min(max(initial_rings, 0), max_possible_rings)
-    candidate_goal = min(n, max(32, 8 * k))
-    best = Tuple{Float64, Int}[]
-
-    while true
-        pivot = points[i]
-        candidates = _surface_candidates(grid, (pivot[1], pivot[2], pivot[3]);
-            max_rings=rings,
-            min_candidates=candidate_goal,
-            min_rings=min(rings, 1))
-        best = _domain_valid_neighbors(points, candidates, i, k, domain)
-        length(best) >= k && return best
-        rings >= max_possible_rings && break
-        candidate_goal = min(n, max(candidate_goal * 2, candidate_goal + 8 * k))
-        rings = min(max_possible_rings, max(rings * 2, rings + 1))
+    initial_rings >= 0 || error("initial_rings must be nonnegative")
+    brute_force_limit >= 0 || error("brute_force_limit must be nonnegative")
+    wanted = min(k, n - 1)
+    pivot = points[i]
+    x, y, z = pivot
+    cx, cy, cz = _point_grid_coords(grid, x, y, z)
+    max_ring = _point_grid_max_ring(grid, cx, cy, cz)
+    valid = Tuple{Float64, Int}[]
+    sizehint!(valid, max(32, 8 * wanted))
+    for ring in 0:max_ring
+        for dz in -ring:ring
+            iz = cz + dz
+            (iz < 1 || iz > grid.dims[3]) && continue
+            for dy in -ring:ring
+                iy = cy + dy
+                (iy < 1 || iy > grid.dims[2]) && continue
+                for dx in -ring:ring
+                    max(abs(dx), abs(dy), abs(dz)) == ring || continue
+                    ix = cx + dx
+                    (ix < 1 || ix > grid.dims[1]) && continue
+                    linear = ix + (iy - 1) * grid.dims[1] +
+                        (iz - 1) * grid.dims[1] * grid.dims[2]
+                    cell = get(grid.cells, linear, nothing)
+                    cell === nothing && continue
+                    for j in cell
+                        j == i && continue
+                        _edge_stays_in_domain(domain, pivot, points[j]) || continue
+                        push!(valid, (norm(points[j] - pivot), j))
+                    end
+                end
+            end
+        end
+        if length(valid) >= wanted
+            sort!(valid, by=x -> (x[1], x[2]))
+            unseen_lower2 = _point_grid_unvisited_distance2(
+                grid, cx, cy, cz, ring, x, y, z)
+            valid[wanted][1]^2 <= unseen_lower2 && return valid[1:wanted]
+        end
     end
-
-    # Exhaustive fallback keeps small validation domains robust while avoiding
-    # accidental O(N^2) graph builds for anatomy volumes with millions of route
-    # points.
-    if length(best) < k && n <= brute_force_limit
-        best = _domain_valid_neighbors(points, collect(1:n), i, k, domain)
-    end
-    return best
+    sort!(valid, by=x -> (x[1], x[2]))
+    return valid[1:min(wanted, length(valid))]
 end
 
-function build_domain_graph(points_cm::Matrix{Float64}, domain; k::Int=10)
+function _complete_voxel_index_map(points::Vector{SVector{3, Float64}}, domain)
+    n = length(points)
+    n == count(domain.mask) || return nothing
+    n <= typemax(Int32) || return nothing
+    dims = size(domain.mask)
+    point_id = zeros(Int32, dims)
+    tolerance = max(1.0e-10, minimum(domain.spacing_cm) * 1.0e-9)
+    for (id, point) in enumerate(points)
+        i = round(Int, (point[1] - domain.origin_cm[1]) / domain.spacing_cm[1] + 0.5)
+        j = round(Int, (point[2] - domain.origin_cm[2]) / domain.spacing_cm[2] + 0.5)
+        k = round(Int, (point[3] - domain.origin_cm[3]) / domain.spacing_cm[3] + 0.5)
+        (1 <= i <= dims[1] && 1 <= j <= dims[2] && 1 <= k <= dims[3]) || return nothing
+        domain.mask[i, j, k] || return nothing
+        point_id[i, j, k] == 0 || return nothing
+        expected = domain.origin_cm +
+            SVector((i - 0.5) * domain.spacing_cm[1],
+                    (j - 0.5) * domain.spacing_cm[2],
+                    (k - 0.5) * domain.spacing_cm[3])
+        maximum(abs.(point - expected)) <= tolerance || return nothing
+        point_id[i, j, k] = Int32(id)
+    end
+    return point_id
+end
+
+function _build_complete_voxel_first_shell_graph(
+        points::Vector{SVector{3, Float64}}, domain, point_id::Array{Int32, 3};
+        shell_balance_weight::Float64=0.0)
+    n = length(points)
+    dims = size(domain.mask)
+    neighbors = [Int[] for _ in 1:n]
+    costs = [Float64[] for _ in 1:n]
+    sx, sy, sz = domain.spacing_cm
+    function diagonal_has_clearance(i, j, k, dx, dy, dz)
+        if dx != 0 && dy != 0
+            point_id[i + dx, j, k] != 0 && point_id[i, j + dy, k] != 0 || return false
+        end
+        if dx != 0 && dz != 0
+            point_id[i + dx, j, k] != 0 && point_id[i, j, k + dz] != 0 || return false
+        end
+        if dy != 0 && dz != 0
+            point_id[i, j + dy, k] != 0 && point_id[i, j, k + dz] != 0 || return false
+        end
+        if dx != 0 && dy != 0 && dz != 0
+            point_id[i + dx, j + dy, k] != 0 || return false
+            point_id[i + dx, j, k + dz] != 0 || return false
+            point_id[i, j + dy, k + dz] != 0 || return false
+        end
+        return true
+    end
+    Threads.@threads for id in 1:n
+        point = points[id]
+        i = round(Int, (point[1] - domain.origin_cm[1]) / sx + 0.5)
+        j = round(Int, (point[2] - domain.origin_cm[2]) / sy + 0.5)
+        k = round(Int, (point[3] - domain.origin_cm[3]) / sz + 0.5)
+        local_neighbors = Int[]
+        local_costs = Float64[]
+        sizehint!(local_neighbors, 26)
+        sizehint!(local_costs, 26)
+        for dz in -1:1, dy in -1:1, dx in -1:1
+            (dx == 0 && dy == 0 && dz == 0) && continue
+            ni, nj, nk = i + dx, j + dy, k + dz
+            (1 <= ni <= dims[1] && 1 <= nj <= dims[2] && 1 <= nk <= dims[3]) || continue
+            neighbor = Int(point_id[ni, nj, nk])
+            neighbor == 0 && continue
+            diagonal_has_clearance(i, j, k, dx, dy, dz) || continue
+            distance = sqrt((dx * sx)^2 + (dy * sy)^2 + (dz * sz)^2)
+            cost = if shell_balance_weight == 0.0
+                distance
+            else
+                midpoint = 0.5 .* (point + points[neighbor])
+                distance * shell_midwall_cost(
+                    domain, (midpoint[1], midpoint[2], midpoint[3]), shell_balance_weight)
+            end
+            push!(local_neighbors, neighbor)
+            push!(local_costs, cost)
+        end
+        neighbors[id] = local_neighbors
+        costs[id] = local_costs
+    end
+    println("[graph] complete voxel-center set detected; using local 26-neighbor first shell")
+    flush(stdout)
+    return DomainGraph(points, neighbors, costs, point_id, Int32[])
+end
+
+function build_domain_graph(points_cm::Matrix{Float64}, domain; k::Int=10,
+                            shell_balance_weight::Float64=0.0)
+    k > 0 || error("graph neighbor count k must be positive")
+    shell_balance_weight >= 0.0 || error("shell_balance_weight must be nonnegative")
     pts = [SVector(points_cm[i, 1], points_cm[i, 2], points_cm[i, 3]) for i in axes(points_cm, 1)]
+    if k == 26
+        point_id = _complete_voxel_index_map(pts, domain)
+        point_id === nothing || return _build_complete_voxel_first_shell_graph(
+            pts, domain, point_id; shell_balance_weight=shell_balance_weight)
+    end
     point_matrix = Matrix{Float64}(undef, length(pts), 3)
     for i in eachindex(pts)
         point_matrix[i, 1] = pts[i][1]
@@ -205,7 +506,7 @@ function build_domain_graph(points_cm::Matrix{Float64}, domain; k::Int=10)
         local_costs = Float64[]
         for (d, j) in _sample_domain_neighbors_grid(pts, grid, i, k, domain)
             mid = 0.5 .* (pts[i] + pts[j])
-            base_cost = d * shell_midwall_cost(domain, (mid[1], mid[2], mid[3]))
+            base_cost = d * shell_midwall_cost(domain, (mid[1], mid[2], mid[3]), shell_balance_weight)
             push!(local_neighbors, j)
             push!(local_costs, base_cost)
         end
@@ -215,8 +516,10 @@ function build_domain_graph(points_cm::Matrix{Float64}, domain; k::Int=10)
     for i in 1:n
         for idx in eachindex(neighbors[i])
             j = neighbors[i][idx]
-            push!(neighbors[j], i)
-            push!(costs[j], costs[i][idx])
+            if findfirst(==(i), neighbors[j]) === nothing
+                push!(neighbors[j], i)
+                push!(costs[j], costs[i][idx])
+            end
         end
     end
     return DomainGraph(pts, neighbors, costs)
@@ -237,27 +540,7 @@ function _build_graph_spatial_grid(graph::DomainGraph)
 end
 
 function _nearest_graph_index(sgrid::GraphSpatialGrid, point::SVector{3, Float64})
-    candidates = _surface_candidates(sgrid.grid, (point[1], point[2], point[3]); max_rings=4, min_candidates=32)
-    best_idx = 1
-    best_d = Inf
-    if !isempty(candidates)
-        for i in candidates
-            d = norm(point - sgrid.points[i])
-            if d < best_d
-                best_d = d
-                best_idx = i
-            end
-        end
-    else
-        for (i, p) in enumerate(sgrid.points)
-            d = norm(point - p)
-            if d < best_d
-                best_d = d
-                best_idx = i
-            end
-        end
-    end
-    return best_idx, best_d
+    return _exact_nearest_point_index(sgrid.points, sgrid.grid, point)
 end
 
 function _nearest_graph_index(graph::DomainGraph, point::SVector{3, Float64})
@@ -321,6 +604,7 @@ end
 
 function _shortest_path(graph::DomainGraph, source::Int, target::Int;
                         turn_penalty::Float64=0.0)
+    turn_penalty == 0.0 || error("nonzero turn_penalty requires directed-edge path state and is disabled; use 0.0")
     source == target && return [source]
     n = length(graph.points)
     dist = fill(Inf, n)
@@ -333,21 +617,7 @@ function _shortest_path(graph::DomainGraph, source::Int, target::Int;
         d_u > dist[u] && continue
         u == target && break
         for (v, c) in zip(graph.neighbors[u], graph.costs[u])
-            # Turn penalty: penalize sharp direction changes for smoother paths.
-            # This prevents grid-aligned "flying line" shortcuts through the domain.
-            tp = 0.0
-            if turn_penalty > 0.0 && prev[u] != 0
-                dir_in  = graph.points[u] - graph.points[prev[u]]
-                dir_out = graph.points[v] - graph.points[u]
-                len_in  = norm(dir_in)
-                len_out = norm(dir_out)
-                if len_in > 1e-10 && len_out > 1e-10
-                    cos_a = clamp(dot(dir_in, dir_out) / (len_in * len_out), -1.0, 1.0)
-                    # 0 for straight-ahead, turn_penalty*len_out for U-turn
-                    tp = turn_penalty * (1.0 - cos_a) * 0.5 * len_out
-                end
-            end
-            alt = dist[u] + c + tp
+            alt = dist[u] + c
             if alt < dist[v]
                 dist[v] = alt
                 prev[v] = u
@@ -369,7 +639,10 @@ end
 # ── Path processing: subsample, dedupe, smooth, Catmull-Rom ──
 
 function _shortest_path_astar!(workspace::RouteWorkspace, graph::DomainGraph,
-                               source::Int, target::Int; turn_penalty::Float64=0.0)
+                               source::Int, target::Int;
+                               turn_penalty::Float64=0.0,
+                               forbidden_nodes::Union{Nothing, AbstractSet{Int}}=nothing)
+    turn_penalty == 0.0 || error("nonzero turn_penalty requires directed-edge path state and is disabled; use 0.0")
     source == target && return [source]
     stamp = _next_route_stamp!(workspace)
     target_pt = graph.points[target]
@@ -385,22 +658,9 @@ function _shortest_path_astar!(workspace::RouteWorkspace, graph::DomainGraph,
         workspace.closed[u] = stamp
         u == target && break
 
-        prev_u = workspace.prev[u]
-        u_pt = graph.points[u]
         for (v, c) in zip(graph.neighbors[u], graph.costs[u])
-            tp = 0.0
-            if turn_penalty > 0.0 && prev_u != 0
-                dir_in = u_pt - graph.points[prev_u]
-                dir_out = graph.points[v] - u_pt
-                len_in = norm(dir_in)
-                len_out = norm(dir_out)
-                if len_in > 1e-10 && len_out > 1e-10
-                    cos_a = clamp(dot(dir_in, dir_out) / (len_in * len_out), -1.0, 1.0)
-                    tp = turn_penalty * (1.0 - cos_a) * 0.5 * len_out
-                end
-            end
-
-            alt = workspace.dist[u] + c + tp
+            forbidden_nodes !== nothing && v in forbidden_nodes && continue
+            alt = workspace.dist[u] + c
             if workspace.seen[v] != stamp || alt < workspace.dist[v]
                 workspace.seen[v] = stamp
                 workspace.dist[v] = alt
@@ -436,7 +696,8 @@ function _point_in_domain(domain, p::SVector{3, Float64})
     return 1 <= i <= dims[1] && 1 <= j <= dims[2] && 1 <= k <= dims[3] && domain.mask[i, j, k]
 end
 
-function _dedupe_path(points::Vector{SVector{3, Float64}}; tol::Float64=1e-8)
+function _dedupe_path(points::Vector{SVector{3, Float64}};
+                      tol::Float64=DEGENERATE_SEGMENT_LENGTH_CM)
     isempty(points) && return points
     out = SVector{3, Float64}[points[1]]
     for p in Iterators.drop(points, 1)
@@ -445,8 +706,10 @@ function _dedupe_path(points::Vector{SVector{3, Float64}}; tol::Float64=1e-8)
     return out
 end
 
-function _smooth_path_in_domain(points::Vector{SVector{3, Float64}}, domain; passes::Int=3)
+function _smooth_path_in_domain(points::Vector{SVector{3, Float64}}, domain; passes::Int=0)
+    passes >= 0 || error("smooth passes must be nonnegative")
     length(points) <= 2 && return points
+    passes == 0 && return copy(points)
     current = copy(points)
     for _ in 1:passes
         next_pts = copy(current)
@@ -470,9 +733,11 @@ function _catmull_rom_point(p0::SVector{3,Float64}, p1::SVector{3,Float64},
                    (-p0 .+ 3.0 .* p1 .- 3.0 .* p2 .+ p3) .* t3)
 end
 
-function _catmull_rom_resample(points::Vector{SVector{3,Float64}}; segments_per_span::Int=4)
+function _catmull_rom_resample(points::Vector{SVector{3,Float64}}; segments_per_span::Int=1)
+    segments_per_span >= 1 || error("segments_per_span must be at least 1")
     n = length(points)
     n <= 2 && return copy(points)
+    segments_per_span == 1 && return copy(points)
     result = SVector{3,Float64}[points[1]]
     for i in 1:n-1
         p0 = i > 1   ? points[i-1] : 2.0 .* points[i]   .- points[i+1]
@@ -488,12 +753,15 @@ function _catmull_rom_resample(points::Vector{SVector{3,Float64}}; segments_per_
 end
 
 function _prepare_branch_path(points::Vector{SVector{3, Float64}}, domain;
-                              max_nodes::Int=12, smooth_passes::Int=4, spline_density::Int=4)
+                              max_nodes::Int=12, smooth_passes::Int=0, spline_density::Int=1)
+    max_nodes >= 2 || error("max_nodes must be at least 2")
+    smooth_passes >= 0 || error("smooth_passes must be nonnegative")
+    spline_density >= 1 || error("spline_density must be at least 1")
     pts = _dedupe_path(points)
     length(pts) <= 1 && return pts
     _path_edges_stay_in_domain(domain, pts) || return SVector{3, Float64}[]
     length(pts) <= 2 && return pts
-    waypoints = _subsample_path(pts; max_nodes=max(max_nodes, 6))
+    waypoints = _subsample_path(pts; max_nodes=max_nodes)
     waypoints = _dedupe_path(waypoints)
     _path_edges_stay_in_domain(domain, waypoints) || (waypoints = pts)
     length(waypoints) <= 2 && return waypoints
@@ -507,10 +775,13 @@ function _prepare_branch_path(points::Vector{SVector{3, Float64}}, domain;
     return _path_edges_stay_in_domain(domain, candidate) ? candidate : dense
 end
 
-function _jitter_points_in_domain(points::Matrix{Float64}, domain; max_jitter_cm::Float64=0.0, max_tries::Int=6)
-    max_jitter_cm <= 0 && return points
+function _jitter_points_in_domain(points::Matrix{Float64}, domain; max_jitter_cm::Float64=0.0,
+                                  max_tries::Int=6,
+                                  rng::Random.AbstractRNG=Random.MersenneTwister(0))
+    max_jitter_cm >= 0.0 || error("max_jitter_cm must be nonnegative")
+    max_tries > 0 || error("max_tries must be positive")
+    max_jitter_cm == 0.0 && return points
     out = copy(points)
-    rng = Random.default_rng()
     for i in axes(points, 1)
         base = SVector(points[i, 1], points[i, 2], points[i, 3])
         accepted = false

@@ -78,8 +78,12 @@ export parse_xcat_nrb,
 export build_voxel_shell_domain_floodfill,
        build_multipatch_voxel_domain_floodfill,
        voxel_mask_points,
+       domain_volume_cm3,
+       equivalent_sphere_supply_radius_cm,
+       centered_cube_p95_radius_cm,
        coverage_target_points,
        coverage_target_points_blockwise,
+       sample_domain_points,
        shell_distance_components,
        shell_midwall_cost,
        point_in_domain
@@ -89,6 +93,12 @@ export growth_tree_from_xcat,
        growth_tree_from_seed,
        murray_diameter_from_terminals,
        murray_terminal_capacity,
+       fixed_segment_capacity_audit,
+       assert_fixed_segment_capacity!,
+       tree_topology_audit,
+       assert_tree_topology!,
+       murray_binary_subdivision_levels,
+       murray_symmetric_branch_half_angle,
        smooth_junction_taper!,
        subdivide_terminals!
 
@@ -99,6 +109,8 @@ export SegmentSpatialIndex,
 
 # ── Growth engine ──
 export build_domain_graph,
+       growth_domain_audit,
+       assert_growth_domain!,
        grow_trees_mcp!
 
 # ── Phantom extraction ──

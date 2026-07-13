@@ -139,8 +139,8 @@ growth_kwargs = (
     max_path_nodes=20,
     frontier_batch=10,
     gamma=3.0,
-    smooth_passes=10,
-    spline_density=4,
+    smooth_passes=0,
+    spline_density=1,
     max_segment_length_cm=0.1,
 )
 

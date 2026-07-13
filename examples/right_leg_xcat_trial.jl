@@ -136,7 +136,11 @@ function write_right_leg_binary_mask_artifacts(output_dir::AbstractString, mask:
         println(io, "space: left-posterior-superior")
         println(io, "sizes: $(size(mask, 1)) $(size(mask, 2)) $(size(mask, 3))")
         println(io, "space directions: ($(spacing_cm[1] * 10),0,0) (0,$(spacing_cm[2] * 10),0) (0,0,$(spacing_cm[3] * 10))")
-        println(io, "space origin: ($(origin_cm[1] * 10),$(origin_cm[2] * 10),$(origin_cm[3] * 10))")
+        # NRRD `space origin` is the physical location of sample index (0,0,0),
+        # i.e. the first voxel center. The simulator stores `origin_cm` at the
+        # lower voxel corner, so shift by half a voxel when writing metadata.
+        center_origin_cm = origin_cm + 0.5 .* spacing_cm
+        println(io, "space origin: ($(center_origin_cm[1] * 10),$(center_origin_cm[2] * 10),$(center_origin_cm[3] * 10))")
         println(io, "encoding: raw")
         println(io, "endian: little")
         println(io, "data file: $(raw_filename)")
@@ -1036,8 +1040,299 @@ function make_single_raw_seed_tree(path::XCATSeedPath; terminal_diameter_cm::Flo
         subtree_terminal_count,
         terminal_diameter_cm,
         1,
-        root_diameter_cm === nothing ? maximum(segment_diameter_cm) : root_diameter_cm,
+        root_diameter_cm === nothing ? first(segment_diameter_cm) : root_diameter_cm,
     )
+end
+
+function _nearest_scaffold_vertex(vertices::Vector{SVector{3, Float64}},
+                                  point::SVector{3, Float64})
+    isempty(vertices) && error("Cannot query an empty scaffold")
+    best = 1
+    best_d = Inf
+    for (idx, p) in enumerate(vertices)
+        d = norm(point - p)
+        if d < best_d
+            best = idx
+            best_d = d
+        end
+    end
+    return best, best_d
+end
+
+function _nearest_scaffold_attachment(vertices::Vector{SVector{3, Float64}},
+                                      segment_start::Vector{Int},
+                                      segment_end::Vector{Int},
+                                      point::SVector{3, Float64})
+    if isempty(segment_start)
+        vertex, distance = _nearest_scaffold_vertex(vertices, point)
+        return (anchor_vertex=vertex, anchor_segment=0,
+            point=vertices[vertex], gap_cm=distance)
+    end
+    best_segment = 0
+    best_t = 0.0
+    best_point = vertices[1]
+    best_distance = Inf
+    for segment in eachindex(segment_start)
+        a = vertices[segment_start[segment]]
+        b = vertices[segment_end[segment]]
+        ab = b - a
+        denominator = dot(ab, ab)
+        t = denominator <= VascularTreeSim.DEGENERATE_SEGMENT_LENGTH2_CM ? 0.0 :
+            clamp(dot(point - a, ab) / denominator, 0.0, 1.0)
+        projection = a + t * ab
+        distance = norm(point - projection)
+        if distance < best_distance
+            best_segment = segment
+            best_t = t
+            best_point = projection
+            best_distance = distance
+        end
+    end
+    start_v = segment_start[best_segment]
+    end_v = segment_end[best_segment]
+    if norm(best_point - vertices[start_v]) <= VascularTreeSim.DEGENERATE_SEGMENT_LENGTH_CM
+        return (anchor_vertex=start_v, anchor_segment=0,
+            point=vertices[start_v], gap_cm=best_distance)
+    elseif norm(best_point - vertices[end_v]) <= VascularTreeSim.DEGENERATE_SEGMENT_LENGTH_CM
+        return (anchor_vertex=end_v, anchor_segment=0,
+            point=vertices[end_v], gap_cm=best_distance)
+    end
+    return (anchor_vertex=0, anchor_segment=best_segment,
+        point=best_point, gap_cm=best_distance)
+end
+
+function _connected_path_candidate(vertices::Vector{SVector{3, Float64}},
+                                   segment_start::Vector{Int},
+                                   segment_end::Vector{Int},
+                                   path::XCATSeedPath)
+    first_attachment = _nearest_scaffold_attachment(
+        vertices, segment_start, segment_end, first(path.points))
+    last_attachment = _nearest_scaffold_attachment(
+        vertices, segment_start, segment_end, last(path.points))
+    first_d = first_attachment.gap_cm
+    last_d = last_attachment.gap_cm
+    if first_d <= last_d
+        return (
+            path=path,
+            anchor_vertex=first_attachment.anchor_vertex,
+            anchor_segment=first_attachment.anchor_segment,
+            anchor_point=first_attachment.point,
+            gap_cm=first_d,
+            attached_endpoint="first",
+            reversed=false,
+        )
+    end
+    return (
+        path=reverse_path(path),
+        anchor_vertex=last_attachment.anchor_vertex,
+        anchor_segment=last_attachment.anchor_segment,
+        anchor_point=last_attachment.point,
+        gap_cm=last_d,
+        attached_endpoint="last",
+        reversed=true,
+    )
+end
+
+function _commit_scaffold_attachment!(tree_arrays, candidate)
+    candidate.anchor_segment == 0 && return candidate.anchor_vertex
+    vertices, parent_vertex, incoming_segment, children,
+        segment_start, segment_end, segment_diameter_cm,
+        segment_label, is_xcat, subtree_terminal_count = tree_arrays
+    segment = candidate.anchor_segment
+    start_v = segment_start[segment]
+    end_v = segment_end[segment]
+    child_position = findfirst(==(end_v), children[start_v])
+    child_position === nothing && error("inconsistent fixed scaffold segment $(segment)")
+
+    push!(vertices, candidate.anchor_point)
+    mid_v = length(vertices)
+    push!(parent_vertex, start_v)
+    push!(incoming_segment, segment)
+    push!(children, Int[end_v])
+    push!(subtree_terminal_count, subtree_terminal_count[end_v])
+    children[start_v][child_position] = mid_v
+    parent_vertex[end_v] = mid_v
+    segment_end[segment] = mid_v
+    push!(segment_start, mid_v)
+    push!(segment_end, end_v)
+    push!(segment_diameter_cm, segment_diameter_cm[segment])
+    push!(segment_label, segment_label[segment])
+    push!(is_xcat, is_xcat[segment])
+    incoming_segment[end_v] = length(segment_start)
+    return mid_v
+end
+
+function _append_connected_seed_path!(tree_arrays, path::XCATSeedPath;
+                                      max_connector_cm::Float64=0.5)
+    vertices, parent_vertex, incoming_segment, children,
+        segment_start, segment_end, segment_diameter_cm,
+        segment_label, is_xcat, subtree_terminal_count = tree_arrays
+
+    max_connector_cm >= 0.0 || error("max_connector_cm must be nonnegative")
+    candidate = _connected_path_candidate(vertices, segment_start, segment_end, path)
+    candidate.gap_cm <= max_connector_cm ||
+        error("Cannot attach artery path `$(path.surface)` to the connected scaffold: nearest endpoint gap " *
+              "$(round(candidate.gap_cm * 10; digits=3)) mm exceeds the allowed " *
+              "$(round(max_connector_cm * 10; digits=3)) mm. Increase VTS_ARTERIAL_SCAFFOLD_MAX_CONNECTOR_CM " *
+              "only if this gap is anatomically justified by the NRB centerline spacing.")
+
+    oriented = candidate.path
+    anchor_segment = candidate.anchor_segment
+    anchor = _commit_scaffold_attachment!(tree_arrays, candidate)
+    parent_seg = incoming_segment[anchor]
+    parent_label = parent_seg > 0 ? segment_label[parent_seg] : "scaffold_root"
+    prev = anchor
+    connector_segment = 0
+    connector_diameter_cm = first(oriented.diameters_cm)
+
+    if norm(first(oriented.points) - vertices[anchor]) >= 1e-8
+        next_segment = length(segment_start) + 1
+        prev = _push_seed_segment!(vertices, parent_vertex, incoming_segment, children,
+            segment_start, segment_end, segment_diameter_cm, segment_label, is_xcat,
+            subtree_terminal_count, anchor, first(oriented.points),
+            connector_diameter_cm, "inferred_connector__$(oriented.surface)")
+        connector_segment = length(segment_start) >= next_segment ? next_segment : 0
+    end
+
+    for idx in 2:length(oriented.points)
+        d_cm = 0.5 * (oriented.diameters_cm[idx - 1] + oriented.diameters_cm[idx])
+        prev = _push_seed_segment!(vertices, parent_vertex, incoming_segment, children,
+            segment_start, segment_end, segment_diameter_cm, segment_label, is_xcat,
+            subtree_terminal_count, prev, oriented.points[idx], d_cm, oriented.surface)
+    end
+
+    return (
+        child_surface=oriented.surface,
+        parent_label=parent_label,
+        anchor_vertex=anchor,
+        anchor_segment=anchor_segment,
+        attached_endpoint=candidate.attached_endpoint,
+        reversed=candidate.reversed,
+        gap_cm=candidate.gap_cm,
+        connector_segment=connector_segment,
+        connector_diameter_cm=connector_diameter_cm,
+    )
+end
+
+"""
+    make_connected_raw_seed_tree(name, paths; terminal_diameter_cm, max_connector_cm=0.5)
+
+Build one rooted arterial scaffold from separate XCAT centerline pieces.
+
+The construction starts from the path with the largest proximal/root diameter,
+then repeatedly attaches the remaining path endpoint with the smallest Euclidean
+distance to any existing scaffold vertex. This is a minimum-distance spanning
+construction over anatomical centerline samples, with a hard maximum connector
+gap. It replaces the legacy right-leg behavior where each XCAT path became a
+separate arterial inlet.
+"""
+function make_connected_raw_seed_tree(name::String, paths::Vector{XCATSeedPath};
+                                      terminal_diameter_cm::Float64,
+                                      root_diameter_cm::Union{Nothing, Float64}=nothing,
+                                      max_connector_cm::Float64=0.5)
+    !isempty(paths) || error("Cannot build a connected seed tree from no paths")
+    max_connector_cm >= 0.0 || error("max_connector_cm must be nonnegative")
+    root_idx = argmax([proximal_root_diameter_cm(path) for path in paths])
+    root_path = paths[root_idx]
+
+    vertices = SVector{3, Float64}[first(root_path.points)]
+    parent_vertex = Int[0]
+    incoming_segment = Int[0]
+    children = [Int[]]
+    segment_start = Int[]
+    segment_end = Int[]
+    segment_diameter_cm = Float64[]
+    segment_label = String[]
+    is_xcat = Bool[]
+    subtree_terminal_count = Int[0]
+    arrays = (vertices, parent_vertex, incoming_segment, children,
+        segment_start, segment_end, segment_diameter_cm, segment_label, is_xcat,
+        subtree_terminal_count)
+
+    prev = 1
+    for idx in 2:length(root_path.points)
+        d_cm = 0.5 * (root_path.diameters_cm[idx - 1] + root_path.diameters_cm[idx])
+        prev = _push_seed_segment!(vertices, parent_vertex, incoming_segment, children,
+            segment_start, segment_end, segment_diameter_cm, segment_label, is_xcat,
+            subtree_terminal_count, prev, root_path.points[idx], d_cm, root_path.surface)
+    end
+
+    remaining = [paths[i] for i in eachindex(paths) if i != root_idx]
+    ordered_paths = XCATSeedPath[root_path]
+    connector_audit = NamedTuple[]
+    while !isempty(remaining)
+        best_idx = 0
+        best_candidate = nothing
+        for (idx, path) in enumerate(remaining)
+            candidate = _connected_path_candidate(vertices, segment_start, segment_end, path)
+            if best_candidate === nothing ||
+               candidate.gap_cm < best_candidate.gap_cm ||
+               (isapprox(candidate.gap_cm, best_candidate.gap_cm; atol=1e-12) &&
+                candidate.path.surface < best_candidate.path.surface)
+                best_idx = idx
+                best_candidate = candidate
+            end
+        end
+        path = remaining[best_idx]
+        audit = _append_connected_seed_path!(arrays, path; max_connector_cm=max_connector_cm)
+        push!(connector_audit, audit)
+        push!(ordered_paths, audit.reversed ? reverse_path(path) : path)
+        deleteat!(remaining, best_idx)
+    end
+
+    root_d = root_diameter_cm === nothing ? proximal_root_diameter_cm(root_path) : root_diameter_cm
+    tree = GrowthTree(
+        name,
+        vertices,
+        parent_vertex,
+        incoming_segment,
+        children,
+        segment_start,
+        segment_end,
+        segment_diameter_cm,
+        segment_label,
+        is_xcat,
+        subtree_terminal_count,
+        terminal_diameter_cm,
+        1,
+        root_d,
+    )
+    assert_tree_topology!(tree)
+    return tree, ordered_paths, connector_audit
+end
+
+function write_arterial_scaffold_audit_csv(path::AbstractString, connector_audit)
+    open(path, "w") do io
+        println(io, "child_surface,parent_label,anchor_vertex,anchor_segment,attached_endpoint,reversed,gap_mm,connector_segment,connector_diameter_mm")
+        for row in connector_audit
+            println(io, join((
+                row.child_surface,
+                row.parent_label,
+                row.anchor_vertex,
+                row.anchor_segment,
+                row.attached_endpoint,
+                row.reversed,
+                10.0 * row.gap_cm,
+                row.connector_segment,
+                10.0 * row.connector_diameter_cm,
+            ), ","))
+        end
+    end
+    return path
+end
+
+function arterial_root_vertices(tree::GrowthTree)
+    roots = Set{Int}()
+    for s in eachindex(tree.segment_start)
+        label = lowercase(tree.segment_label[s])
+        (occursin("vein", label) || occursin("ven", label)) && continue
+        root = tree.segment_start[s]
+        while tree.parent_vertex[root] != 0
+            root = tree.parent_vertex[root]
+        end
+        push!(roots, root)
+    end
+    return sort(collect(roots))
 end
 
 function merge_growth_trees(name::String, trees::Vector{GrowthTree}; terminal_diameter_cm::Float64)
@@ -1106,7 +1401,10 @@ function coverage_stats_for_tree(tree::GrowthTree, points::Matrix{Float64})
 end
 
 function artery_weight(path::XCATSeedPath)
-    return max(proximal_root_diameter_cm(path), 1e-6)^3
+    diameter_cm = proximal_root_diameter_cm(path)
+    isfinite(diameter_cm) && diameter_cm > 0.0 ||
+        error("Selected artery seed `$(path.surface)` must have a finite positive proximal diameter")
+    return diameter_cm^3
 end
 
 function append_disconnected_overlay_path!(tree::GrowthTree, path::XCATSeedPath)
@@ -1322,11 +1620,11 @@ function main_right_leg_xcat_trial()
         target_p95_distance_cm=0.80,
         frontier_batch=12,
         gamma=3.0,
-        smooth_passes=8,
-        spline_density=3,
+        smooth_passes=0,
+        spline_density=1,
         max_segment_length_cm=0.35,
-        turn_penalty=0.35,
-        graph_jitter_cm=0.04,
+        turn_penalty=0.0,
+        graph_jitter_cm=0.0,
         use_gpu=false)
 
     restore_xcat_seed_diameters!(tree, [growth_artery_path])

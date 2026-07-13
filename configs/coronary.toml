@@ -38,8 +38,9 @@ surface_names = ["dias_lad1", "dias_lad2", "dias_lad3"]
 color = "#1f77ff"
 root_anchor_surface = "dias_aorta"
 # target_flow_ml_min omitted on purpose → 1:1:1 uniform round-robin growth.
-# Per-tree tree size / territory is shaped by the root_diameter_override_cm
-# anatomical prior below (Dodge 1992 angiographic mean adult).
+# Per-tree growth budget and territory are shaped by the clinical inlet
+# diameter prior below (Dodge 1992 angiographic mean adult).
+root_capacity_diameter_cm = 0.37   # Murray growth budget inlet diameter
 root_diameter_override_cm = 0.37   # LAD proximal 3.7 mm
 
 [[vessel_trees]]
@@ -47,6 +48,7 @@ name = "LCX"
 surface_names = ["dias_lcx"]
 color = "#e3342f"
 root_anchor_surface = "dias_aorta"
+root_capacity_diameter_cm = 0.34
 root_diameter_override_cm = 0.34   # LCX proximal 3.4 mm
 
 [[vessel_trees]]
@@ -54,6 +56,7 @@ name = "RCA"
 surface_names = ["dias_rca1", "dias_rca2"]
 color = "#22aa44"
 root_anchor_surface = "dias_aorta"
+root_capacity_diameter_cm = 0.39
 root_diameter_override_cm = 0.39   # RCA proximal 3.9 mm
 
 [domain]
@@ -61,6 +64,7 @@ voxel_spacing_cm = 0.02         # Fine resolution (v5 fine run)
 outer_samples = [96, 72]
 cavity_samples = [56, 40]
 dilation_radius = 1
+tube_cavity_max_distance_cm = 2.0  # explicit SDF reliability cutoff for tubular cavities
 coarse_seed_cm = [14.085, 21.628, 26.966]   # From coarse (0.05cm) midwall computation
 
 [growth]
@@ -83,6 +87,7 @@ spline_density = 5
 coverage_stride = 4                    # v5 fine run
 graph_stride = 12                      # v5 fine run
 graph_jitter_cm = 0.08                 # v5 fine run
-turn_penalty = 0.5
+graph_jitter_seed = 0
+turn_penalty = 0.0
 target_p95_distance_cm = 0.005         # v5 fine run stopping criterion
 target_max_distance_cm = 0.01          # v5 fine run stopping criterion

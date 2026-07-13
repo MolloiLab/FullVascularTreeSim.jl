@@ -146,11 +146,11 @@ function main_full()
         target_p95_distance_cm=0.50,
         frontier_batch=16,
         gamma=3.0,
-        smooth_passes=10,
-        spline_density=4,
+        smooth_passes=0,
+        spline_density=1,
         max_segment_length_cm=0.20,
-        turn_penalty=0.35,
-        graph_jitter_cm=0.025,
+        turn_penalty=0.0,
+        graph_jitter_cm=0.0,
         use_gpu=used_gpu)
 
     preserve_fixed_branch_diameters!(tree)

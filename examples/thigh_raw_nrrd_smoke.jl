@@ -275,11 +275,11 @@ function main()
         max_path_nodes=18,
         frontier_batch=8,
         gamma=3.0,
-        smooth_passes=8,
-        spline_density=3,
+        smooth_passes=0,
+        spline_density=1,
         max_segment_length_cm=0.35,
-        turn_penalty=0.35,
-        graph_jitter_cm=0.04,
+        turn_penalty=0.0,
+        graph_jitter_cm=0.0,
         use_gpu=false)
 
     st = growth_stats["ThighRaw"]

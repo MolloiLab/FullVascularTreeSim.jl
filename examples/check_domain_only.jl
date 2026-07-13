@@ -46,6 +46,7 @@ domain = build_voxel_shell_domain_floodfill(outer_surface, cavity_surface_list;
     outer_samples=config.outer_samples,
     cavity_samples=config.cavity_samples,
     dilation_radius=config.dilation_radius,
+    tube_cavity_max_distance_cm=config.tube_cavity_max_distance_cm,
     coarse_seed_cm=config.coarse_seed_cm)
 dt = time() - t0
 

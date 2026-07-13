@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900">
+  <defs>
+    <style>
+      .bg { fill: #f8fafc; }
+      .title { font: 700 44px Helvetica, Arial, sans-serif; fill: #0f172a; }
+      .subtitle { font: 400 22px Helvetica, Arial, sans-serif; fill: #475569; }
+      .date { font: 700 22px Helvetica, Arial, sans-serif; fill: #0f172a; }
+      .label { font: 600 23px Helvetica, Arial, sans-serif; fill: #0f172a; }
+      .body { font: 400 18px Helvetica, Arial, sans-serif; fill: #334155; }
+      .small { font: 400 16px Helvetica, Arial, sans-serif; fill: #64748b; }
+      .line { stroke: #cbd5e1; stroke-width: 6; stroke-linecap: round; }
+      .node { fill: #ffffff; stroke: #2563eb; stroke-width: 4; }
+      .node2 { fill: #ffffff; stroke: #0f766e; stroke-width: 4; }
+      .node3 { fill: #ffffff; stroke: #ea580c; stroke-width: 4; }
+      .card { fill: #ffffff; stroke: #e2e8f0; stroke-width: 2; rx: 16; }
+      .accent { fill: #2563eb; }
+      .ok { fill: #0f766e; }
+      .warn { fill: #ea580c; }
+    </style>
+  </defs>
+  <rect class="bg" width="1600" height="900"/>
+  <text class="title" x="92" y="92">VascularTreeSim: July 2-9, 2026 progress</text>
+  <text class="subtitle" x="92" y="132">From assumption audit to an auditable 20um-routed / 8um-final serious run</text>
+
+  <line class="line" x1="140" y1="450" x2="1460" y2="450"/>
+
+  <g transform="translate(155,450)">
+    <circle class="node" r="26"/>
+    <text class="date" x="-58" y="-55">Thu Jul 2</text>
+    <rect class="card" x="-95" y="55" width="245" height="150"/>
+    <text class="label" x="-72" y="92">Deep audit</text>
+    <text class="body" x="-72" y="124">Separated input anatomy</text>
+    <text class="body" x="-72" y="150">from derived equations</text>
+    <text class="small" x="-72" y="181">fixed arteries kept as inputs</text>
+  </g>
+
+  <g transform="translate(375,450)">
+    <circle class="node2" r="26"/>
+    <text class="date" x="-52" y="-55">Weekend</text>
+    <rect class="card" x="-105" y="-225" width="275" height="150"/>
+    <text class="label" x="-80" y="-187">Equation docs</text>
+    <text class="body" x="-80" y="-155">Murray, Poiseuille,</text>
+    <text class="body" x="-80" y="-129">routing, sampling, audits</text>
+    <text class="small" x="-80" y="-98">16 local markdown files</text>
+  </g>
+
+  <g transform="translate(610,450)">
+    <circle class="node3" r="26"/>
+    <text class="date" x="-50" y="-55">Mon Jul 6</text>
+    <rect class="card" x="-115" y="55" width="300" height="170"/>
+    <text class="label" x="-88" y="92">Medium 20um run</text>
+    <text class="body" x="-88" y="124">1M branch budget</text>
+    <text class="body" x="-88" y="150">p95 = 1.414 mm</text>
+    <text class="body" x="-88" y="176">runtime about 22h</text>
+    <text class="small" x="-88" y="207">found imbalance and long paths</text>
+  </g>
+
+  <g transform="translate(855,450)">
+    <circle class="node3" r="26"/>
+    <text class="date" x="-48" y="-55">Tue-Wed</text>
+    <rect class="card" x="-120" y="-255" width="325" height="180"/>
+    <text class="label" x="-92" y="-217">Coverage bug exposed</text>
+    <text class="body" x="-92" y="-185">200um scaffold used wrong</text>
+    <text class="body" x="-92" y="-159">terminal-count scale</text>
+    <text class="body" x="-92" y="-133">final p95 was far too high</text>
+    <text class="small" x="-92" y="-103">target final scale = 0.536 mm</text>
+  </g>
+
+  <g transform="translate(1110,450)">
+    <circle class="node2" r="26"/>
+    <text class="date" x="-50" y="-55">Wed Jul 8</text>
+    <rect class="card" x="-125" y="55" width="330" height="180"/>
+    <text class="label" x="-96" y="92">Grounded patches</text>
+    <text class="body" x="-96" y="124">single arterial graph</text>
+    <text class="body" x="-96" y="150">final-count supply radius</text>
+    <text class="body" x="-96" y="176">independent final audit</text>
+    <text class="small" x="-96" y="207">streamed leaf-fraction guard</text>
+  </g>
+
+  <g transform="translate(1370,450)">
+    <circle class="node" r="26"/>
+    <text class="date" x="-50" y="-55">Thu Jul 9</text>
+    <rect class="card" x="-155" y="-235" width="350" height="160"/>
+    <text class="label" x="-124" y="-197">Serious run launched</text>
+    <text class="body" x="-124" y="-165">20um explicit routing</text>
+    <text class="body" x="-124" y="-139">8um streamed final tree</text>
+    <text class="body" x="-124" y="-113">20M final terminals claimed</text>
+    <text class="small" x="-124" y="-85">result pending, guarded by audit</text>
+  </g>
+
+  <rect x="92" y="792" width="1416" height="56" rx="16" fill="#e0f2fe"/>
+  <text class="body" x="120" y="827">Core message: the week moved the model from a fast visual generator toward a defensible, audited mechanistic simulator.</text>
+</svg>

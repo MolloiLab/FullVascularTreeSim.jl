@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900">
+  <defs>
+    <style>
+      .bg { fill: #f8fafc; }
+      .title { font: 700 44px Helvetica, Arial, sans-serif; fill: #0f172a; }
+      .subtitle { font: 400 22px Helvetica, Arial, sans-serif; fill: #475569; }
+      .head { fill: #0f172a; }
+      .headtext { font: 700 18px Helvetica, Arial, sans-serif; fill: #ffffff; }
+      .cell { fill: #ffffff; stroke: #e2e8f0; stroke-width: 2; }
+      .alt { fill: #f1f5f9; stroke: #e2e8f0; stroke-width: 2; }
+      .issue { font: 700 19px Helvetica, Arial, sans-serif; fill: #0f172a; }
+      .body { font: 400 17px Helvetica, Arial, sans-serif; fill: #334155; }
+      .status { font: 700 17px Helvetica, Arial, sans-serif; fill: #0f766e; }
+      .pending { font: 700 17px Helvetica, Arial, sans-serif; fill: #b45309; }
+      .chip { fill: #dcfce7; stroke: #86efac; stroke-width: 1.5; rx: 14; }
+      .chip2 { fill: #fef3c7; stroke: #fbbf24; stroke-width: 1.5; rx: 14; }
+    </style>
+  </defs>
+  <rect class="bg" width="1600" height="900"/>
+  <text class="title" x="92" y="92">Bugs fixed and results de-risked</text>
+  <text class="subtitle" x="92" y="132">Slide-ready matrix of what changed in the simulator this week</text>
+
+  <rect class="head" x="92" y="185" width="1416" height="58" rx="16"/>
+  <text class="headtext" x="122" y="222">Problem found</text>
+  <text class="headtext" x="430" y="222">Why it mattered</text>
+  <text class="headtext" x="790" y="222">Fix / grounding added</text>
+  <text class="headtext" x="1240" y="222">Evidence</text>
+
+  <g transform="translate(92,243)">
+    <rect class="cell" x="0" y="0" width="310" height="112"/>
+    <text class="issue" x="30" y="38">Disconnected arterial forest</text>
+    <text class="body" x="30" y="70">multiple roots after joining</text>
+    <text class="body" x="30" y="94">selected XCAT paths</text>
+
+    <rect class="cell" x="310" y="0" width="360" height="112"/>
+    <text class="body" x="338" y="38">not one arterial tree for</text>
+    <text class="body" x="338" y="64">FlowSim; territory and branch</text>
+    <text class="body" x="338" y="90">budgets were split incorrectly</text>
+
+    <rect class="cell" x="670" y="0" width="450" height="112"/>
+    <text class="body" x="700" y="38">deterministic connected scaffold</text>
+    <text class="body" x="700" y="64">with max connector-gap guard</text>
+    <text class="body" x="700" y="90">and component audit</text>
+
+    <rect class="cell" x="1120" y="0" width="296" height="112"/>
+    <rect class="chip" x="1150" y="35" width="130" height="34"/>
+    <text class="status" x="1172" y="58">tested</text>
+  </g>
+
+  <g transform="translate(92,355)">
+    <rect class="alt" x="0" y="0" width="310" height="112"/>
+    <text class="issue" x="30" y="38">Wrong final coverage scale</text>
+    <text class="body" x="30" y="70">200um routed count used for</text>
+    <text class="body" x="30" y="94">an 8um final claim</text>
+
+    <rect class="alt" x="310" y="0" width="360" height="112"/>
+    <text class="body" x="338" y="38">made p95 look acceptable at</text>
+    <text class="body" x="338" y="64">13.616 mm instead of the</text>
+    <text class="body" x="338" y="90">20M-terminal 0.536 mm scale</text>
+
+    <rect class="alt" x="670" y="0" width="450" height="112"/>
+    <text class="body" x="700" y="38">auto supply radius now uses</text>
+    <text class="body" x="700" y="64">projected final terminal count:</text>
+    <text class="body" x="700" y="90">N_final = N_routed * f_sub</text>
+
+    <rect class="alt" x="1120" y="0" width="296" height="112"/>
+    <rect class="chip" x="1150" y="35" width="155" height="34"/>
+    <text class="status" x="1172" y="58">0.536 mm target</text>
+  </g>
+
+  <g transform="translate(92,467)">
+    <rect class="cell" x="0" y="0" width="310" height="112"/>
+    <text class="issue" x="30" y="38">Fast subdivision overclaim</text>
+    <text class="body" x="30" y="70">local 200um-to-8um tree did</text>
+    <text class="body" x="30" y="94">not fill tissue globally</text>
+
+    <rect class="cell" x="310" y="0" width="360" height="112"/>
+    <text class="body" x="338" y="38">export could contain many small</text>
+    <text class="body" x="338" y="64">segments but still have p95 far</text>
+    <text class="body" x="338" y="90">above the final target radius</text>
+
+    <rect class="cell" x="670" y="0" width="450" height="112"/>
+    <text class="body" x="700" y="38">independent final arterial CSV</text>
+    <text class="body" x="700" y="64">coverage audit plus streamed</text>
+    <text class="body" x="700" y="90">leaf-fraction guard</text>
+
+    <rect class="cell" x="1120" y="0" width="296" height="112"/>
+    <rect class="chip" x="1150" y="35" width="185" height="34"/>
+    <text class="status" x="1172" y="58">bad runs rejected</text>
+  </g>
+
+  <g transform="translate(92,579)">
+    <rect class="alt" x="0" y="0" width="310" height="112"/>
+    <text class="issue" x="30" y="38">FlowSim CSV ambiguity</text>
+    <text class="body" x="30" y="70">combined artery+vein export</text>
+    <text class="body" x="30" y="94">was not the right flow input</text>
+
+    <rect class="alt" x="310" y="0" width="360" height="112"/>
+    <text class="body" x="338" y="38">arterial flow solve should not</text>
+    <text class="body" x="338" y="64">receive fixed veins as arterial</text>
+    <text class="body" x="338" y="90">conducting segments</text>
+
+    <rect class="alt" x="670" y="0" width="450" height="112"/>
+    <text class="body" x="700" y="38">full arterial CSV is enabled;</text>
+    <text class="body" x="700" y="64">combined geometry CSV remains</text>
+    <text class="body" x="700" y="90">intentionally off by default</text>
+
+    <rect class="alt" x="1120" y="0" width="296" height="112"/>
+    <rect class="chip" x="1150" y="35" width="160" height="34"/>
+    <text class="status" x="1172" y="58">flow-ready</text>
+  </g>
+
+  <g transform="translate(92,691)">
+    <rect class="cell" x="0" y="0" width="310" height="112"/>
+    <text class="issue" x="30" y="38">Hidden assumptions</text>
+    <text class="body" x="30" y="70">too many run knobs lacked</text>
+    <text class="body" x="30" y="94">equation-level provenance</text>
+
+    <rect class="cell" x="310" y="0" width="360" height="112"/>
+    <text class="body" x="338" y="38">hard to defend model as</text>
+    <text class="body" x="338" y="64">mathematical/physical rather</text>
+    <text class="body" x="338" y="90">than experimental tuning</text>
+
+    <rect class="cell" x="670" y="0" width="450" height="112"/>
+    <text class="body" x="700" y="38">equation docs added for domain,</text>
+    <text class="body" x="700" y="64">growth, routing, Murray law,</text>
+    <text class="body" x="700" y="90">hydraulics, subdivision, audits</text>
+
+    <rect class="cell" x="1120" y="0" width="296" height="112"/>
+    <rect class="chip2" x="1150" y="35" width="198" height="34"/>
+    <text class="pending" x="1172" y="58">reviewable model</text>
+  </g>
+</svg>

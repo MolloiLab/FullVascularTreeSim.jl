@@ -40,7 +40,11 @@ export VTS_MAX_UNCLAIMED_TARGET_FRACTION="${VTS_MAX_UNCLAIMED_TARGET_FRACTION:-0
 
 export VTS_TARGET_TISSUE_MODE="${VTS_TARGET_TISSUE_MODE:-soft}"
 export VTS_TARGET_DEMAND_MODE="${VTS_TARGET_DEMAND_MODE:-weighted}"
-export VTS_TARGET_DEMAND_WEIGHTS="${VTS_TARGET_DEMAND_WEIGHTS:-muscle=1.0,skin=0.05,fat=0.02,envelope=0.03,other_soft=0.05}"
+export VTS_TARGET_DEMAND_PROFILE="${VTS_TARGET_DEMAND_PROFILE:-explicit_user_prior}"
+DEFAULT_TARGET_DEMAND_WEIGHTS="muscle=1.0,nonmuscle_soft=0.05"
+DEFAULT_TARGET_DEMAND_BASIS="explicit launcher relative demand density; provenance must be external to the code"
+export VTS_TARGET_DEMAND_WEIGHTS="${VTS_TARGET_DEMAND_WEIGHTS:-${DEFAULT_TARGET_DEMAND_WEIGHTS}}"
+export VTS_TARGET_DEMAND_BASIS="${VTS_TARGET_DEMAND_BASIS:-${DEFAULT_TARGET_DEMAND_BASIS}}"
 export VTS_MAX_COVERAGE_POINTS="${VTS_MAX_COVERAGE_POINTS:-5000000}"
 
 export VTS_DISTAL_MURRAY_GAMMA="${VTS_DISTAL_MURRAY_GAMMA:-3.0}"
@@ -49,10 +53,10 @@ export VTS_MURRAY_TRANSITION_UM="${VTS_MURRAY_TRANSITION_UM:-200.0}"
 
 export VTS_MAX_BRANCH_LENGTH_CM="${VTS_MAX_BRANCH_LENGTH_CM:-Inf}"
 export VTS_MAX_ROUTE_TORTUOSITY="${VTS_MAX_ROUTE_TORTUOSITY:-4.0}"
-export VTS_HYDRAULIC_COST_WEIGHT="${VTS_HYDRAULIC_COST_WEIGHT:-1.0}"
-export VTS_HYDRAULIC_RANK_CANDIDATE_FACTOR="${VTS_HYDRAULIC_RANK_CANDIDATE_FACTOR:-4}"
+export VTS_HYDRAULIC_COST_WEIGHT="${VTS_HYDRAULIC_COST_WEIGHT:-0.0}"
+export VTS_HYDRAULIC_RANK_CANDIDATE_FACTOR="${VTS_HYDRAULIC_RANK_CANDIDATE_FACTOR:-0}"
 export VTS_HYDRAULIC_REFERENCE_LENGTH_CM="${VTS_HYDRAULIC_REFERENCE_LENGTH_CM:-1.0}"
-export VTS_HYDRAULIC_EXISTING_PATH_WEIGHT="${VTS_HYDRAULIC_EXISTING_PATH_WEIGHT:-1.0}"
+export VTS_HYDRAULIC_EXISTING_PATH_WEIGHT="${VTS_HYDRAULIC_EXISTING_PATH_WEIGHT:-0.0}"
 export VTS_PATH_LENGTH_COST_WEIGHT="${VTS_PATH_LENGTH_COST_WEIGHT:-0.5}"
 export VTS_BRANCHPOINT_DEPTH_COST_WEIGHT="${VTS_BRANCHPOINT_DEPTH_COST_WEIGHT:-0.02}"
 export VTS_MIN_HYDRAULIC_SCORE_CM="${VTS_MIN_HYDRAULIC_SCORE_CM:-0.0}"
@@ -61,8 +65,9 @@ export VTS_MAX_TERMINAL_PATH_RESISTANCE_REL="${VTS_MAX_TERMINAL_PATH_RESISTANCE_
 export VTS_MAX_TERMINAL_PATH_LENGTH_CM="${VTS_MAX_TERMINAL_PATH_LENGTH_CM:-Inf}"
 export VTS_MAX_BRANCHPOINT_GENERATION="${VTS_MAX_BRANCHPOINT_GENERATION:-80}"
 export VTS_BLOOD_VISCOSITY_POISE="${VTS_BLOOD_VISCOSITY_POISE:-0.035}"
-export VTS_MIN_INITIAL_TERRITORY_FRACTION="${VTS_MIN_INITIAL_TERRITORY_FRACTION:-0.10}"
+export VTS_MIN_INITIAL_TERRITORY_FRACTION="${VTS_MIN_INITIAL_TERRITORY_FRACTION:-0.0}"
 export VTS_MAX_INITIAL_TERRITORY_POINTS="${VTS_MAX_INITIAL_TERRITORY_POINTS:-8192}"
+export VTS_MAINTAIN_INITIAL_TERRITORY_FLOOR="${VTS_MAINTAIN_INITIAL_TERRITORY_FLOOR:-false}"
 
 export VTS_EXPORT_FULL_GEOMETRY_CSV="${VTS_EXPORT_FULL_GEOMETRY_CSV:-false}"
 export VTS_EXPORT_FULL_ARTERIAL_CSV="${VTS_EXPORT_FULL_ARTERIAL_CSV:-false}"
@@ -86,13 +91,18 @@ TARGET="${VTS_TARGET_BRANCHES:-auto}"
     echo "target_branch_count_mode=${VTS_TARGET_BRANCH_COUNT_MODE}"
     echo "adaptive_branch_caps=${VTS_ADAPTIVE_BRANCH_CAPS}"
     echo "allow_post_growth_subdivision=${VTS_ALLOW_POST_GROWTH_SUBDIVISION}"
+    echo "target_tissue_mode=${VTS_TARGET_TISSUE_MODE}"
+    echo "target_demand_mode=${VTS_TARGET_DEMAND_MODE}"
+    echo "target_demand_profile=${VTS_TARGET_DEMAND_PROFILE}"
+    echo "target_demand_weights=${VTS_TARGET_DEMAND_WEIGHTS}"
+    echo "target_demand_basis=${VTS_TARGET_DEMAND_BASIS}"
     echo "graph_block_size=1"
     echo "graph_neighbors=24"
     echo "frontier_batch=4096"
     echo "min_frontier_separation_cm=0.005"
     echo "max_segment_length_cm=0.05"
     echo "max_path_nodes=64"
-    echo "graph_jitter_cm=0.005"
+    echo "graph_jitter_cm=0.0"
     echo "snap_terminal_to_target=true"
     echo "max_terminal_snap_cm=0.15"
     echo "coverage_multiplier=1.25"
@@ -109,6 +119,7 @@ TARGET="${VTS_TARGET_BRANCHES:-auto}"
     echo "branchpoint_depth_cost_weight=${VTS_BRANCHPOINT_DEPTH_COST_WEIGHT}"
     echo "max_terminal_path_length_cm=${VTS_MAX_TERMINAL_PATH_LENGTH_CM}"
     echo "max_branchpoint_generation=${VTS_MAX_BRANCHPOINT_GENERATION}"
+    echo "maintain_initial_territory_floor=${VTS_MAINTAIN_INITIAL_TERRITORY_FLOOR}"
 } > "${OUT}/run_metadata.txt"
 
 exec /home/molloi-lab/.juliaup/bin/julia --project=. \
@@ -119,7 +130,7 @@ exec /home/molloi-lab/.juliaup/bin/julia --project=. \
     "${TARGET}" \
     4096 \
     1 \
-    0.005 \
+    0.0 \
     0.05 \
     24 \
     64 \

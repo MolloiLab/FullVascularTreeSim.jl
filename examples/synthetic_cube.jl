@@ -100,6 +100,7 @@ cov_pts = pts_mat[1:2:end, :]
 graph, territories, stats = grow_trees_mcp!(trees, domain;
     coverage_points_cm=cov_pts,
     graph_points_cm=copy(cov_pts),
+    effective_supply_radius_cm=0.0,
     max_new_branches_per_tree=300,
     graph_neighbors=12,
     frontier_batch=8,

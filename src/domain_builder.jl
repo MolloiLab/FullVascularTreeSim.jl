@@ -61,17 +61,26 @@ function shell_distance_components(domain::VoxelShellDomain, point)
     return outer_sd, nearest_cavity_sd
 end
 
+shell_midwall_cost(domain, point, shell_balance_weight::Real) =
+    shell_midwall_cost(domain, point)
+
 function shell_midwall_cost(domain::VoxelShellDomain, point)
+    return shell_midwall_cost(domain, point, 0.0)
+end
+
+function shell_midwall_cost(domain::VoxelShellDomain, point, shell_balance_weight::Real)
+    shell_balance_weight >= 0.0 || error("shell_balance_weight must be nonnegative")
     isempty(domain.cavity_surface_points) && return point_in_domain(domain, point) ? 1.0 : 1e6
     outer_sd, cavity_sd = shell_distance_components(domain, point)
     if outer_sd > 0 || cavity_sd < 0
         return 1e6
     end
+    shell_balance_weight == 0.0 && return 1.0
     d_outer = -outer_sd
     d_cavity = cavity_sd
     thickness = d_outer + d_cavity + 1e-9
     balance = abs(d_outer - d_cavity) / thickness
-    return 1.0 + 1.5 * balance
+    return 1.0 + shell_balance_weight * balance
 end
 
 # ── Point extraction ──
@@ -90,7 +99,58 @@ function voxel_mask_points(domain::VoxelShellDomain)
     return pts
 end
 
+domain_volume_cm3(domain::VoxelShellDomain) =
+    count(domain.mask) * prod(domain.spacing_cm)
+
+function equivalent_sphere_supply_radius_cm(volume_cm3::Real, terminal_count::Integer)
+    volume = Float64(volume_cm3)
+    volume >= 0.0 || error("volume_cm3 must be nonnegative")
+    terminal_count > 0 || error("terminal_count must be positive")
+    volume == 0.0 && return 0.0
+    return (3.0 * volume / (4.0 * π * terminal_count))^(1.0 / 3.0)
+end
+
+"""
+    centered_cube_p95_radius_cm(volume_cm3, terminal_count)
+
+Return the 95th-percentile Euclidean distance from a uniformly distributed
+point in an equal-volume cube to the cube center. This is a geometric
+tessellation benchmark, not a biological supply radius.
+
+For a unit cube and radius `q` between `1/2` and `1/sqrt(2)`, the sphere exits
+the six faces but the excluded spherical caps do not overlap. The enclosed
+volume is therefore
+
+    4pi*q^3/3 - 6pi*h^2*(q - h/3),  h = q - 1/2.
+
+The implementation solves for enclosed volume `0.95` by deterministic
+bisection and scales the result by the equal-volume cube side length.
+"""
+function centered_cube_p95_radius_cm(volume_cm3::Real, terminal_count::Integer)
+    volume = Float64(volume_cm3)
+    volume >= 0.0 || error("volume_cm3 must be nonnegative")
+    terminal_count > 0 || error("terminal_count must be positive")
+    volume == 0.0 && return 0.0
+    lo = 0.5
+    hi = inv(sqrt(2.0))
+    for _ in 1:80
+        q = (lo + hi) / 2.0
+        h = q - 0.5
+        enclosed = 4.0 * π * q^3 / 3.0 -
+            6.0 * π * h^2 * (q - h / 3.0)
+        if enclosed < 0.95
+            lo = q
+        else
+            hi = q
+        end
+    end
+    unit_cube_p95 = (lo + hi) / 2.0
+    cube_side_cm = cbrt(volume / terminal_count)
+    return unit_cube_p95 * cube_side_cm
+end
+
 function coverage_target_points(domain::VoxelShellDomain; stride::Int=1)
+    stride > 0 || error("coverage stride must be positive")
     collected = Float64[]
     for k in 1:stride:size(domain.mask, 3), j in 1:stride:size(domain.mask, 2), i in 1:stride:size(domain.mask, 1)
         domain.mask[i, j, k] || continue
@@ -101,8 +161,131 @@ function coverage_target_points(domain::VoxelShellDomain; stride::Int=1)
     return n == 0 ? Matrix{Float64}(undef, 0, 3) : copy(reshape(collected, 3, n)')
 end
 
+function _domain_sampling_method(method)
+    text = lowercase(strip(String(method)))
+    text in ("deterministic", "systematic", "quadrature") && return :deterministic
+    text in ("random", "monte_carlo", "legacy_random") && return :random
+    error("Unknown domain sampling method `$method`; expected deterministic or random")
+end
+
+function _mask_foreground_indices(mask::BitArray{3})
+    foreground = Vector{UInt32}(undef, count(mask))
+    idx = 0
+    lin = UInt32(0)
+    for k in axes(mask, 3), j in axes(mask, 2), i in axes(mask, 1)
+        lin += UInt32(1)
+        mask[i, j, k] || continue
+        idx += 1
+        foreground[idx] = lin
+    end
+    idx == length(foreground) || resize!(foreground, idx)
+    return foreground
+end
+
+function _radical_inverse(index::Int, base::Int)
+    inv_base = 1.0 / base
+    factor = inv_base
+    x = index
+    result = 0.0
+    while x > 0
+        digit = x % base
+        result += digit * factor
+        x = div(x, base)
+        factor *= inv_base
+    end
+    return result
+end
+
+function _linear_index_to_subscripts(idx0::Int, dims::NTuple{3, Int})
+    nx, ny, _ = dims
+    i = (idx0 % nx) + 1
+    j = (div(idx0, nx) % ny) + 1
+    k = div(idx0, nx * ny) + 1
+    return i, j, k
+end
+
+"""
+    sample_domain_points(domain, n; method=:deterministic, rng_seed=42)
+
+Sample `n` points from the volume represented by `domain.mask`.
+
+The deterministic method is a systematic quadrature over foreground voxels.
+Every voxel receives either `floor(n / voxel_count)` or
+`ceil(n / voxel_count)` samples, spread across the full mask. Single samples
+use the voxel center. Pairs use a symmetric minimax body-diagonal rule, and
+higher multiplicities use a small Halton sequence inside the voxel. The random
+method preserves the old with-replacement Monte Carlo behavior for explicitly
+labeled stochastic runs.
+"""
+function sample_domain_points(domain::VoxelShellDomain, n::Int; method=:deterministic, rng_seed::Int=42)
+    n >= 0 || error("sample count must be nonnegative")
+    n == 0 && return Matrix{Float64}(undef, 0, 3)
+    foreground = _mask_foreground_indices(domain.mask)
+    m = length(foreground)
+    m > 0 || error("Cannot sample from an empty domain mask")
+    mode = _domain_sampling_method(method)
+    dims = size(domain.mask)
+    pts = Matrix{Float64}(undef, n, 3)
+    if mode == :random
+        rng = MersenneTwister(rng_seed)
+        @inbounds for row in 1:n
+            idx0 = Int(foreground[rand(rng, eachindex(foreground))]) - 1
+            i, j, k = _linear_index_to_subscripts(idx0, dims)
+            pts[row, 1] = domain.origin_cm[1] + (i - rand(rng)) * domain.spacing_cm[1]
+            pts[row, 2] = domain.origin_cm[2] + (j - rand(rng)) * domain.spacing_cm[2]
+            pts[row, 3] = domain.origin_cm[3] + (k - rand(rng)) * domain.spacing_cm[3]
+        end
+    else
+        row = 1
+        @inbounds while row <= n
+            # Systematic allocation works for both under- and over-sampling.
+            # When n > m, each foreground voxel receives either floor(n/m) or
+            # ceil(n/m) samples, distributed across the full mask rather than
+            # concentrating the remainder in a linear-index prefix.
+            pos = min(m, floor(Int, (row - 0.5) * m / n) + 1)
+            last_row = row
+            while last_row < n &&
+                    min(m, floor(Int, (last_row + 0.5) * m / n) + 1) == pos
+                last_row += 1
+            end
+            multiplicity = last_row - row + 1
+            idx0 = Int(foreground[pos]) - 1
+            i, j, k = _linear_index_to_subscripts(idx0, dims)
+            diagonal = mod(idx0, 4)
+            signs = diagonal == 0 ? (1.0, 1.0, 1.0) :
+                diagonal == 1 ? (1.0, 1.0, -1.0) :
+                diagonal == 2 ? (1.0, -1.0, 1.0) :
+                (-1.0, 1.0, 1.0)
+            for current_row in row:last_row
+                occurrence = current_row - row + 1
+                if multiplicity == 1
+                    ox = oy = oz = 0.5
+                elseif multiplicity == 2
+                    signed_offset = occurrence == 1 ? -1.0 / 6.0 : 1.0 / 6.0
+                    ox = 0.5 + signed_offset * signs[1]
+                    oy = 0.5 + signed_offset * signs[2]
+                    oz = 0.5 + signed_offset * signs[3]
+                else
+                    ox = _radical_inverse(occurrence, 2)
+                    oy = _radical_inverse(occurrence, 3)
+                    oz = _radical_inverse(occurrence, 5)
+                end
+                pts[current_row, 1] =
+                    domain.origin_cm[1] + (i - 1 + ox) * domain.spacing_cm[1]
+                pts[current_row, 2] =
+                    domain.origin_cm[2] + (j - 1 + oy) * domain.spacing_cm[2]
+                pts[current_row, 3] =
+                    domain.origin_cm[3] + (k - 1 + oz) * domain.spacing_cm[3]
+            end
+            row = last_row + 1
+        end
+    end
+    return pts
+end
+
 function coverage_target_points_blockwise(domain::VoxelShellDomain; block_size::Int=3)
-    block = max(block_size, 1)
+    block_size > 0 || error("coverage block_size must be positive")
+    block = block_size
     pts = Float64[]
     dims = size(domain.mask)
     for k0 in 1:block:dims[3], j0 in 1:block:dims[2], i0 in 1:block:dims[1]
@@ -368,7 +551,10 @@ end
 
 # ── Main domain builder ──
 
-function build_voxel_shell_domain_floodfill(outer_surface::XCATNurbsSurface, cavity_surfaces::Vector{XCATNurbsSurface}; coordinate_scale::Float64=0.1, voxel_spacing_cm::Float64=0.05, outer_samples::Tuple{Int, Int}=(96, 72), cavity_samples::Tuple{Int, Int}=(56, 40), dilation_radius::Int=1, coarse_seed_cm::Union{Nothing, SVector{3, Float64}}=nothing)
+function build_voxel_shell_domain_floodfill(outer_surface::XCATNurbsSurface, cavity_surfaces::Vector{XCATNurbsSurface}; coordinate_scale::Float64=0.1, voxel_spacing_cm::Float64=0.05, outer_samples::Tuple{Int, Int}=(96, 72), cavity_samples::Tuple{Int, Int}=(56, 40), dilation_radius::Int=1, tube_cavity_max_distance_cm::Float64=Inf, coarse_seed_cm::Union{Nothing, SVector{3, Float64}}=nothing)
+    !isnan(tube_cavity_max_distance_cm) &&
+        (isinf(tube_cavity_max_distance_cm) || tube_cavity_max_distance_cm > 0.0) ||
+        error("tube_cavity_max_distance_cm must be positive or Inf")
     println("[domain] build_voxel_shell_domain_floodfill spacing=$(voxel_spacing_cm) cm")
     flush(stdout)
     outer_points_s, outer_normals_s = _surface_sample_matrices_domain(outer_surface; n_u=outer_samples[1], n_v=outer_samples[2], orient_outward=true, coordinate_scale=coordinate_scale)
@@ -412,7 +598,6 @@ function build_voxel_shell_domain_floodfill(outer_surface::XCATNurbsSurface, cav
     end
     cavity_union = falses(dims...)
     cavity_margin_cm = voxel_spacing_cm
-    tube_max_distance_cm = 2.0  # SDF unreliable beyond this for tubular surfaces
     for idx in eachindex(cavity_surfaces)
         surface = cavity_surfaces[idx]
         bbox = _surface_bbox(cavity_points_s[idx], lo, spacing, dims; pad_voxels=3)
@@ -446,7 +631,8 @@ function build_voxel_shell_domain_floodfill(outer_surface::XCATNurbsSurface, cav
             cavity_sd <= cavity_margin_cm || continue
             # For tubes, reject voxels far from the actual surface samples
             # where the SDF extrapolation is unreliable
-            is_tube && euclid_d > tube_max_distance_cm && continue
+            is_tube && isfinite(tube_cavity_max_distance_cm) &&
+                euclid_d > tube_cavity_max_distance_cm && continue
             allowed[li, lj, lk] = true
         end
         # Fallback seed: for long tubular cavity surfaces (aorta, SVC, IVC, etc.)
