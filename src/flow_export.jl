@@ -605,6 +605,21 @@ function _legal_demand_group_path(domain, origin::SVector{3, Float64},
                                   forbidden_segments=nothing,
                                   collision_clearance_cm::Float64=0.0)
     candidate_radius_cm = 0.5 * collision_clearance_cm
+    if domain !== nothing &&
+            norm(centroid - origin) <= DEGENERATE_SEGMENT_LENGTH_CM &&
+            collision_clearance_cm > 0.0
+        offset_result = _offset_demand_collision_path(
+            origin, SVector{3, Float64}[centroid], domain,
+            forbidden_positions, collision_clearance_cm;
+            forbidden_segments=forbidden_segments,
+            candidate_radius_cm=candidate_radius_cm)
+        if offset_result !== nothing
+            path, offset_cm, endpoint_offset_cm = offset_result
+            demand_endpoint_offset_cm = length(target_indices) == 1 ?
+                endpoint_offset_cm : 0.0
+            return path, true, false, offset_cm, demand_endpoint_offset_cm
+        end
+    end
     centroid_component_compatible = true
     if routing_graph !== nothing && domain !== nothing
         target_component = _demand_graph_component_at_point(
