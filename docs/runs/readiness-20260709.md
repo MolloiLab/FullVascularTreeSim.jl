@@ -1,17 +1,5 @@
 # Scientific Readiness Report - 2026-07-09
 
-## Decision
-
-The simulator is suitable for a bounded real-anatomy validation run after the
-changes in this report. It is not yet authorized by this report for the final
-20M GPU run; the final recommendation depends on the real-NRB preflight and
-semi-heavy validation listed below.
-
-The reference output should be described as a constrained arterial-tree
-hypothesis, not anatomical ground truth. Internal consistency has been made
-fail-closed, but external biological validation data are not present in this
-repository.
-
 ## Forensic Evidence From The Stopped Run
 
 Checkpoint `round_000216.jls` from the disabled July 8 run contained:
@@ -46,7 +34,7 @@ Interior and terminal attachments create a segment split with one existing and
 one new child. Fixed input anatomy is not rewritten merely to satisfy this
 prediction rule.
 
-### Supplied Diameters Were Silently Enlarged
+### Supplied Diameters Were Enlarged
 
 Murray propagation, post-subdivision recompute, streamed recompute, and the
 right-leg restore helper could assign
@@ -247,19 +235,3 @@ and [Zamir](https://pubmed.ncbi.nlm.nih.gov/994521/). The constructive growth
 lineage is related to 3-D CCO methods described by
 [Karch et al.](https://pmc.ncbi.nlm.nih.gov/articles/PMC2232147/), but this
 implementation is not claimed to reproduce a globally optimized CCO tree.
-
-## Required Next Validation
-
-Before a full launch:
-
-1. Run the full Julia and Python suites from a clean remote validation copy.
-2. Run `right_leg_original_style_preflight.jl` against the mounted NRB and
-   confirm capacity, one-component scaffold, disk, and final radius.
-3. Run a bounded real-anatomy validation on an idle GPU with the exact reference
-   settings but a small branch cap.
-4. Require zero invariant failures, zero post-hoc repairs, no fixed-capacity
-   overload, and valid final CSV topology.
-5. Inspect a visualization for gross anatomical routing errors.
-
-Only after those checks should the user decide whether to launch the full
-20M-terminal run.

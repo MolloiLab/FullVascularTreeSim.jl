@@ -950,6 +950,20 @@ end
     @test length(dogleg_path) == 2
     @test VascularTreeSim._demand_path_has_clearance(
         offset_origin, dogleg_path, crossing_obstacle, 0.025)
+
+    coincident_targets = [
+        0.5 1.5 1.5
+        2.5 1.5 1.5
+    ]
+    coincident_chunk = VascularTreeSim._build_demand_conditioned_subdivision_chunk(
+        offset_origin, coincident_targets, 1:2;
+        domain=offset_domain,
+        routing_graph=build_domain_graph(voxel_mask_points(offset_domain), offset_domain; k=26),
+        target_diameter_cm=0.05)
+    @test coincident_chunk.counts[1] == 2
+    @test coincident_chunk.displaced_demand_endpoints == 1
+    @test coincident_chunk.max_demand_endpoint_offset_cm >= 0.05 * (1.0 - 1e-12)
+    @test maximum(length, coincident_chunk.children) <= 2
 end
 
 @testset "Hydraulic growth guards" begin

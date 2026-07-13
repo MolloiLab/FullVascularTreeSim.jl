@@ -9,7 +9,7 @@ It does not document the separate downstream flow or contrast simulator. When a
 file below mentions resistance or hemodynamic export, it is describing the
 formulas that `VascularTreeSim.jl` writes for audits or flow-ready CSVs.
 
-## Files
+## System And Equation References
 
 - [notation-and-units.md](notation-and-units.md): coordinate system, unit
   conversions, segment/path notation, and voxel volume.
@@ -51,22 +51,17 @@ formulas that `VascularTreeSim.jl` writes for audits or flow-ready CSVs.
   what is supplied as input versus what is derived mathematically by the model.
 - [equation-index.md](equation-index.md): short cross-reference list of the
   main equations.
-- [run-analysis-medium-20um-1m-20260706.md](run-analysis-medium-20um-1m-20260706.md):
-  deep post-run analysis of the medium 20um / 1M right-leg run, including why
-  p95 landed at 1.414 mm, why the tree was seed-imbalanced, and what to improve
-  before a serious full run.
-- [stopped-8um-run-diagnosis-20260709.md](stopped-8um-run-diagnosis-20260709.md):
-  forensic diagnosis of the disabled 20um-to-8um run, including the cross-grid
-  target-support error, repeated boundary endpoints, invalid aggregate demand
-  weighting, corrected two-scale p95 equations, and implemented guards.
 - [model-contract-and-acceptance.md](model-contract-and-acceptance.md):
   fail-closed invariants and the acceptance checklist for a serious run.
 - [assumption-register.md](assumption-register.md): classification of supplied
   inputs, derived equations, numerical approximations, empirical hypotheses,
   and unsupported claims.
-- [scientific-readiness-report-20260709.md](scientific-readiness-report-20260709.md):
-  deep audit findings, fixes, validation evidence, and the recommended 8um
-  right-leg model.
+
+## Run Reports
+
+Run-specific analyses, diagnoses, and validation evidence are kept separately
+in [runs/](runs/README.md). They document particular executions and are not part
+of the system equation reference.
 
 ## Source Files Covered
 

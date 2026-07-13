@@ -856,6 +856,10 @@ function _build_demand_conditioned_subdivision_chunk(
             push!(child_nodes, child)
         end
         for child_number in 1:2
+            if length(child_groups[child_number]) == 1 &&
+                    child_endpoint_offsets[child_number] > 0.0
+                continue
+            end
             append_group!(child_nodes[child_number], child_groups[child_number])
         end
     end
