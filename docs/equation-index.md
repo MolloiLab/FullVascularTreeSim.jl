@@ -25,8 +25,8 @@ r_k = \sqrt{\frac{A_k}{\pi}}
 XCAT centerline patch connection:
 
 ```math
-(i^\*,j^\*) =
-\arg\min_{i,j}
+(i^{*},j^{*}) =
+\mathop{\mathrm{arg\,min}}\limits_{i,j}
 \left\lVert
 \mathbf{c}^{(p)}_i-\mathbf{c}^{(q)}_j
 \right\rVert_2
@@ -61,22 +61,22 @@ L_{\mathrm{path}} =
 Connected arterial scaffold root:
 
 ```math
-r = \arg\max_i d_i^{\mathrm{prox}}
+r = \mathop{\mathrm{arg\,max}}\limits_i d_i^{\mathrm{prox}}
 ```
 
 Connected arterial scaffold attachment:
 
 ```math
-(i^\*, e^\*, \mathbf{a}^\*)
+(i^{*}, e^{*}, \mathbf{a}^{*})
 =
-\arg\min_{i\notin S,\ e\in\{1,n_i\},\ \mathbf{a}\in V_S}
+\mathop{\mathrm{arg\,min}}\limits_{i\notin S,\ e\in\{1,n_i\},\ \mathbf{a}\in V_S}
 \left\lVert \mathbf{x}_{i,e} - \mathbf{a} \right\rVert_2
 ```
 
 Connector gap guard:
 
 ```math
-\left\lVert \mathbf{x}_{i^\*,e^\*} - \mathbf{a}^\* \right\rVert_2
+\left\lVert \mathbf{x}_{i^{*},e^{*}} - \mathbf{a}^{*} \right\rVert_2
 \le
 \delta_{\max}
 ```
@@ -162,7 +162,7 @@ Owner:
 ```math
 \mathrm{owner}(\mathbf{x})
 =
-\arg\min_t d_t^{\mathrm{eff}}(\mathbf{x})
+\mathop{\mathrm{arg\,min}}\limits_t d_t^{\mathrm{eff}}(\mathbf{x})
 ```
 
 Frontier condition:
@@ -247,7 +247,7 @@ Bounded route-mask projection:
 ```math
 \Pi_R(\mathbf{p})
 =
-\arg\min_{\mathbf{x}\in\mathcal{C}_R(\mathbf{p})}
+\mathop{\mathrm{arg\,min}}\limits_{\mathbf{x}\in\mathcal{C}_R(\mathbf{p})}
 \lVert \mathbf{x}-\mathbf{p}\rVert_2
 ```
 

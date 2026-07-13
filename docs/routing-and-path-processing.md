@@ -221,7 +221,7 @@ If $\mathcal{C}_R(\mathbf{p})$ is nonempty, the repaired point is:
 ```math
 \Pi_R(\mathbf{p})
 =
-\arg\min_{\mathbf{x}\in\mathcal{C}_R(\mathbf{p})}
+\mathop{\mathrm{arg\,min}}\limits_{\mathbf{x}\in\mathcal{C}_R(\mathbf{p})}
 \lVert \mathbf{x}-\mathbf{p}\rVert_2.
 ```
 

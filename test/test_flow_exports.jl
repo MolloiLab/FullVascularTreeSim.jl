@@ -516,6 +516,21 @@ end
         diamond_workspace, diamond, 1, 4;
         forbidden_nodes=Set([2])) == [1, 3, 4]
 
+    @test VascularTreeSim._distance_segment_segment_cm(
+        SVector(0.0, 0.0, 0.0), SVector(1.0, 0.0, 0.0),
+        SVector(0.5, -1.0, 0.0), SVector(0.5, 1.0, 0.0)) ≈ 0.0 atol=1e-12
+    @test VascularTreeSim._distance_segment_segment_cm(
+        SVector(0.0, 0.0, 0.0), SVector(1.0, 0.0, 0.0),
+        SVector(0.0, 1.0, 0.0), SVector(1.0, 1.0, 0.0)) ≈ 1.0 atol=1e-12
+    collision_segments = [(SVector(0.0, 0.0, 0.0),
+                           SVector(1.0, 0.0, 0.0), 0.05)]
+    @test VascularTreeSim._demand_path_has_clearance(
+        SVector(0.0, 0.0, 0.0), [SVector(0.0, 1.0, 0.0)],
+        collision_segments, 0.05)
+    @test !VascularTreeSim._demand_path_has_clearance(
+        SVector(0.5, -1.0, 0.0), [SVector(0.5, 1.0, 0.0)],
+        collision_segments, 0.05)
+
     voxel_mask = trues(3, 3, 3)
     voxel_domain = VoxelShellDomain(voxel_mask, SVector(0.0, 0.0, 0.0),
         SVector(1.0, 1.0, 1.0), SVector(1.5, 1.5, 1.5),
@@ -921,6 +936,20 @@ end
         for (point_a, point_b) in zip(
             vcat(SVector{3, Float64}[offset_origin], shifted_path[1:end-1]),
             shifted_path))
+
+    crossing_path = [SVector(2.5, 1.5, 1.5)]
+    crossing_obstacle = [(SVector(1.5, 0.5, 1.5),
+                          SVector(1.5, 2.5, 1.5), 0.025)]
+    dogleg_result = VascularTreeSim._offset_demand_collision_path(
+        offset_origin, crossing_path, offset_domain,
+        Set{SVector{3, Float64}}(), 0.05;
+        forbidden_segments=crossing_obstacle,
+        candidate_radius_cm=0.025)
+    @test dogleg_result !== nothing
+    dogleg_path = first(dogleg_result)
+    @test length(dogleg_path) == 2
+    @test VascularTreeSim._demand_path_has_clearance(
+        offset_origin, dogleg_path, crossing_obstacle, 0.025)
 end
 
 @testset "Hydraulic growth guards" begin

@@ -217,7 +217,7 @@ d_\mathrm{eff}(x, T_i) = \frac{d(x, T_i)}{w_i}.
 The owner is:
 
 ```math
-\arg\min_i d_\mathrm{eff}(x, T_i).
+\mathop{\mathrm{arg\,min}}\limits_i d_\mathrm{eff}(x, T_i).
 ```
 
 A larger weight lets a seed claim farther tissue. In three dimensions, this is

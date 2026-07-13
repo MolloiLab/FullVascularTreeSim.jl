@@ -13,8 +13,8 @@ completed. The checkpoints are diagnostic data only.
 
 ## Primary Failure: Target Support Did Not Match Route Support
 
-Let the tissue demand support be \(\Omega_T\) and the legal routing support be
-\(\Omega_R\). A necessary condition for this growth method is
+Let the tissue demand support be $`\Omega_T`$ and the legal routing support be
+$`\Omega_R`$. A necessary condition for this growth method is
 
 ```math
 \Omega_T \subseteq \Omega_R.
@@ -28,14 +28,14 @@ different origins, extents, and dimensions.
 Reconstructing the deterministic quadrature from the stopped run showed:
 
 - sampled muscle targets: 397,338;
-- sampled muscle targets outside \(\Omega_R\): 25,235;
+- sampled muscle targets outside $`\Omega_R`$: 25,235;
 - illegal fraction of the muscle sample: 6.351%;
 - illegal fraction of all 2,000,000 targets: 1.262%.
 
 The frontier policy selects points with the largest current distance:
 
 ```math
-i^* \in \arg\max_{i} d_i.
+i^* \in \mathop{\mathrm{arg\,max}}\limits_{i} d_i.
 ```
 
 An unreachable point remains far after a branch ends at its nearest legal
@@ -60,7 +60,7 @@ w_{\mathrm{skin}}+w_{\mathrm{fat}}+w_{\mathrm{envelope}}
 +w_{\mathrm{other}}.
 ```
 
-This is not a mixture law. If constituent volumes \(V_j\) were available, a
+This is not a mixture law. If constituent volumes $`V_j`$ were available, a
 valid aggregate density would be the volume-weighted mean
 
 ```math
@@ -81,10 +81,10 @@ The run metadata recorded
 `VTS_MAX_STALL_ROUNDS=0`.
 
 Zero disables stall termination. In addition, the old rule reset after any
-p95 decrease larger than \(10^{-6}\) cm. Rare quantile changes could therefore
+p95 decrease larger than $`10^{-6}`$ cm. Rare quantile changes could therefore
 keep a nearly stationary run alive.
 
-The replacement rule holds a reference p95, \(p_{95}^{(r)}\), and requires a
+The replacement rule holds a reference p95, $`p_{95}^{(r)}`$, and requires a
 cumulative decrease
 
 ```math
@@ -98,14 +98,14 @@ p_{95}^{(r)}-p_{95}^{(k)}
 \right).
 ```
 
-For serious runs the launcher uses \(\eta=0.01\), a 25-round warmup, and a
+For serious runs the launcher uses $`\eta=0.01`$, a 25-round warmup, and a
 25-round stall window. Tiny changes no longer reset the reference. The progress
 CSV records the current reference, observed improvement, and required
 improvement after the counter is updated.
 
 ## Two Coverage Scales
 
-For volume \(V\) and terminal count \(N\), the equal-volume radius is
+For volume $`V`$ and terminal count $`N`$, the equal-volume radius is
 
 ```math
 r(N)=\left(\frac{3V}{4\pi N}\right)^{1/3}.

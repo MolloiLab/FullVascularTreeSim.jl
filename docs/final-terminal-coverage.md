@@ -5,7 +5,7 @@ terminal coverage in the right-leg 8um workflow.
 
 ## Equal-Volume Radius
 
-For a target tissue volume \(V\) and a terminal count \(N\), the model's
+For a target tissue volume $`V`$ and a terminal count $`N`$, the model's
 auto supply radius is
 
 ```math
@@ -20,7 +20,7 @@ For the full right-leg target volume used in the 8um run,
 V \approx 12909.839\ \mathrm{cm}^3.
 ```
 
-For \(N=20{,}000{,}000\) final terminals,
+For $`N=20{,}000{,}000`$ final terminals,
 
 ```math
 r_{\mathrm{supply}}
@@ -30,7 +30,7 @@ r_{\mathrm{supply}}
 0.536\ \mathrm{mm}.
 ```
 
-Using the routed 200um scaffold count \(N=1221\) gives
+Using the routed 200um scaffold count $`N=1221`$ gives
 
 ```math
 r_{\mathrm{supply}}
@@ -72,7 +72,7 @@ The simulator can run in two materially different modes:
 - Explicit final-scale growth: `VTS_EXPLICIT_TERMINAL_UM` equals
   `VTS_TERMINAL_UM`. A 20M 8um run routes and optimizes 20M terminal-scale
   target samples. This is the mathematically direct way to target the
-  \(0.536\ \mathrm{mm}\) supply radius, but it is expected to be much slower.
+  $`0.536\ \mathrm{mm}`$ supply radius, but it is expected to be much slower.
 - Scaffold plus local subdivision: `VTS_EXPLICIT_TERMINAL_UM` is larger than
   `VTS_TERMINAL_UM`. This can create
   tens of millions of 8um CSV rows quickly, but those rows are local Murray
@@ -97,7 +97,7 @@ N_{\mathrm{routed}}
 f_{\mathrm{subdivision}},
 ```
 
-not only \(N_{\mathrm{routed}}\). The routed-growth radius is then derived by
+not only $`N_{\mathrm{routed}}`$. The routed-growth radius is then derived by
 volume conservation:
 
 ```math
@@ -115,7 +115,7 @@ physical terminal count.
 
 The physical supply-radius count and the numerical growth quadrature count are
 now separable. `VTS_COVERAGE_SAMPLE_COUNT` may be used to choose fewer target
-samples for branch placement while keeping \(N_{\mathrm{final}}\) in the
+samples for branch placement while keeping $`N_{\mathrm{final}}`$ in the
 equal-volume radius equation. Any such run must be judged by the independent
 final exported-geometry audit, because fewer growth samples are a numerical
 approximation, not a change in the 8um terminal-count claim.

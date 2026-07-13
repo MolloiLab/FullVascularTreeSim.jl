@@ -29,7 +29,7 @@ X=\{\mathbf x_i\}_{i=1}^{N_f}.
 Each demand point is assigned by an exact Euclidean Voronoi rule:
 
 ```math
-a(i)=\arg\min_{j}
+a(i)=\mathop{\mathrm{arg\,min}}\limits_{j}
 \lVert \mathbf x_i-\mathbf t_j\rVert_2.
 ```
 
@@ -55,7 +55,7 @@ may receive more leaves and smaller territories fewer leaves.
 For a group $S$, choose the coordinate with greatest range:
 
 ```math
-k^*=\arg\max_{k\in\{x,y,z\}}
+k^*=\mathop{\mathrm{arg\,max}}\limits_{k\in\{x,y,z\}}
 \left(\max_{i\in S}x_{i,k}-\min_{i\in S}x_{i,k}\right).
 ```
 
@@ -71,7 +71,7 @@ For the selected partition, this centroid is the unique least-squares
 minimizer:
 
 ```math
-\mathbf c_C=\arg\min_{\mathbf y}
+\mathbf c_C=\mathop{\mathrm{arg\,min}}\limits_{\mathbf y}
 \sum_{i\in C}\lVert\mathbf x_i-\mathbf y\rVert_2^2.
 ```
 
@@ -210,8 +210,8 @@ For fast scaffold-plus-subdivision runs, `VTS_SUBDIVISION_LD_RATIO` may also be
 set to `auto_equal_volume`. This does not fit the parameter to a run result.
 It derives the L/D ratio from the same equal-volume radius used for coverage.
 
-Let \(r_f\) be the final-terminal supply radius and let
-\(f_{\mathrm{sub}}\) be the number of final leaves produced by one routed
+Let $`r_f`$ be the final-terminal supply radius and let
+$`f_{\mathrm{sub}}`$ be the number of final leaves produced by one routed
 terminal. The equivalent spherical territory radius represented by one routed
 terminal is:
 
@@ -229,7 +229,7 @@ L_{\mathrm{chain}}
 d_t 2^{k/\gamma}.
 ```
 
-The equal-volume-reach choice sets \(L_{\mathrm{chain}}=r_p\), giving:
+The equal-volume-reach choice sets $`L_{\mathrm{chain}}=r_p`$, giving:
 
 ```math
 \rho_{LD}
@@ -323,7 +323,7 @@ it searches up to `clip_orientation_attempts` bifurcation-plane rotations and
 selects lexicographically:
 
 ```math
-\arg\max_a
+\mathop{\mathrm{arg\,max}}\limits_a
 \left(
 \min(\ell_{1,a},\ell_{2,a}),
 \ell_{1,a}+\ell_{2,a}

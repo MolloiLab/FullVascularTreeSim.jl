@@ -28,7 +28,7 @@ A target is assigned to the tree with minimum effective distance:
 ```math
 \mathrm{owner}(\mathbf{x})
 =
-\arg\min_t d^{\mathrm{eff}}_t(\mathbf{x})
+\mathop{\mathrm{arg\,min}}\limits_t d^{\mathrm{eff}}_t(\mathbf{x})
 ```
 
 When all weights are one, this is ordinary geometric Voronoi ownership:
@@ -36,7 +36,7 @@ When all weights are one, this is ordinary geometric Voronoi ownership:
 ```math
 \mathrm{owner}(\mathbf{x})
 =
-\arg\min_t d_t(\mathbf{x})
+\mathop{\mathrm{arg\,min}}\limits_t d_t(\mathbf{x})
 ```
 
 Why this equation is used: it allows supplied seed-vessel capacity or root
@@ -87,7 +87,7 @@ reachable tree with smallest effective distance:
 ```math
 \mathrm{owner}(\mathbf{x})
 =
-\arg\min_{t:\ C(\mathbf{x})\in\mathcal{C}_t}
+\mathop{\mathrm{arg\,min}}\limits_{t:\ C(\mathbf{x})\in\mathcal{C}_t}
 \frac{d_t(\mathbf{x})}{w_t}
 ```
 
@@ -243,7 +243,7 @@ These statistics are computed globally and per tree.
 ## Stall Stopping
 
 The stall rule uses a fixed reference p95 rather than resetting on every tiny
-one-round decrease. From reference round \(r\) to current round \(k\), observed
+one-round decrease. From reference round $`r`$ to current round $`k`$, observed
 cumulative progress is:
 
 ```math
@@ -261,9 +261,9 @@ The required progress is:
 \right),
 ```
 
-where \(\Delta_{\min}\) is `stall_min_improvement_cm` and \(\eta\) is
+where $`\Delta_{\min}`$ is `stall_min_improvement_cm` and $`\eta`$ is
 `stall_min_gap_reduction_fraction`. The reference and counter reset only when
-\(\Delta p_{95}\ge\Delta_{\mathrm{required}}\). Otherwise the counter
+$`\Delta p_{95}\ge\Delta_{\mathrm{required}}`$. Otherwise the counter
 increments. Once it reaches `max_stall_rounds` after `stall_warmup_rounds`, the
 tree is marked saturated.
 

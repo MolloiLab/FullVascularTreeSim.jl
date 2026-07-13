@@ -447,14 +447,20 @@ function _demand_path_has_clearance(origin::SVector{3, Float64},
             clearance_cm = candidate_radius_cm + other_radius_cm
             candidate_a, candidate_b = previous, point
             existing_a, existing_b = other_a, other_b
-            shares_junction = norm(candidate_a - origin) <= DEGENERATE_SEGMENT_LENGTH_CM &&
-                (norm(existing_a - origin) <= DEGENERATE_SEGMENT_LENGTH_CM ||
-                 norm(existing_b - origin) <= DEGENERATE_SEGMENT_LENGTH_CM)
-            if shares_junction
+            junction = nothing
+            for candidate_endpoint in (candidate_a, candidate_b),
+                    existing_endpoint in (existing_a, existing_b)
+                if norm(candidate_endpoint - existing_endpoint) <=
+                        DEGENERATE_SEGMENT_LENGTH_CM
+                    junction = 0.5 * (candidate_endpoint + existing_endpoint)
+                    break
+                end
+            end
+            if junction !== nothing
                 candidate_a, candidate_b, candidate_inside = _trim_segment_from_junction(
-                    candidate_a, candidate_b, origin, clearance_cm)
+                    candidate_a, candidate_b, junction, clearance_cm)
                 existing_a, existing_b, existing_inside = _trim_segment_from_junction(
-                    existing_a, existing_b, origin, clearance_cm)
+                    existing_a, existing_b, junction, clearance_cm)
                 (candidate_inside || existing_inside) && continue
             end
             _demand_segment_aabbs_may_collide(
@@ -682,6 +688,7 @@ function _build_demand_conditioned_subdivision_chunk(
     creation_diameter = Float64[0.0]
     position_nodes = Dict{SVector{3, Float64}, Int}(origin => 1)
     forbidden_graph_nodes = Set{Int}()
+    collision_segments = Tuple{SVector{3, Float64}, SVector{3, Float64}, Float64}[]
     if routing_graph !== nothing && domain !== nothing
         root_graph_index = _exact_demand_graph_index(routing_graph, domain, origin)
         root_graph_index > 0 && push!(forbidden_graph_nodes, root_graph_index)
@@ -692,12 +699,13 @@ function _build_demand_conditioned_subdivision_chunk(
     displaced_demand_endpoints = Ref(0)
     max_collision_offset_cm = Ref(0.0)
     max_demand_endpoint_offset_cm = Ref(0.0)
-    collision_clearance_cm = target_diameter_cm *
-        length(target_indices)^(1.0 / gamma)
     workspace_ref = routing_workspace_ref === nothing ? Ref{Any}(nothing) :
         routing_workspace_ref
 
-    function append_path!(node::Int, path::Vector{SVector{3, Float64}})
+    demand_diameter_cm(count::Int) = target_diameter_cm * count^(1.0 / gamma)
+
+    function append_path!(node::Int, path::Vector{SVector{3, Float64}},
+                          diameter_cm::Float64)
         current = node
         for point in path
             norm(point - positions[current]) <= DEGENERATE_SEGMENT_LENGTH_CM && continue
@@ -710,8 +718,10 @@ function _build_demand_conditioned_subdivision_chunk(
             child = length(positions)
             push!(parent, current)
             push!(children, Int[])
-            push!(creation_diameter, 0.0)
+            push!(creation_diameter, diameter_cm)
             push!(children[current], child)
+            push!(collision_segments,
+                (positions[current], point, 0.5 * diameter_cm))
             position_nodes[point] = child
             if routing_graph !== nothing && domain !== nothing
                 graph_index = _exact_demand_graph_index(routing_graph, domain, point)
@@ -734,7 +744,8 @@ function _build_demand_conditioned_subdivision_chunk(
                 routing_workspace_ref=workspace_ref,
                 forbidden_positions=position_nodes,
                 forbidden_graph_nodes=forbidden_graph_nodes,
-                collision_clearance_cm=collision_clearance_cm)
+                forbidden_segments=collision_segments,
+                collision_clearance_cm=target_diameter_cm)
             used_fallback && (legal_target_fallbacks[] += 1)
             used_graph && (graph_routed_groups[] += 1)
             offset_cm > 0.0 && (collision_offset_routes[] += 1)
@@ -742,7 +753,7 @@ function _build_demand_conditioned_subdivision_chunk(
             max_collision_offset_cm[] = max(max_collision_offset_cm[], offset_cm)
             max_demand_endpoint_offset_cm[] =
                 max(max_demand_endpoint_offset_cm[], endpoint_offset_cm)
-            append_path!(node, path)
+            append_path!(node, path, target_diameter_cm)
             return
         end
 
@@ -759,10 +770,13 @@ function _build_demand_conditioned_subdivision_chunk(
         child_graph_routes = Bool[]
         child_collision_offsets = Float64[]
         child_endpoint_offsets = Float64[]
+        child_diameters_cm = Float64[]
         planning_forbidden_positions = Set{SVector{3, Float64}}(keys(position_nodes))
         planning_forbidden_graph_nodes = copy(forbidden_graph_nodes)
+        planning_collision_segments = copy(collision_segments)
         for (child_number, child_indices) in enumerate(child_groups)
             centroid = _demand_group_position(target_points_cm, child_indices)
+            child_diameter_cm = demand_diameter_cm(length(child_indices))
             path, used_fallback, used_graph, offset_cm, endpoint_offset_cm =
                 _legal_demand_group_path(
                 domain, positions[node], target_points_cm, child_indices, centroid;
@@ -770,13 +784,16 @@ function _build_demand_conditioned_subdivision_chunk(
                 routing_workspace_ref=workspace_ref,
                 forbidden_positions=planning_forbidden_positions,
                 forbidden_graph_nodes=planning_forbidden_graph_nodes,
-                collision_clearance_cm=collision_clearance_cm)
+                forbidden_segments=planning_collision_segments,
+                collision_clearance_cm=child_diameter_cm)
             isempty(path) && error("Demand-conditioned child path is empty")
             push!(child_paths, path)
             push!(child_fallbacks, used_fallback)
             push!(child_graph_routes, used_graph)
             push!(child_collision_offsets, offset_cm)
             push!(child_endpoint_offsets, endpoint_offset_cm)
+            push!(child_diameters_cm, child_diameter_cm)
+            previous_point = positions[node]
             for (path_index, point) in enumerate(path)
                 graph_index = routing_graph === nothing || domain === nothing ? 0 :
                     _exact_demand_graph_index(routing_graph, domain, point)
@@ -785,7 +802,10 @@ function _build_demand_conditioned_subdivision_chunk(
                 if !shared_graph_source
                     push!(planning_forbidden_positions, point)
                     graph_index > 0 && push!(planning_forbidden_graph_nodes, graph_index)
+                    push!(planning_collision_segments,
+                        (previous_point, point, 0.5 * child_diameter_cm))
                 end
+                previous_point = point
             end
         end
 
@@ -799,7 +819,8 @@ function _build_demand_conditioned_subdivision_chunk(
             common_prefix > 0 &&
             error("Demand-conditioned child graph routes do not form two nondegenerate branches")
         branch_node = common_prefix == 0 ? node :
-            append_path!(node, child_paths[1][1:common_prefix])
+            append_path!(node, child_paths[1][1:common_prefix],
+                demand_diameter_cm(length(indices)))
         child_nodes = Int[]
         for child_number in 1:2
             path = child_paths[child_number][(common_prefix + 1):end]
@@ -814,7 +835,7 @@ function _build_demand_conditioned_subdivision_chunk(
                 child_collision_offsets[child_number])
             max_demand_endpoint_offset_cm[] = max(max_demand_endpoint_offset_cm[],
                 child_endpoint_offsets[child_number])
-            child = append_path!(branch_node, path)
+            child = append_path!(branch_node, path, child_diameters_cm[child_number])
             child == branch_node &&
                 error("Demand-conditioned child route is degenerate")
             push!(child_nodes, child)

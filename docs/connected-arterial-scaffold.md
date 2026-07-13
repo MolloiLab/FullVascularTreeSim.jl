@@ -18,7 +18,7 @@ P_i = \{\mathbf{x}_{i,1}, \mathbf{x}_{i,2}, \ldots, \mathbf{x}_{i,n_i}\},
 \mathbf{x}_{i,k}\in\mathbb{R}^3 .
 ```
 
-Each sampled point has a supplied XCAT diameter \(d_{i,k}\). The proximal
+Each sampled point has a supplied XCAT diameter $`d_{i,k}`$. The proximal
 capacity diameter for a path is
 
 ```math
@@ -30,7 +30,7 @@ d_i^{\mathrm{prox}}
 The scaffold root path is chosen deterministically as
 
 ```math
-r = \arg\max_i d_i^{\mathrm{prox}} .
+r = \mathop{\mathrm{arg\,max}}\limits_i d_i^{\mathrm{prox}} .
 ```
 
 This follows the same diameter-capacity convention used by the growth-cap
@@ -39,33 +39,33 @@ arterial tree.
 
 ## Attachment Rule
 
-Let \(S\) be the set of paths already inserted into the scaffold and let
-\(E_S\) be its piecewise-linear segments. At each step the next path is chosen
+Let $`S`$ be the set of paths already inserted into the scaffold and let
+$`E_S`$ be its piecewise-linear segments. At each step the next path is chosen
 by the nearest endpoint-to-continuous-scaffold distance:
 
 ```math
-(i^\*, e^\*, s^\*, \mathbf{a}^\*)
+(i^{*}, e^{*}, s^{*}, \mathbf{a}^{*})
 =
-\arg\min_{i\notin S,\ e\in\{1,n_i\},\ s\in E_S,\ \mathbf{a}\in s}
+\mathop{\mathrm{arg\,min}}\limits_{i\notin S,\ e\in\{1,n_i\},\ s\in E_S,\ \mathbf{a}\in s}
 \left\lVert \mathbf{x}_{i,e} - \mathbf{a} \right\rVert_2 .
 ```
 
-If \(e^\*=n_i\), the path is reversed before insertion so the attached endpoint
+If $`e^{*}=n_i`$, the path is reversed before insertion so the attached endpoint
 comes first. The connector segment is then
 
 ```math
-C_{i^\*}
+C_{i^{*}}
 =
-\left(\mathbf{a}^\*,\mathbf{x}_{i^\*,e^\*}\right).
+\left(\mathbf{a}^{*},\mathbf{x}_{i^{*},e^{*}}\right).
 ```
 
 The connector diameter is the supplied XCAT endpoint diameter:
 
 ```math
-d(C_{i^\*}) = d_{i^\*,e^\*}.
+d(C_{i^{*}}) = d_{i^{*},e^{*}}.
 ```
 
-If \(\mathbf{a}^\*\) lies in a segment interior, that supplied segment is split
+If $`\mathbf{a}^{*}`$ lies in a segment interior, that supplied segment is split
 at the projection. Both pieces retain the supplied label and diameter. This
 makes the construction a Prim-style minimum-distance spanning scaffold over
 the continuous piecewise-linear centerlines rather than over sampling vertices.
@@ -77,7 +77,7 @@ The code does not silently join arbitrary distant vessels. Every inferred
 connector must satisfy
 
 ```math
-\left\lVert \mathbf{x}_{i^\*,e^\*} - \mathbf{a}^\* \right\rVert_2
+\left\lVert \mathbf{x}_{i^{*},e^{*}} - \mathbf{a}^{*} \right\rVert_2
 \le
 \delta_{\max}.
 ```

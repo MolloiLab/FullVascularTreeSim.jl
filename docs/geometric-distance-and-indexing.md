@@ -125,7 +125,7 @@ nearest endpoint:
 ```math
 v_{\mathrm{anchor}}
 =
-\arg\min_{v\in\{v_{\mathrm{start}},v_{\mathrm{end}}\}}
+\mathop{\mathrm{arg\,min}}\limits_{v\in\{v_{\mathrm{start}},v_{\mathrm{end}}\}}
 \left\lVert \mathbf{p}-\mathbf{x}_v \right\rVert_2
 ```
 

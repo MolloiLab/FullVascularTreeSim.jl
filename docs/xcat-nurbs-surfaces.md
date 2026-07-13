@@ -326,8 +326,8 @@ When multiple XCAT tube patches form one named fixed-vessel tree, the child
 patch is attached to the sampled parent centerline at the nearest sampled pair:
 
 ```math
-(i^\*,j^\*) =
-\arg\min_{i,j}
+(i^{*},j^{*}) =
+\mathop{\mathrm{arg\,min}}\limits_{i,j}
 \left\lVert
 \mathbf{c}^{(p)}_i-\mathbf{c}^{(q)}_j
 \right\rVert_2.
@@ -338,7 +338,7 @@ The initial connection gap is:
 ```math
 g =
 \left\lVert
-\mathbf{c}^{(p)}_{i^\*}-\mathbf{c}^{(q)}_{j^\*}
+\mathbf{c}^{(p)}_{i^{*}}-\mathbf{c}^{(q)}_{j^{*}}
 \right\rVert_2.
 ```
 
@@ -349,7 +349,7 @@ tie condition. Define the remaining parent tail length:
 
 ```math
 L_{\mathrm{tail}} =
-\sum_{i=i^\*}^{n_p-1}
+\sum_{i=i^{*}}^{n_p-1}
 \left\lVert
 \mathbf{c}^{(p)}_{i+1}-\mathbf{c}^{(p)}_i
 \right\rVert_2,

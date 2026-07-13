@@ -124,7 +124,7 @@ d_t(\mathbf{x})
 ```math
 \mathrm{owner}(\mathbf{x})
 =
-\arg\min_t \frac{d_t(\mathbf{x})}{w_t}
+\mathop{\mathrm{arg\,min}}\limits_t \frac{d_t(\mathbf{x})}{w_t}
 ```
 
 ### Frontier Eligibility
