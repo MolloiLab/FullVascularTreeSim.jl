@@ -281,6 +281,210 @@ function _demand_group_position(target_points_cm::Matrix{Float64},
     return position / length(target_indices)
 end
 
+function _split_demand_group(target_points_cm::Matrix{Float64},
+                             target_indices)
+    length(target_indices) >= 2 ||
+        error("Demand-conditioned split requires at least two targets")
+    indices = Int[target for target in target_indices]
+    ranges = ntuple(axis -> begin
+        values = (target_points_cm[target, axis] for target in indices)
+        maximum(values) - minimum(target_points_cm[target, axis] for target in indices)
+    end, 3)
+    split_axis = argmax(SVector(ranges))
+    sort!(indices; by=target -> (target_points_cm[target, split_axis], target))
+    middle = length(indices) ÷ 2
+    iseven(length(indices)) &&
+        return copy(indices[1:middle]), copy(indices[(middle + 1):end])
+
+    function partition_sse(first_group, second_group)
+        score = 0.0
+        for group in (first_group, second_group)
+            centroid = _demand_group_position(target_points_cm, group)
+            for target in group
+                score += sum(abs2,
+                    _demand_target_point(target_points_cm, target) - centroid)
+            end
+        end
+        return score
+    end
+
+    lower_small = copy(indices[1:middle])
+    upper_large = copy(indices[(middle + 1):end])
+    lower_large = copy(indices[1:(middle + 1)])
+    upper_small = copy(indices[(middle + 2):end])
+    small_first_score = partition_sse(lower_small, upper_large)
+    large_first_score = partition_sse(lower_large, upper_small)
+    score_tolerance = 64.0 * eps(Float64) *
+        max(abs(small_first_score), abs(large_first_score), 1.0)
+    return large_first_score < small_first_score - score_tolerance ?
+        (lower_large, upper_small) : (lower_small, upper_large)
+end
+
+function _weighted_demand_junction(
+        points::NTuple{3, SVector{3, Float64}},
+        weights::NTuple{3, Float64})
+    all(isfinite, weights) && all(>(0.0), weights) ||
+        error("Demand-junction weights must be finite and positive")
+    scale_cm = maximum(norm(points[first] - points[second])
+        for first in 1:2 for second in (first + 1):3)
+    scale_cm <= DEGENERATE_SEGMENT_LENGTH_CM && return points[1]
+    tolerance_cm = max(1.0e-12, 1.0e-8 * scale_cm)
+
+    # A weighted Fermat-Weber minimizer may coincide with an anchor. The
+    # subgradient condition detects that case exactly before Weiszfeld updates.
+    for anchor in 1:3
+        coincident_weight = 0.0
+        residual = SVector(0.0, 0.0, 0.0)
+        for other in 1:3
+            displacement = points[other] - points[anchor]
+            distance_cm = norm(displacement)
+            if distance_cm <= tolerance_cm
+                coincident_weight += weights[other]
+            else
+                residual += weights[other] * displacement / distance_cm
+            end
+        end
+        norm(residual) <= coincident_weight * (1.0 + 1.0e-12) &&
+            return points[anchor]
+    end
+
+    total_weight = sum(weights)
+    position = sum(weights[index] * points[index] for index in 1:3) / total_weight
+    for _ in 1:64
+        near_anchor = findfirst(index ->
+            norm(position - points[index]) <= tolerance_cm, 1:3)
+        next_position = if near_anchor === nothing
+            denominator = 0.0
+            numerator = SVector(0.0, 0.0, 0.0)
+            for index in 1:3
+                inverse_distance_weight = weights[index] /
+                    norm(position - points[index])
+                denominator += inverse_distance_weight
+                numerator += inverse_distance_weight * points[index]
+            end
+            numerator / denominator
+        else
+            anchor_point = points[near_anchor]
+            coincident_weight = 0.0
+            residual = SVector(0.0, 0.0, 0.0)
+            denominator = 0.0
+            numerator = SVector(0.0, 0.0, 0.0)
+            for index in 1:3
+                displacement = points[index] - anchor_point
+                distance_cm = norm(displacement)
+                if distance_cm <= tolerance_cm
+                    coincident_weight += weights[index]
+                else
+                    residual += weights[index] * displacement / distance_cm
+                    inverse_distance_weight = weights[index] / distance_cm
+                    denominator += inverse_distance_weight
+                    numerator += inverse_distance_weight * points[index]
+                end
+            end
+            residual_norm = norm(residual)
+            residual_norm <= coincident_weight * (1.0 + 1.0e-12) &&
+                return anchor_point
+            unmodified = numerator / denominator
+            beta = min(1.0, coincident_weight / residual_norm)
+            beta * anchor_point + (1.0 - beta) * unmodified
+        end
+        norm(next_position - position) <= tolerance_cm &&
+            return next_position
+        position = next_position
+    end
+    return position
+end
+
+function _demand_group_junction_solution(
+        upstream::SVector{3, Float64},
+        target_points_cm::Matrix{Float64},
+        target_indices,
+        demand_diameter_cm)
+    length(target_indices) >= 2 ||
+        return (
+            position=_demand_target_point(target_points_cm, first(target_indices)),
+            used_weighted_junction=false,
+            used_minimum_spacing=false,
+        )
+    first_group, second_group =
+        _split_demand_group(target_points_cm, target_indices)
+    first_position = _demand_group_position(target_points_cm, first_group)
+    second_position = _demand_group_position(target_points_cm, second_group)
+    parent_diameter_cm = demand_diameter_cm(length(target_indices))
+    first_diameter_cm = demand_diameter_cm(length(first_group))
+    second_diameter_cm = demand_diameter_cm(length(second_group))
+    centroid = _demand_group_position(
+        target_points_cm, Int[target for target in target_indices])
+    parent_segment = Tuple{SVector{3, Float64}, SVector{3, Float64}, Float64}[
+        (upstream, centroid, 0.5 * parent_diameter_cm),
+    ]
+    first_segment = Tuple{SVector{3, Float64}, SVector{3, Float64}, Float64}[
+        (centroid, first_position, 0.5 * first_diameter_cm),
+    ]
+    centroid_is_resolved =
+        norm(centroid - upstream) >= parent_diameter_cm * (1.0 - 1.0e-9) &&
+        norm(first_position - centroid) > DEGENERATE_SEGMENT_LENGTH_CM &&
+        norm(second_position - centroid) > DEGENERATE_SEGMENT_LENGTH_CM &&
+        _demand_path_has_clearance(
+            centroid, SVector{3, Float64}[first_position], parent_segment,
+            0.5 * first_diameter_cm) &&
+        _demand_path_has_clearance(
+            centroid, SVector{3, Float64}[second_position], parent_segment,
+            0.5 * second_diameter_cm) &&
+        _demand_path_has_clearance(
+            centroid, SVector{3, Float64}[second_position], first_segment,
+            0.5 * second_diameter_cm)
+    centroid_is_resolved && return (
+        position=centroid,
+        used_weighted_junction=false,
+        used_minimum_spacing=false,
+    )
+
+    junction = _weighted_demand_junction(
+        (upstream, first_position, second_position),
+        (parent_diameter_cm^2, first_diameter_cm^2, second_diameter_cm^2))
+    junction_distance_cm = norm(junction - upstream)
+    junction_distance_cm >= parent_diameter_cm * (1.0 - 1.0e-9) &&
+        return (
+            position=junction,
+            used_weighted_junction=true,
+            used_minimum_spacing=false,
+        )
+
+    # The unconstrained minimum can collapse onto the upstream bifurcation.
+    # Keeping successive binary junction centers one local diameter apart avoids
+    # a hidden trifurcation and separates their finite-radius fusion regions.
+    direction = junction_distance_cm > DEGENERATE_SEGMENT_LENGTH_CM ?
+        (junction - upstream) / junction_distance_cm :
+        SVector(0.0, 0.0, 0.0)
+    if norm(direction) <= DEGENERATE_SEGMENT_LENGTH_CM
+        for (position, diameter_cm) in
+                ((first_position, first_diameter_cm),
+                 (second_position, second_diameter_cm))
+            displacement = position - upstream
+            distance_cm = norm(displacement)
+            distance_cm <= DEGENERATE_SEGMENT_LENGTH_CM && continue
+            direction += diameter_cm^2 * displacement / distance_cm
+        end
+        if norm(direction) <= DEGENERATE_SEGMENT_LENGTH_CM
+            centroid_direction = centroid - upstream
+            direction = norm(centroid_direction) > DEGENERATE_SEGMENT_LENGTH_CM ?
+                centroid_direction : first_position - second_position
+        end
+        norm(direction) > DEGENERATE_SEGMENT_LENGTH_CM ||
+            error("Demand-conditioned junction has no nondegenerate direction")
+        direction /= norm(direction)
+    end
+    return (
+        position=upstream + parent_diameter_cm * direction,
+        used_weighted_junction=true,
+        used_minimum_spacing=true,
+    )
+end
+
+_demand_group_junction_position(args...) =
+    _demand_group_junction_solution(args...).position
+
 _demand_target_point(target_points_cm::Matrix{Float64}, target::Int) =
     SVector(target_points_cm[target, 1],
             target_points_cm[target, 2],
@@ -538,7 +742,8 @@ function _offset_demand_collision_path(
         forbidden_positions,
         clearance_cm::Float64;
         forbidden_segments=nothing,
-        candidate_radius_cm::Float64=0.5 * clearance_cm)
+        candidate_radius_cm::Float64=0.5 * clearance_cm,
+        diagnostics_ref=nothing)
     isempty(base_path) && return nothing
     clearance_cm > 0.0 || return nothing
     existing = forbidden_positions === nothing ? SVector{3, Float64}[] :
@@ -555,6 +760,11 @@ function _offset_demand_collision_path(
     radii = radial_samples == 1 ? [clearance_cm] :
         collect(range(clearance_cm, max_offset_cm; length=radial_samples))
     offset_directions = _demand_offset_directions(direction)
+    rejected_degenerate = 0
+    rejected_domain = 0
+    rejected_segment_clearance = 0
+    rejected_point_clearance = 0
+    rejected_point_segment_clearance = 0
 
     for radius_cm in radii, offset_direction in offset_directions
         offset = radius_cm * offset_direction
@@ -572,24 +782,55 @@ function _offset_demand_collision_path(
         end
         full_path = SVector{3, Float64}[origin]
         append!(full_path, candidate)
-        all(norm(full_path[index] - full_path[index - 1]) >
-                DEGENERATE_SEGMENT_LENGTH_CM for index in 2:length(full_path)) ||
+        if !all(norm(full_path[index] - full_path[index - 1]) >
+                DEGENERATE_SEGMENT_LENGTH_CM for index in 2:length(full_path))
+            rejected_degenerate += 1
             continue
-        all(_segment_stays_in_domain(domain, full_path[index - 1], full_path[index])
-            for index in 2:length(full_path)) || continue
-        _demand_path_has_clearance(
-            origin, candidate, forbidden_segments, candidate_radius_cm) || continue
-        all(norm(point - existing_point) >= clearance_cm * (1.0 - 1.0e-9)
-            for point in candidate, existing_point in existing
-            if norm(existing_point - origin) > clearance_cm * (1.0 + 1.0e-9)) ||
+        end
+        if !all(_segment_stays_in_domain(
+                domain, full_path[index - 1], full_path[index])
+                for index in 2:length(full_path))
+            rejected_domain += 1
             continue
-        all(_distance_point_segment_cm(existing_point,
-                full_path[index - 1], full_path[index]) >=
-                clearance_cm * (1.0 - 1.0e-9)
-            for index in 2:length(full_path), existing_point in existing
-            if norm(existing_point - origin) > clearance_cm * (1.0 + 1.0e-9)) ||
+        end
+        if !_demand_path_has_clearance(
+                origin, candidate, forbidden_segments, candidate_radius_cm)
+            rejected_segment_clearance += 1
             continue
+        end
+        if !all(norm(point - existing_point) >= clearance_cm * (1.0 - 1.0e-9)
+                for point in candidate, existing_point in existing
+                if norm(existing_point - origin) >
+                    clearance_cm * (1.0 + 1.0e-9))
+            rejected_point_clearance += 1
+            continue
+        end
+        if !all(_distance_point_segment_cm(existing_point,
+                    full_path[index - 1], full_path[index]) >=
+                    clearance_cm * (1.0 - 1.0e-9)
+                for index in 2:length(full_path), existing_point in existing
+                if norm(existing_point - origin) >
+                    clearance_cm * (1.0 + 1.0e-9))
+            rejected_point_segment_clearance += 1
+            continue
+        end
         return candidate, norm(offset), shift_target ? norm(offset) : 0.0
+    end
+    if diagnostics_ref !== nothing
+        diagnostics_ref[] = (
+            candidates=length(radii) * length(offset_directions),
+            radial_samples=radial_samples,
+            direction_samples=length(offset_directions),
+            max_offset_mm=10.0 * max_offset_cm,
+            existing_positions=length(existing),
+            forbidden_segments=forbidden_segments === nothing ? 0 :
+                length(forbidden_segments),
+            rejected_degenerate=rejected_degenerate,
+            rejected_domain=rejected_domain,
+            rejected_segment_clearance=rejected_segment_clearance,
+            rejected_point_clearance=rejected_point_clearance,
+            rejected_point_segment_clearance=rejected_point_segment_clearance,
+        )
     end
     return nothing
 end
@@ -672,18 +913,56 @@ function _legal_demand_group_path(domain, origin::SVector{3, Float64},
         base_path = _demand_graph_polyline(
             origin, point, domain, routing_graph, workspace_ref)
         base_path === nothing && continue
+        offset_diagnostics = Ref{Any}(nothing)
         offset_result = _offset_demand_collision_path(
             origin, base_path, domain, forbidden_positions,
             collision_clearance_cm;
             forbidden_segments=forbidden_segments,
-            candidate_radius_cm=candidate_radius_cm)
+            candidate_radius_cm=candidate_radius_cm,
+            diagnostics_ref=offset_diagnostics)
         offset_result === nothing && continue
         path, offset_cm, terminal_offset_cm = offset_result
         return path, true, true, offset_cm, terminal_offset_cm
     end
+    diagnostic_targets = map(candidates) do target
+        point = _demand_target_point(target_points_cm, target)
+        base_path = norm(point - origin) <= DEGENERATE_SEGMENT_LENGTH_CM ? nothing :
+            _demand_graph_polyline(
+                origin, point, domain, routing_graph, workspace_ref)
+        offset_diagnostics = Ref{Any}(nothing)
+        if base_path !== nothing
+            _offset_demand_collision_path(
+                origin, base_path, domain, forbidden_positions,
+                collision_clearance_cm;
+                forbidden_segments=forbidden_segments,
+                candidate_radius_cm=candidate_radius_cm,
+                diagnostics_ref=offset_diagnostics)
+        end
+        (
+            target=target,
+            point=point,
+            point_forbidden=_demand_position_forbidden(forbidden_positions, point),
+            direct_in_domain=norm(point - origin) > DEGENERATE_SEGMENT_LENGTH_CM &&
+                _segment_stays_in_domain(domain, origin, point),
+            direct_has_clearance=_demand_path_has_clearance(
+                origin, SVector{3, Float64}[point], forbidden_segments,
+                candidate_radius_cm),
+            graph_path_points=base_path === nothing ? 0 : length(base_path),
+            graph_path=base_path,
+            graph_path_has_clearance=base_path !== nothing &&
+                _demand_path_has_clearance(
+                    origin, base_path, forbidden_segments, candidate_radius_cm),
+            offset=offset_diagnostics[],
+        )
+    end
     error("Demand-conditioned subdivision found no in-domain collision-free route " *
           "to a target group (size=$(length(target_indices)), origin=$(origin), " *
-          "centroid=$(centroid), clearance_mm=$(10.0 * collision_clearance_cm))")
+          "centroid=$(centroid), clearance_mm=$(10.0 * collision_clearance_cm), " *
+          "existing_positions=$(forbidden_positions === nothing ? 0 : length(forbidden_positions)), " *
+          "forbidden_graph_nodes=$(forbidden_graph_nodes === nothing ? 0 : length(forbidden_graph_nodes)), " *
+          "forbidden_segments=$(forbidden_segments === nothing ? 0 : length(forbidden_segments)), " *
+          "diagnostic_targets=$(diagnostic_targets), " *
+          "diagnostic_segments=$(forbidden_segments))")
 end
 
 function _build_demand_conditioned_subdivision_chunk(
@@ -712,6 +991,8 @@ function _build_demand_conditioned_subdivision_chunk(
     graph_routed_groups = Ref(0)
     collision_offset_routes = Ref(0)
     displaced_demand_endpoints = Ref(0)
+    weighted_junction_routes = Ref(0)
+    minimum_spacing_junction_routes = Ref(0)
     max_collision_offset_cm = Ref(0.0)
     max_demand_endpoint_offset_cm = Ref(0.0)
     workspace_ref = routing_workspace_ref === nothing ? Ref{Any}(nothing) :
@@ -772,56 +1053,47 @@ function _build_demand_conditioned_subdivision_chunk(
             return
         end
 
-        ranges = ntuple(axis -> begin
-            values = (target_points_cm[target, axis] for target in indices)
-            maximum(values) - minimum(target_points_cm[target, axis] for target in indices)
-        end, 3)
-        split_axis = argmax(SVector(ranges))
-        sort!(indices; by=target -> (target_points_cm[target, split_axis], target))
-        middle = length(indices) ÷ 2
-        child_groups = (copy(indices[1:middle]), copy(indices[(middle + 1):end]))
+        child_groups = _split_demand_group(target_points_cm, indices)
         child_paths = Vector{SVector{3, Float64}}[]
         child_fallbacks = Bool[]
         child_graph_routes = Bool[]
         child_collision_offsets = Float64[]
         child_endpoint_offsets = Float64[]
         child_diameters_cm = Float64[]
-        planning_forbidden_positions = Set{SVector{3, Float64}}(keys(position_nodes))
-        planning_forbidden_graph_nodes = copy(forbidden_graph_nodes)
-        planning_collision_segments = copy(collision_segments)
-        for (child_number, child_indices) in enumerate(child_groups)
-            centroid = _demand_group_position(target_points_cm, child_indices)
+        for child_indices in child_groups
             child_diameter_cm = demand_diameter_cm(length(child_indices))
+            junction_solution = length(child_indices) == 1 ? (
+                position=_demand_target_point(
+                    target_points_cm, first(child_indices)),
+                used_weighted_junction=false,
+                used_minimum_spacing=false,
+            ) : _demand_group_junction_solution(
+                    positions[node], target_points_cm, child_indices,
+                    demand_diameter_cm)
+            representative = junction_solution.position
             path, used_fallback, used_graph, offset_cm, endpoint_offset_cm =
                 _legal_demand_group_path(
-                domain, positions[node], target_points_cm, child_indices, centroid;
+                domain, positions[node], target_points_cm, child_indices,
+                representative;
                 routing_graph=routing_graph,
                 routing_workspace_ref=workspace_ref,
-                forbidden_positions=planning_forbidden_positions,
-                forbidden_graph_nodes=planning_forbidden_graph_nodes,
-                forbidden_segments=planning_collision_segments,
+                forbidden_positions=position_nodes,
+                forbidden_graph_nodes=forbidden_graph_nodes,
+                forbidden_segments=collision_segments,
                 collision_clearance_cm=child_diameter_cm)
             isempty(path) && error("Demand-conditioned child path is empty")
+            representative_realized =
+                norm(last(path) - representative) <= DEGENERATE_SEGMENT_LENGTH_CM
+            representative_realized && junction_solution.used_weighted_junction &&
+                (weighted_junction_routes[] += 1)
+            representative_realized && junction_solution.used_minimum_spacing &&
+                (minimum_spacing_junction_routes[] += 1)
             push!(child_paths, path)
             push!(child_fallbacks, used_fallback)
             push!(child_graph_routes, used_graph)
             push!(child_collision_offsets, offset_cm)
             push!(child_endpoint_offsets, endpoint_offset_cm)
             push!(child_diameters_cm, child_diameter_cm)
-            previous_point = positions[node]
-            for (path_index, point) in enumerate(path)
-                graph_index = routing_graph === nothing || domain === nothing ? 0 :
-                    _exact_demand_graph_index(routing_graph, domain, point)
-                shared_graph_source = child_number == 1 && used_graph &&
-                    path_index == 1 && graph_index > 0
-                if !shared_graph_source
-                    push!(planning_forbidden_positions, point)
-                    graph_index > 0 && push!(planning_forbidden_graph_nodes, graph_index)
-                    push!(planning_collision_segments,
-                        (previous_point, point, 0.5 * child_diameter_cm))
-                end
-                previous_point = point
-            end
         end
 
         common_prefix = 0
@@ -830,9 +1102,78 @@ function _build_demand_conditioned_subdivision_chunk(
                      child_paths[2][common_prefix + 1]) <= DEGENERATE_SEGMENT_LENGTH_CM
             common_prefix += 1
         end
-        common_prefix == min(length(child_paths[1]), length(child_paths[2])) &&
-            common_prefix > 0 &&
-            error("Demand-conditioned child graph routes do not form two nondegenerate branches")
+        branch_position = common_prefix == 0 ? positions[node] :
+            child_paths[1][common_prefix]
+
+        function tail_segments(path, radius_cm)
+            segments = Tuple{SVector{3, Float64}, SVector{3, Float64}, Float64}[]
+            previous = branch_position
+            for point in path
+                push!(segments, (previous, point, radius_cm))
+                previous = point
+            end
+            return segments
+        end
+
+        for child_number in 1:2
+            length(child_paths[child_number]) == common_prefix || continue
+            other_number = 3 - child_number
+            other_tail = child_paths[other_number][(common_prefix + 1):end]
+            obstacles = copy(collision_segments)
+            append!(obstacles, tail_segments(
+                other_tail, 0.5 * child_diameters_cm[other_number]))
+            occupied = Set{SVector{3, Float64}}(keys(position_nodes))
+            union!(occupied, other_tail)
+            stub_result = _offset_demand_collision_path(
+                branch_position, SVector{3, Float64}[branch_position], domain,
+                occupied, child_diameters_cm[child_number];
+                forbidden_segments=obstacles,
+                candidate_radius_cm=0.5 * child_diameters_cm[child_number])
+            stub_result === nothing &&
+                error("Demand-conditioned shared trunk has no legal terminal outlet")
+            stub_path, offset_cm, endpoint_offset_cm = stub_result
+            child_paths[child_number] = vcat(
+                child_paths[child_number][1:common_prefix], stub_path)
+            child_collision_offsets[child_number] = max(
+                child_collision_offsets[child_number], offset_cm)
+            if length(child_groups[child_number]) == 1
+                child_endpoint_offsets[child_number] = max(
+                    child_endpoint_offsets[child_number], endpoint_offset_cm)
+            end
+        end
+
+        child_tails = [child_paths[child][(common_prefix + 1):end] for child in 1:2]
+        first_tail_segments = tail_segments(
+            child_tails[1], 0.5 * child_diameters_cm[1])
+        sibling_clearance_cm = 0.5 *
+            (child_diameters_cm[1] + child_diameters_cm[2])
+        sibling_overlap = any(norm(point_a - point_b) <= DEGENERATE_SEGMENT_LENGTH_CM
+            for point_a in child_tails[1], point_b in child_tails[2])
+        sibling_clear = _demand_path_has_clearance(
+            branch_position, child_tails[2], first_tail_segments,
+            0.5 * child_diameters_cm[2])
+        if sibling_overlap || !sibling_clear
+            obstacles = copy(collision_segments)
+            append!(obstacles, first_tail_segments)
+            occupied = Set{SVector{3, Float64}}(keys(position_nodes))
+            union!(occupied, child_tails[1])
+            offset_result = _offset_demand_collision_path(
+                branch_position, child_tails[2], domain, occupied,
+                sibling_clearance_cm;
+                forbidden_segments=obstacles,
+                candidate_radius_cm=0.5 * child_diameters_cm[2])
+            offset_result === nothing &&
+                error("Demand-conditioned sibling tails cannot separate after their shared trunk")
+            offset_path, offset_cm, endpoint_offset_cm = offset_result
+            child_paths[2] = vcat(child_paths[2][1:common_prefix], offset_path)
+            child_tails[2] = offset_path
+            child_collision_offsets[2] = max(child_collision_offsets[2], offset_cm)
+            if length(child_groups[2]) == 1
+                child_endpoint_offsets[2] = max(
+                    child_endpoint_offsets[2], endpoint_offset_cm)
+            end
+        end
+
         branch_node = common_prefix == 0 ? node :
             append_path!(node, child_paths[1][1:common_prefix],
                 demand_diameter_cm(length(indices)))
@@ -892,6 +1233,8 @@ function _build_demand_conditioned_subdivision_chunk(
         graph_waypoint_segments=graph_waypoint_segments,
         collision_offset_routes=collision_offset_routes[],
         displaced_demand_endpoints=displaced_demand_endpoints[],
+        weighted_junction_routes=weighted_junction_routes[],
+        minimum_spacing_junction_routes=minimum_spacing_junction_routes[],
         max_collision_offset_cm=max_collision_offset_cm[],
         max_demand_endpoint_offset_cm=max_demand_endpoint_offset_cm[],
     )
@@ -916,6 +1259,8 @@ function _demand_conditioned_subdivision_plan(tree::GrowthTree;
     graph_waypoint_segments = 0
     collision_offset_routes = 0
     displaced_demand_endpoints = 0
+    weighted_junction_routes = 0
+    minimum_spacing_junction_routes = 0
     max_collision_offset_cm = 0.0
     max_demand_endpoint_offset_cm = 0.0
     routing_workspace_ref = Ref{Any}(nothing)
@@ -941,6 +1286,9 @@ function _demand_conditioned_subdivision_plan(tree::GrowthTree;
         graph_waypoint_segments += chunk.graph_waypoint_segments
         collision_offset_routes += chunk.collision_offset_routes
         displaced_demand_endpoints += chunk.displaced_demand_endpoints
+        weighted_junction_routes += chunk.weighted_junction_routes
+        minimum_spacing_junction_routes +=
+            chunk.minimum_spacing_junction_routes
         max_collision_offset_cm = max(max_collision_offset_cm,
             chunk.max_collision_offset_cm)
         max_demand_endpoint_offset_cm = max(max_demand_endpoint_offset_cm,
@@ -962,6 +1310,8 @@ function _demand_conditioned_subdivision_plan(tree::GrowthTree;
         graph_waypoint_segments=graph_waypoint_segments,
         collision_offset_routes=collision_offset_routes,
         displaced_demand_endpoints=displaced_demand_endpoints,
+        weighted_junction_routes=weighted_junction_routes,
+        minimum_spacing_junction_routes=minimum_spacing_junction_routes,
         max_collision_offset_cm=max_collision_offset_cm,
         max_demand_endpoint_offset_cm=max_demand_endpoint_offset_cm,
         target_points_cm=target_points_cm,
@@ -1181,6 +1531,8 @@ function _streamed_subdivision_plan(tree::GrowthTree;
         graph_waypoint_segments=0,
         collision_offset_routes=0,
         displaced_demand_endpoints=0,
+        weighted_junction_routes=0,
+        minimum_spacing_junction_routes=0,
         max_collision_offset_cm=0.0,
         max_demand_endpoint_offset_cm=0.0,
     )
@@ -1272,6 +1624,8 @@ function prepare_streamed_terminal_subdivision!(tree::GrowthTree;
         graph_waypoint_segments=0,
         collision_offset_routes=0,
         displaced_demand_endpoints=0,
+        weighted_junction_routes=0,
+        minimum_spacing_junction_routes=0,
         max_collision_offset_cm=0.0,
         max_demand_endpoint_offset_cm=0.0,
     )
@@ -1296,7 +1650,7 @@ function prepare_streamed_terminal_subdivision!(tree::GrowthTree;
         gamma=gamma,
         proximal_gamma=proximal_gamma,
         transition_diameter_cm=transition_diameter_cm)
-    println("[stream-subdivide-plan] $(tree.name): mode=$(plan.mode) $(length(plan.terminals)) terminals -> $(plan.leaf_terminals) leaves, $(plan.generated_segments) generated segments ($(plan.steered_branches) boundary-steered, $(plan.shortened_branches) boundary-shortened, $(plan.clipped_branches) unplaceable, $(plan.legal_target_fallbacks) centroid-nearest legal-target fallbacks, $(plan.graph_routed_groups) graph-routed groups, $(plan.graph_waypoint_segments) graph waypoint segments, $(plan.collision_offset_routes) subvoxel collision offsets, $(plan.displaced_demand_endpoints) displaced demand endpoints, max offset $(round(plan.max_collision_offset_cm * 10; digits=4)) mm)")
+    println("[stream-subdivide-plan] $(tree.name): mode=$(plan.mode) $(length(plan.terminals)) terminals -> $(plan.leaf_terminals) leaves, $(plan.generated_segments) generated segments ($(plan.steered_branches) boundary-steered, $(plan.shortened_branches) boundary-shortened, $(plan.clipped_branches) unplaceable, $(plan.legal_target_fallbacks) centroid-nearest legal-target fallbacks, $(plan.graph_routed_groups) graph-routed groups, $(plan.graph_waypoint_segments) graph waypoint segments, $(plan.weighted_junction_routes) Murray-weighted junctions, $(plan.minimum_spacing_junction_routes) minimum-spacing junctions, $(plan.collision_offset_routes) subvoxel collision offsets, $(plan.displaced_demand_endpoints) displaced demand endpoints, max offset $(round(plan.max_collision_offset_cm * 10; digits=4)) mm)")
     flush(stdout)
     return plan
 end

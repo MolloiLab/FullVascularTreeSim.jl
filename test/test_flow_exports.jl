@@ -916,6 +916,71 @@ end
         bend_chunk.positions[bend_chunk.parent[node]],
         bend_chunk.positions[node]) for node in 2:length(bend_chunk.positions))
 
+    fork_mask = falses(6, 5, 1)
+    for i in 1:5
+        fork_mask[i, 3, 1] = true
+    end
+    for index in ((5, 2, 1), (5, 4, 1), (6, 2, 1), (6, 4, 1))
+        fork_mask[index...] = true
+    end
+    fork_domain = VoxelShellDomain(
+        fork_mask, bend_origin, bend_spacing, SVector(3.0, 2.5, 0.5),
+        bend_surface_points, bend_surface_normals,
+        Matrix{Float64}[], Matrix{Float64}[],
+        bend_surface_grid, VascularTreeSim.PointCloudGrid[])
+    fork_graph = build_domain_graph(voxel_mask_points(fork_domain), fork_domain; k=26)
+    fork_targets = [
+        5.5 1.5 0.5
+        5.5 3.5 0.5
+    ]
+    fork_chunk = VascularTreeSim._build_demand_conditioned_subdivision_chunk(
+        SVector(0.5, 2.5, 0.5), fork_targets, 1:2;
+        domain=fork_domain,
+        routing_graph=fork_graph,
+        target_diameter_cm=0.05)
+    @test fork_chunk.counts[1] == 2
+    @test fork_chunk.graph_routed_groups >= 2
+    @test maximum(length, fork_chunk.children) <= 2
+    @test count(==(2), length.(fork_chunk.children)) == 1
+
+    # This is the translated three-target geometry that exposed centroid
+    # backtracking in the anatomical ROI. The two-target subgroup needs a
+    # Murray-weighted junction rather than its arithmetic midpoint.
+    backtrack_targets = [
+        -0.027777777777778 -0.016666666666667 -0.005555555555556
+        -0.027777777777778  0.050000000000000 -0.005555555555556
+         0.138888888888890 -0.116666666666665  0.027777777777780
+    ]
+    backtrack_groups = VascularTreeSim._split_demand_group(
+        backtrack_targets, 1:3)
+    @test backtrack_groups == ([1, 2], [3])
+    backtrack_chunk = VascularTreeSim._build_demand_conditioned_subdivision_chunk(
+        SVector(0.0, 0.0, 0.0), backtrack_targets, 1:3;
+        target_diameter_cm=8.0e-4)
+    @test backtrack_chunk.counts[1] == 3
+    @test count(isempty, backtrack_chunk.children) == 3
+    @test maximum(length, backtrack_chunk.children) <= 2
+    for first_node in 2:length(backtrack_chunk.positions)
+        first_parent = backtrack_chunk.parent[first_node]
+        first_a = backtrack_chunk.positions[first_parent]
+        first_b = backtrack_chunk.positions[first_node]
+        for second_node in (first_node + 1):length(backtrack_chunk.positions)
+            second_parent = backtrack_chunk.parent[second_node]
+            second_a = backtrack_chunk.positions[second_parent]
+            second_b = backtrack_chunk.positions[second_node]
+            any(norm(first_point - second_point) <=
+                    VascularTreeSim.DEGENERATE_SEGMENT_LENGTH_CM
+                for first_point in (first_a, first_b),
+                    second_point in (second_a, second_b)) && continue
+            required_clearance = 0.5 * (
+                backtrack_chunk.creation_diameter[first_node] +
+                backtrack_chunk.creation_diameter[second_node])
+            @test VascularTreeSim._distance_segment_segment_cm(
+                first_a, first_b, second_a, second_b) >=
+                required_clearance * (1.0 - 1.0e-9)
+        end
+    end
+
     offset_mask = trues(4, 3, 3)
     offset_domain = VoxelShellDomain(
         offset_mask, bend_origin, bend_spacing, SVector(2.0, 1.5, 1.5),
