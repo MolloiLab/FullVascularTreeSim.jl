@@ -12,26 +12,26 @@ arterial graph for growth and flow export.
 
 Let the selected artery centerline paths be
 
-$$
+```math
 P_i = \{\mathbf{x}_{i,1}, \mathbf{x}_{i,2}, \ldots, \mathbf{x}_{i,n_i}\},
 \qquad
 \mathbf{x}_{i,k}\in\mathbb{R}^3 .
-$$
+```
 
 Each sampled point has a supplied XCAT diameter \(d_{i,k}\). The proximal
 capacity diameter for a path is
 
-$$
+```math
 d_i^{\mathrm{prox}}
 =
 \max_{1\le k\le \min(8,n_i)} d_{i,k}.
-$$
+```
 
 The scaffold root path is chosen deterministically as
 
-$$
+```math
 r = \arg\max_i d_i^{\mathrm{prox}} .
-$$
+```
 
 This follows the same diameter-capacity convention used by the growth-cap
 calculation: the largest proximal conduit is the single inlet of the connected
@@ -43,27 +43,27 @@ Let \(S\) be the set of paths already inserted into the scaffold and let
 \(E_S\) be its piecewise-linear segments. At each step the next path is chosen
 by the nearest endpoint-to-continuous-scaffold distance:
 
-$$
+```math
 (i^\*, e^\*, s^\*, \mathbf{a}^\*)
 =
 \arg\min_{i\notin S,\ e\in\{1,n_i\},\ s\in E_S,\ \mathbf{a}\in s}
 \left\lVert \mathbf{x}_{i,e} - \mathbf{a} \right\rVert_2 .
-$$
+```
 
 If \(e^\*=n_i\), the path is reversed before insertion so the attached endpoint
 comes first. The connector segment is then
 
-$$
+```math
 C_{i^\*}
 =
 \left(\mathbf{a}^\*,\mathbf{x}_{i^\*,e^\*}\right).
-$$
+```
 
 The connector diameter is the supplied XCAT endpoint diameter:
 
-$$
+```math
 d(C_{i^\*}) = d_{i^\*,e^\*}.
-$$
+```
 
 If \(\mathbf{a}^\*\) lies in a segment interior, that supplied segment is split
 at the projection. Both pieces retain the supplied label and diameter. This
@@ -76,17 +76,17 @@ It is deterministic for a fixed input; ties are resolved by surface name.
 The code does not silently join arbitrary distant vessels. Every inferred
 connector must satisfy
 
-$$
+```math
 \left\lVert \mathbf{x}_{i^\*,e^\*} - \mathbf{a}^\* \right\rVert_2
 \le
 \delta_{\max}.
-$$
+```
 
 The serious 8um launcher sets
 
-$$
+```math
 \delta_{\max} = 0.5\ \mathrm{cm} = 5\ \mathrm{mm}.
-$$
+```
 
 If any nearest connection exceeds this value, scaffold construction fails
 before growth starts. Raising the value is therefore an explicit input choice,
@@ -98,11 +98,11 @@ The previous right-leg runner created one `GrowthTree` per selected artery
 centerline path and then concatenated those trees. Concatenation preserved every
 path, but it produced a forest:
 
-$$
+```math
 G = \bigcup_i G_i,
 \qquad
 \#\{\mathrm{roots}(G)\} > 1 .
-$$
+```
 
 That is not a single arterial tree for a downstream flow solve. It also split
 growth capacity and territory ownership across many disconnected inlets. A
@@ -111,15 +111,15 @@ kept unused branch budgets, producing poor coverage statistics.
 
 Connected scaffold mode instead builds
 
-$$
+```math
 G_{\mathrm{artery}} = (V,E_{\mathrm{XCAT}}\cup E_{\mathrm{connector}})
-$$
+```
 
 with one root:
 
-$$
+```math
 \#\{\mathrm{arterial\ roots}(G_{\mathrm{artery}})\} = 1 .
-$$
+```
 
 The runner enforces this with `VTS_REQUIRE_SINGLE_ARTERIAL_COMPONENT=true`.
 After fixed non-growth arteries and veins are appended for structural export,

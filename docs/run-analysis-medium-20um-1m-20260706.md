@@ -89,37 +89,37 @@ Topology audit:
 
 The effective supply radius was set by the equal-volume sphere formula:
 
-$$
+```math
 r_\mathrm{supply}
 = \left(\frac{3V}{4\pi N}\right)^{1/3}.
-$$
+```
 
 For this run:
 
-$$
+```math
 V = 12{,}909.839\ \mathrm{cm^3}, \qquad N = 1{,}000{,}000.
-$$
+```
 
 Therefore:
 
-$$
+```math
 r_\mathrm{supply}
 = \left(\frac{3(12{,}909.839)}{4\pi(1{,}000{,}000)}\right)^{1/3}
 = 0.1455\ \mathrm{cm}
 = 1.455\ \mathrm{mm}.
-$$
+```
 
 The observed p95 is:
 
-$$
+```math
 p95 = 1.414\ \mathrm{mm}.
-$$
+```
 
 This is almost exactly:
 
-$$
+```math
 \sqrt{2}\ \mathrm{mm}.
-$$
+```
 
 That matters because the target and route graph are both based on a 1 mm voxel
 lattice. With a target radius of 1.455 mm, the nearest stable lattice distance
@@ -138,11 +138,11 @@ The requested 1M is currently a branch cap, not a hard terminal-count target.
 Inside `grow_trees_mcp!`, targets whose raw nearest-vessel distance is already
 inside `effective_supply_radius_cm` are excluded from frontier selection:
 
-$$
+```math
 d(x, T) \le r_\mathrm{supply}
 \quad \Rightarrow \quad
 \text{do not grow toward } x.
-$$
+```
 
 Once almost every sampled point was inside the 1.455 mm supply radius, the
 remaining usable frontiers collapsed. The run had already crossed the radius by
@@ -164,7 +164,7 @@ budget stayed unused.
 The current growth engine treats a nonfinite p95 or max threshold as a disabled
 criterion:
 
-$$
+```math
 \mathrm{goal}
 =
 (\mathrm{p95\ enabled}\lor\mathrm{max\ enabled})
@@ -172,7 +172,7 @@ $$
 (\lnot\mathrm{p95\ enabled}\lor p95\le p95_\mathrm{target})
 \land
 (\lnot\mathrm{max\ enabled}\lor max\le max_\mathrm{target}).
-$$
+```
 
 So `target_max_distance_cm = Inf` now means "ignore max distance" rather than
 "make p95 stopping impossible." The historical run still ended naturally
@@ -210,15 +210,15 @@ Seed 5:
 The model assigns territory by distance to the existing tree, weighted by a
 territory weight proportional to proximal diameter:
 
-$$
+```math
 d_\mathrm{eff}(x, T_i) = \frac{d(x, T_i)}{w_i}.
-$$
+```
 
 The owner is:
 
-$$
-\operatorname*{argmin}_i d_\mathrm{eff}(x, T_i).
-$$
+```math
+\arg\min_i d_\mathrm{eff}(x, T_i).
+```
 
 A larger weight lets a seed claim farther tissue. In three dimensions, this is
 similar to a weighted Voronoi model where territory volume scales roughly like
@@ -246,9 +246,9 @@ branchpoint depth is very high.
 
 The current growth objective is mostly geometric coverage:
 
-$$
+```math
 \text{choose far target points where } d(x, T) > r_\mathrm{supply}.
-$$
+```
 
 In this run these path/flow controls were disabled:
 
@@ -283,9 +283,9 @@ route mask and is no longer than 1.5 mm.
 Many sampled target points therefore become exact terminal vertices. Their
 nearest-vessel distance is zero, which drives:
 
-$$
+```math
 p50 = 0.
-$$
+```
 
 This is not a bug, but it means p50 is no longer a good measure of general
 tissue spacing for these snapped deterministic runs. p95 and full distance
@@ -318,22 +318,22 @@ growth itself.
 
 The graph is very large:
 
-$$
+```math
 |V| = 12.9\ \mathrm{M}, \qquad |E| = 386.7\ \mathrm{M}.
-$$
+```
 
 The GPU distance backend accelerates distance ownership updates, but the CUDA
 kernel is still brute-force over the new segment slice:
 
-$$
+```math
 O(N_\mathrm{targets} \cdot N_\mathrm{new\ segments}).
-$$
+```
 
 For this run:
 
-$$
+```math
 N_\mathrm{targets} = 1.25\ \mathrm{M}.
-$$
+```
 
 A large weighted round can add tens of thousands of branches for seed 1. Since
 each routed branch becomes multiple densified segments, a single large round can
@@ -373,9 +373,9 @@ Highest-impact speed changes:
 3. Split distance ownership across multiple GPUs. The target point array can be
    partitioned by rows:
 
-   $$
+   ```math
    X = X_1 \cup X_2 \cup \cdots \cup X_G.
-   $$
+   ```
 
    Each GPU updates `min_dist` and `owner` for its own target block. This has
    almost no mathematical effect because target points are independent for the
@@ -438,13 +438,13 @@ The launch policy should also be encoded:
 The current objective is a greedy coverage process. A more explicit objective
 would make the model easier to defend:
 
-$$
+```math
 J(T)
 = \int_{\Omega} \rho(x)\, d(x,T)^p\, dx
   + \lambda_L \sum_{e \in T} L_e
   + \lambda_R \sum_{\ell \in \mathrm{terminals}} R_\ell
   + \lambda_B \sum_{\ell \in \mathrm{terminals}} B_\ell.
-$$
+```
 
 Where:
 
@@ -462,27 +462,27 @@ Better mathematical options:
 
 1. Demand-weighted centroidal Voronoi / optimal transport:
 
-   $$
+   ```math
    \min_{\{c_i\}}
    \int_{\Omega} \rho(x)\min_i \|x-c_i\|^2 dx
-   $$
+   ```
 
    with fixed-root/territory constraints.
 
 2. Tail-aware coverage:
 
-   $$
+   ```math
    J_\mathrm{tail} =
    Q_{0.95}(d) + \alpha Q_{0.99}(d) + \beta \max(d).
-   $$
+   ```
 
 3. Balanced territory assignment:
 
-   $$
+   ```math
    m_i^\mathrm{min} \le
    \int_{\Omega_i} \rho(x)\,dx
    \le m_i^\mathrm{max}.
-   $$
+   ```
 
 4. A hard/soft branch-count mode distinction:
 
@@ -500,15 +500,15 @@ Current grounded parts:
 - Fixed XCAT arteries are input geometry, not guessed.
 - Diameter propagation uses Murray-style scaling:
 
-  $$
+  ```math
   d = d_t N^{1/\gamma}.
-  $$
+  ```
 
 - Hydraulic resistance audits use Poiseuille-like scaling:
 
-  $$
+  ```math
   R \propto \frac{L}{d^4}.
-  $$
+  ```
 
 - Branches are constrained to a legal route mask.
 
@@ -518,31 +518,31 @@ Weak or missing physics:
 
    The growth model does not solve:
 
-   $$
+   ```math
    Q_e = \frac{p_i - p_j}{R_e}
-   $$
+   ```
 
    with Kirchhoff conservation:
 
-   $$
+   ```math
    \sum_{e \in \mathrm{in}(v)} Q_e
    =
    \sum_{e \in \mathrm{out}(v)} Q_e + q_v.
-   $$
+   ```
 
 2. No shear-stress remodeling.
 
    A standard flow-coupled diameter relation would be linked to flow:
 
-   $$
+   ```math
    d \propto Q^{1/3}
-   $$
+   ```
 
    or to a wall-shear target:
 
-   $$
+   ```math
    \tau_w = \frac{32\mu Q}{\pi d^3}.
-   $$
+   ```
 
 3. No non-Newtonian apparent viscosity.
 
@@ -569,14 +569,14 @@ Recommended physics next step:
 
 Run a smaller/semi-heavy flow-aware growth where candidate scoring includes:
 
-$$
+```math
 S(x)
 = \frac{\max(d(x,T)-r_\mathrm{supply},0)}
 {1
  + \lambda_R \log(1 + R_\mathrm{new}/R_\mathrm{ref})
  + \lambda_P L_\mathrm{path}/L_\mathrm{ref}
  + \lambda_B B}.
-$$
+```
 
 The code already has hooks for these terms. They were just set to zero in this
 run.

@@ -352,6 +352,138 @@ _demand_position_forbidden(forbidden_positions, point) =
     forbidden_positions isa AbstractDict ? haskey(forbidden_positions, point) :
     point in forbidden_positions
 
+function _distance_segment_segment_cm(a0::SVector{3, Float64}, a1::SVector{3, Float64},
+                                      b0::SVector{3, Float64}, b1::SVector{3, Float64})
+    u = a1 - a0
+    v = b1 - b0
+    w = a0 - b0
+    aa = dot(u, u)
+    bb = dot(u, v)
+    cc = dot(v, v)
+    dd = dot(u, w)
+    ee = dot(v, w)
+    tol = 64.0 * eps(Float64) * max(aa, cc, 1.0)
+    aa <= tol && return _distance_point_segment_cm(a0, b0, b1)
+    cc <= tol && return _distance_point_segment_cm(b0, a0, a1)
+
+    denominator = aa * cc - bb * bb
+    s_numerator = 0.0
+    s_denominator = denominator
+    t_numerator = 0.0
+    t_denominator = denominator
+    if denominator <= tol
+        s_numerator = 0.0
+        s_denominator = 1.0
+        t_numerator = ee
+        t_denominator = cc
+    else
+        s_numerator = bb * ee - cc * dd
+        t_numerator = aa * ee - bb * dd
+        if s_numerator < 0.0
+            s_numerator = 0.0
+            t_numerator = ee
+            t_denominator = cc
+        elseif s_numerator > s_denominator
+            s_numerator = s_denominator
+            t_numerator = ee + bb
+            t_denominator = cc
+        end
+    end
+    if t_numerator < 0.0
+        t_numerator = 0.0
+        if -dd < 0.0
+            s_numerator = 0.0
+        elseif -dd > aa
+            s_numerator = s_denominator
+        else
+            s_numerator = -dd
+            s_denominator = aa
+        end
+    elseif t_numerator > t_denominator
+        t_numerator = t_denominator
+        if -dd + bb < 0.0
+            s_numerator = 0.0
+        elseif -dd + bb > aa
+            s_numerator = s_denominator
+        else
+            s_numerator = -dd + bb
+            s_denominator = aa
+        end
+    end
+    s = abs(s_numerator) <= tol ? 0.0 : s_numerator / s_denominator
+    t = abs(t_numerator) <= tol ? 0.0 : t_numerator / t_denominator
+    return norm(w + s * u - t * v)
+end
+
+function _trim_segment_from_junction(a::SVector{3, Float64}, b::SVector{3, Float64},
+                                     junction::SVector{3, Float64}, trim_cm::Float64)
+    a_is_junction = norm(a - junction) <= DEGENERATE_SEGMENT_LENGTH_CM
+    b_is_junction = norm(b - junction) <= DEGENERATE_SEGMENT_LENGTH_CM
+    (a_is_junction || b_is_junction) || return a, b, false
+    near, far = a_is_junction ? (a, b) : (b, a)
+    length_cm = norm(far - near)
+    length_cm <= trim_cm * (1.0 + 1.0e-12) && return near, far, true
+    trimmed = near + (trim_cm / length_cm) * (far - near)
+    return trimmed, far, false
+end
+
+function _demand_segment_aabbs_may_collide(a0, a1, b0, b1, clearance_cm::Float64)
+    for axis in 1:3
+        gap = max(min(a0[axis], a1[axis]), min(b0[axis], b1[axis])) -
+              min(max(a0[axis], a1[axis]), max(b0[axis], b1[axis]))
+        gap > clearance_cm && return false
+    end
+    return true
+end
+
+function _demand_path_has_clearance(origin::SVector{3, Float64},
+                                    path::Vector{SVector{3, Float64}},
+                                    forbidden_segments,
+                                    candidate_radius_cm::Float64)
+    forbidden_segments === nothing && return true
+    previous = origin
+    for point in path
+        for (other_a, other_b, other_radius_cm) in forbidden_segments
+            clearance_cm = candidate_radius_cm + other_radius_cm
+            candidate_a, candidate_b = previous, point
+            existing_a, existing_b = other_a, other_b
+            shares_junction = norm(candidate_a - origin) <= DEGENERATE_SEGMENT_LENGTH_CM &&
+                (norm(existing_a - origin) <= DEGENERATE_SEGMENT_LENGTH_CM ||
+                 norm(existing_b - origin) <= DEGENERATE_SEGMENT_LENGTH_CM)
+            if shares_junction
+                candidate_a, candidate_b, candidate_inside = _trim_segment_from_junction(
+                    candidate_a, candidate_b, origin, clearance_cm)
+                existing_a, existing_b, existing_inside = _trim_segment_from_junction(
+                    existing_a, existing_b, origin, clearance_cm)
+                (candidate_inside || existing_inside) && continue
+            end
+            _demand_segment_aabbs_may_collide(
+                candidate_a, candidate_b, existing_a, existing_b, clearance_cm) || continue
+            _distance_segment_segment_cm(candidate_a, candidate_b, existing_a, existing_b) >=
+                clearance_cm * (1.0 - 1.0e-9) || return false
+        end
+        previous = point
+    end
+    return true
+end
+
+function _demand_offset_directions(path_direction::SVector{3, Float64})
+    directions = SVector{3, Float64}[]
+    u, v = _perp_pair(path_direction)
+    for angle_index in 0:23
+        theta = 2π * angle_index / 24
+        push!(directions, cos(theta) * u + sin(theta) * v)
+    end
+    for dz in -1:1, dy in -1:1, dx in -1:1
+        (dx == 0 && dy == 0 && dz == 0) && continue
+        direction = SVector(Float64(dx), Float64(dy), Float64(dz))
+        direction /= norm(direction)
+        all(norm(direction - existing) > 1.0e-9 for existing in directions) &&
+            push!(directions, direction)
+    end
+    return directions
+end
+
 function _demand_route_workspace!(workspace_ref, graph::DomainGraph)
     workspace_ref[] === nothing &&
         (workspace_ref[] = RouteWorkspace(length(graph.points)))
@@ -398,7 +530,9 @@ function _offset_demand_collision_path(
         base_path::Vector{SVector{3, Float64}},
         domain::VoxelShellDomain,
         forbidden_positions,
-        clearance_cm::Float64)
+        clearance_cm::Float64;
+        forbidden_segments=nothing,
+        candidate_radius_cm::Float64=0.5 * clearance_cm)
     isempty(base_path) && return nothing
     clearance_cm > 0.0 || return nothing
     existing = forbidden_positions === nothing ? SVector{3, Float64}[] :
@@ -410,19 +544,25 @@ function _offset_demand_collision_path(
     chord = target - origin
     direction = norm(chord) > DEGENERATE_SEGMENT_LENGTH_CM ?
         chord / norm(chord) : SVector(1.0, 0.0, 0.0)
-    u, v = _perp_pair(direction)
-    max_offset_cm = 0.25 * minimum(domain.spacing_cm)
-    max_ring = min(8, floor(Int, max_offset_cm / clearance_cm))
-    max_ring >= 1 || return nothing
+    max_offset_cm = (0.5 - 1.0e-6) * minimum(domain.spacing_cm)
+    radial_samples = min(16, max(1, ceil(Int, max_offset_cm / clearance_cm)))
+    radii = radial_samples == 1 ? [clearance_cm] :
+        collect(range(clearance_cm, max_offset_cm; length=radial_samples))
+    offset_directions = _demand_offset_directions(direction)
 
-    for ring in 1:max_ring, angle_index in 0:15
-        theta = 2π * angle_index / 16
-        offset = ring * clearance_cm * (cos(theta) * u + sin(theta) * v)
-        candidate = copy(base_path)
-        for index in eachindex(candidate)
-            if index < length(candidate) || shift_target
-                candidate[index] += offset
+    for radius_cm in radii, offset_direction in offset_directions
+        offset = radius_cm * offset_direction
+        candidate = if length(base_path) == 1 && !shift_target
+            midpoint = 0.5 * (origin + target) + offset
+            SVector{3, Float64}[midpoint, target]
+        else
+            shifted = copy(base_path)
+            for index in eachindex(shifted)
+                if index < length(shifted) || shift_target
+                    shifted[index] += offset
+                end
             end
+            shifted
         end
         full_path = SVector{3, Float64}[origin]
         append!(full_path, candidate)
@@ -431,15 +571,17 @@ function _offset_demand_collision_path(
             continue
         all(_segment_stays_in_domain(domain, full_path[index - 1], full_path[index])
             for index in 2:length(full_path)) || continue
+        _demand_path_has_clearance(
+            origin, candidate, forbidden_segments, candidate_radius_cm) || continue
         all(norm(point - existing_point) >= clearance_cm * (1.0 - 1.0e-9)
             for point in candidate, existing_point in existing
-            if norm(existing_point - origin) > DEGENERATE_SEGMENT_LENGTH_CM) ||
+            if norm(existing_point - origin) > clearance_cm * (1.0 + 1.0e-9)) ||
             continue
         all(_distance_point_segment_cm(existing_point,
                 full_path[index - 1], full_path[index]) >=
                 clearance_cm * (1.0 - 1.0e-9)
             for index in 2:length(full_path), existing_point in existing
-            if norm(existing_point - origin) > DEGENERATE_SEGMENT_LENGTH_CM) ||
+            if norm(existing_point - origin) > clearance_cm * (1.0 + 1.0e-9)) ||
             continue
         return candidate, norm(offset), shift_target ? norm(offset) : 0.0
     end
@@ -454,7 +596,9 @@ function _legal_demand_group_path(domain, origin::SVector{3, Float64},
                                   routing_workspace_ref=nothing,
                                   forbidden_positions=nothing,
                                   forbidden_graph_nodes::Union{Nothing, AbstractSet{Int}}=nothing,
+                                  forbidden_segments=nothing,
                                   collision_clearance_cm::Float64=0.0)
+    candidate_radius_cm = 0.5 * collision_clearance_cm
     centroid_component_compatible = true
     if routing_graph !== nothing && domain !== nothing
         target_component = _demand_graph_component_at_point(
@@ -468,7 +612,9 @@ function _legal_demand_group_path(domain, origin::SVector{3, Float64},
     if !_demand_position_forbidden(forbidden_positions, centroid) &&
             norm(centroid - origin) > DEGENERATE_SEGMENT_LENGTH_CM &&
             centroid_component_compatible &&
-            (domain === nothing || _segment_stays_in_domain(domain, origin, centroid))
+            (domain === nothing || _segment_stays_in_domain(domain, origin, centroid)) &&
+            _demand_path_has_clearance(origin, SVector{3, Float64}[centroid],
+                forbidden_segments, candidate_radius_cm)
         return SVector{3, Float64}[centroid], false, false, 0.0, 0.0
     end
     candidates = _demand_target_candidates(target_points_cm, target_indices, centroid)
@@ -477,6 +623,8 @@ function _legal_demand_group_path(domain, origin::SVector{3, Float64},
         _demand_position_forbidden(forbidden_positions, point) && continue
         norm(point - origin) > DEGENERATE_SEGMENT_LENGTH_CM || continue
         (domain === nothing || _segment_stays_in_domain(domain, origin, point)) &&
+            _demand_path_has_clearance(origin, SVector{3, Float64}[point],
+                forbidden_segments, candidate_radius_cm) &&
             return SVector{3, Float64}[point], true, false, 0.0, 0.0
     end
     domain === nothing &&
@@ -492,7 +640,10 @@ function _legal_demand_group_path(domain, origin::SVector{3, Float64},
         path = _demand_graph_polyline(
             origin, point, domain, routing_graph, workspace_ref;
             forbidden_graph_nodes=forbidden_graph_nodes)
-        path === nothing || return path, true, true, 0.0, 0.0
+        path === nothing && continue
+        _demand_path_has_clearance(
+            origin, path, forbidden_segments, candidate_radius_cm) || continue
+        return path, true, true, 0.0, 0.0
     end
     for target in candidates
         point = _demand_target_point(target_points_cm, target)
@@ -502,12 +653,16 @@ function _legal_demand_group_path(domain, origin::SVector{3, Float64},
         base_path === nothing && continue
         offset_result = _offset_demand_collision_path(
             origin, base_path, domain, forbidden_positions,
-            collision_clearance_cm)
+            collision_clearance_cm;
+            forbidden_segments=forbidden_segments,
+            candidate_radius_cm=candidate_radius_cm)
         offset_result === nothing && continue
         path, offset_cm, terminal_offset_cm = offset_result
         return path, true, true, offset_cm, terminal_offset_cm
     end
-    error("Demand-conditioned subdivision found no in-domain graph route to a target group")
+    error("Demand-conditioned subdivision found no in-domain collision-free route " *
+          "to a target group (size=$(length(target_indices)), origin=$(origin), " *
+          "centroid=$(centroid), clearance_mm=$(10.0 * collision_clearance_cm))")
 end
 
 function _build_demand_conditioned_subdivision_chunk(

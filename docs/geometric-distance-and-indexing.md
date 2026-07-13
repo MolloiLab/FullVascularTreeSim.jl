@@ -14,55 +14,55 @@ Relevant source:
 For a point $\mathbf{p}$ and segment endpoints $\mathbf{a}$ and $\mathbf{b}$,
 define:
 
-$$
+```math
 \mathbf{u} = \mathbf{b}-\mathbf{a}
-$$
+```
 
 If $\lVert \mathbf{u}\rVert_2^2$ is nonzero, the unclamped projection fraction is:
 
-$$
+```math
 t_0 =
 \frac{(\mathbf{p}-\mathbf{a})\cdot\mathbf{u}}
 {\mathbf{u}\cdot\mathbf{u}}
-$$
+```
 
 The segment projection clamps this to the segment:
 
-$$
+```math
 t = \min(1,\max(0,t_0))
-$$
+```
 
 The closest point on the segment is:
 
-$$
+```math
 \mathbf{q} = \mathbf{a} + t\mathbf{u}
-$$
+```
 
 The distance from point to segment is:
 
-$$
+```math
 d(\mathbf{p},[\mathbf{a},\mathbf{b}])
 =
 \left\lVert \mathbf{p}-\mathbf{q} \right\rVert_2
-$$
+```
 
 For a degenerate segment, the distance is:
 
-$$
+```math
 d(\mathbf{p},[\mathbf{a},\mathbf{b}])
 =
 \left\lVert \mathbf{p}-\mathbf{a} \right\rVert_2
-$$
+```
 
 The code treats a segment as numerically degenerate when:
 
-$$
+```math
 \lVert \mathbf{b}-\mathbf{a}\rVert_2^2
 \le
 \varepsilon_L^2,
 \qquad
 \varepsilon_L = 10^{-6}\ \mathrm{cm}.
-$$
+```
 
 This is a floating-point geometry guard, not a physiological vessel length.
 It corresponds to $10$ nm, far below the resolved vascular geometry in these
@@ -72,13 +72,13 @@ segments.
 
 The squared form used by the spatial index is:
 
-$$
+```math
 d^2
 =
 \left\lVert
 (\mathbf{p}-\mathbf{a}) - t(\mathbf{b}-\mathbf{a})
 \right\rVert_2^2
-$$
+```
 
 These equations appear in `_distance_point_segment_cm`,
 `_nearest_tree_segment_projection`, `_point_seg_dist2`, and
@@ -89,20 +89,20 @@ These equations appear in `_distance_point_segment_cm`,
 For a tree with segment set $S$, the distance from point $\mathbf{p}$ to the
 tree is:
 
-$$
+```math
 d_T(\mathbf{p})
 =
 \min_{s\in S} d(\mathbf{p},s)
-$$
+```
 
 If a seed tree has no segments, its distance is the distance to the root
 vertex:
 
-$$
+```math
 d_T(\mathbf{p})
 =
 \left\lVert \mathbf{p}-\mathbf{x}_{\mathrm{root}} \right\rVert_2
-$$
+```
 
 This is the geometric foundation for territory assignment and candidate anchor
 selection.
@@ -112,9 +112,9 @@ selection.
 When a new branch grows toward target point $\mathbf{p}$, the code finds the
 nearest segment projection $(s,t,\mathbf{q})$. If:
 
-$$
+```math
 t_{\min} < t < t_{\max}
-$$
+```
 
 where $(t_{\min},t_{\max})$ is `anchor_split_range`, the segment is split at
 $\mathbf{q}$ and the new branch attaches at that inserted vertex.
@@ -122,12 +122,12 @@ $\mathbf{q}$ and the new branch attaches at that inserted vertex.
 If the projection lies outside the allowed split interval, the anchor is the
 nearest endpoint:
 
-$$
+```math
 v_{\mathrm{anchor}}
 =
 \arg\min_{v\in\{v_{\mathrm{start}},v_{\mathrm{end}}\}}
 \left\lVert \mathbf{p}-\mathbf{x}_v \right\rVert_2
-$$
+```
 
 Why this equation is used: projection gives the closest geometric attachment to
 an existing tree, while `anchor_split_range` is an input guard that can prevent
@@ -138,18 +138,18 @@ splitting too close to segment endpoints.
 The spatial index partitions space into cubic cells of size $h$. With grid
 origin $\mathbf{o}$, a point is assigned to:
 
-$$
+```math
 c_x =
 \left\lfloor \frac{x-o_x}{h} \right\rfloor + 1
-$$
+```
 
 and similarly for $c_y,c_z$, with clamping to grid bounds.
 
 The default cell size is:
 
-$$
+```math
 h = \max(3\bar{L},0.01)
-$$
+```
 
 where $\bar{L}$ is the mean segment length in centimeters.
 
@@ -158,9 +158,9 @@ bounding box. A point query searches outward in cell rings. After ring $r$, let
 $B_r$ be the exact Euclidean lower bound from the query point to the union of
 all unvisited grid cells. The search stops only when:
 
-$$
+```math
 B_r^2 > d_{\mathrm{best}}^2.
-$$
+```
 
 The bound is computed from the six faces of the visited cell cube and remains
 valid for queries outside the index bounding box. Randomized tests compare
@@ -175,11 +175,11 @@ point.
 After a new branch is added, only new segments are scanned for possible target
 ownership changes:
 
-$$
+```math
 d_{\mathrm{new}}(\mathbf{p})
 =
 \min_{s\in S_{\mathrm{new}}} d(\mathbf{p},s)
-$$
+```
 
 If the new effective distance is smaller than the current stored value, the
 target owner is updated. This is an optimization of the same distance equation,

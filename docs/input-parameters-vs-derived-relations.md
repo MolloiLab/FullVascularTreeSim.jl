@@ -37,17 +37,17 @@ mathematical rules:
 
 ### Domain Volume
 
-$$
+```math
 V =
 N_{\mathrm{vox}}\Delta_x\Delta_y\Delta_z
-$$
+```
 
 ### Surface Normals For Signed Distance
 
 The XCAT surface itself is evaluated from supplied control points
 $\mathbf{P}_{j,i}$ and B-spline basis functions:
 
-$$
+```math
 \mathbf{S}(u,v)
 =
 \sum_{j=1}^{n_v}
@@ -55,17 +55,17 @@ $$
 B^v_{j,p_v}(v)
 B^u_{i,p_u}(u)
 \mathbf{P}_{j,i}.
-$$
+```
 
 Sampled NURBS surface points derive their normals from local parametric
 differentials:
 
-$$
+```math
 \mathbf{n}
 =
 \frac{\partial_u\mathbf{S}\times\partial_v\mathbf{S}}
 {\left\lVert\partial_u\mathbf{S}\times\partial_v\mathbf{S}\right\rVert_2}
-$$
+```
 
 If this differential is degenerate, the code searches nearby stencils on the
 same patch. It does not substitute a fixed global direction.
@@ -77,11 +77,11 @@ as input metadata. They are not used as hidden geometry transforms.
 
 Given supplied root capacity diameter $d_{\mathrm{root}}$:
 
-$$
+```math
 N_{\mathrm{root}}
 =
 N(d_{\mathrm{root}})
-$$
+```
 
 where $N(d)$ is the configured Murray terminal capacity.
 
@@ -90,19 +90,19 @@ where $N(d)$ is the configured Murray terminal capacity.
 For the right-leg workflow, territory distance weights are derived from
 proximal root diameters and then normalized by the maximum:
 
-$$
+```math
 w_t =
 \frac{d_{\mathrm{root},t}}
 {\max_j d_{\mathrm{root},j}}
-$$
+```
 
 The weighted-Voronoi assignment then uses:
 
-$$
+```math
 d^{\mathrm{eff}}_t(\mathbf{x})
 =
 \frac{d_t(\mathbf{x})}{w_t}
-$$
+```
 
 The root diameters are supplied anatomy-derived inputs; the weighted distance
 formula is the simulator's mathematical use of them.
@@ -113,33 +113,33 @@ These quantities are not directly supplied. They are computed by the simulator:
 
 ### Nearest Tree Distance
 
-$$
+```math
 d_t(\mathbf{x})
 =
 \min_{s\in S_t} d(\mathbf{x},s)
-$$
+```
 
 ### Owner
 
-$$
-\operatorname{owner}(\mathbf{x})
+```math
+\mathrm{owner}(\mathbf{x})
 =
 \arg\min_t \frac{d_t(\mathbf{x})}{w_t}
-$$
+```
 
 ### Frontier Eligibility
 
-$$
+```math
 d_{\mathrm{raw}}(\mathbf{x}) > r_{\mathrm{supply}}
-$$
+```
 
 ### Route Path
 
 The route is the shortest feasible graph path under:
 
-$$
+```math
 \sum c_{ij} + \sum P_{\mathrm{turn}}
-$$
+```
 
 subject to route-domain containment.
 
@@ -147,9 +147,9 @@ subject to route-domain containment.
 
 For grown and subdivided segments:
 
-$$
+```math
 d_s = d(N_s)
-$$
+```
 
 where $N_s$ is downstream terminal count.
 

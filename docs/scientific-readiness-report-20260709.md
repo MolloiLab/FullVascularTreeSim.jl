@@ -51,16 +51,16 @@ prediction rule.
 Murray propagation, post-subdivision recompute, streamed recompute, and the
 right-leg restore helper could assign
 
-$$
+```math
 d_s=\max(d_{s,\mathrm{XCAT}},d_{s,\mathrm{Murray}}).
-$$
+```
 
 That made fixed anatomy an optimization variable. Supplied diameters are now
 invariant. Every fixed ancestor has integer capacity
 
-$$
+```math
 N_{s,\max}=\lfloor N(d_{s,\mathrm{XCAT}})\rfloor,
-$$
+```
 
 and incompatible terminal insertion is rejected.
 

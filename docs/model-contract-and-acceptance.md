@@ -31,23 +31,23 @@ inherits the same supplied diameter.
 
 For the 8um / 20M right-leg model:
 
-$$
+```math
 d_f=8\ \mu\mathrm{m},\qquad N_f=20{,}000{,}000,
-$$
+```
 
-$$
+```math
 \bar f=16,\qquad d_g=d_f \bar f^{1/3}=20.1587368\ \mu\mathrm{m},
-$$
+```
 
-$$
+```math
 N_g=\left\lceil\frac{N_f}{f}\right\rceil=1{,}250{,}000.
-$$
+```
 
 The final equal-volume radius is
 
-$$
+```math
 r_f=\left(\frac{3V}{4\pi N_{f,\mathrm{actual}}}\right)^{1/3},
-$$
+```
 
 and the routed-scale radius is $r_g=r_f\bar f^{1/3}$. The launcher sets
 same-batch frontier separation to $r_g$ so stale within-batch distances cannot
@@ -60,23 +60,23 @@ spheres cannot tile three-dimensional tissue. The intermediate routed-scaffold
 p95 gate therefore uses an explicit cubic tessellation benchmark. For an
 equal-volume cube of side
 
-$$
+```math
 a=\left(\frac{V}{N_g}\right)^{1/3},
-$$
+```
 
 the unit-cube p95 radius $q_{0.95}$ solves
 
-$$
+```math
 \frac{4\pi q^3}{3}
 -6\pi h^2\left(q-\frac{h}{3}\right)=0.95,
 \qquad h=q-\frac12,
-$$
+```
 
 in $q\in[1/2,1/\sqrt2]$. Hence
 
-$$
+```math
 r_{g,95}=0.6903584413\,a.
-$$
+```
 
 This is a deterministic geometric quality gate for the coarse scaffold, not a
 biological supply radius and not a fitted tolerance. The final streamed CSV

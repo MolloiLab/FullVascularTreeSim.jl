@@ -8,37 +8,37 @@ terminal coverage in the right-leg 8um workflow.
 For a target tissue volume \(V\) and a terminal count \(N\), the model's
 auto supply radius is
 
-$$
+```math
 r_{\mathrm{supply}}
 =
 \left(\frac{3V}{4\pi N}\right)^{1/3}.
-$$
+```
 
 For the full right-leg target volume used in the 8um run,
 
-$$
+```math
 V \approx 12909.839\ \mathrm{cm}^3.
-$$
+```
 
 For \(N=20{,}000{,}000\) final terminals,
 
-$$
+```math
 r_{\mathrm{supply}}
 \approx
 0.0536\ \mathrm{cm}
 =
 0.536\ \mathrm{mm}.
-$$
+```
 
 Using the routed 200um scaffold count \(N=1221\) gives
 
-$$
+```math
 r_{\mathrm{supply}}
 \approx
 1.3616\ \mathrm{cm}
 =
 13.616\ \mathrm{mm},
-$$
+```
 
 This is the correct characteristic scale for the 200um scaffold, but it is not
 the final 8um acceptance scale. A final 8um claim still requires the independent
@@ -47,23 +47,23 @@ the final 8um acceptance scale. A final 8um claim still requires the independent
 For the selected nominal 20um scaffold, each routed terminal produces 16 final
 8um leaves. The exact Murray-equivalent routed-bed diameter is
 
-$$
+```math
 d_{\mathrm{growth}}=8\,\mu\mathrm{m}\;16^{1/3}
 =20.1587\,\mu\mathrm{m},
-$$
+```
 
 so integer subdivision neither creates nor destroys diameter capacity. The two
 spatial scales are
 
-$$
+```math
 r_{\mathrm{final}}=0.536\ \mathrm{mm},
-$$
+```
 
-$$
+```math
 r_{\mathrm{growth}}
 =r_{\mathrm{final}}16^{1/3}
 \approx1.351\ \mathrm{mm}.
-$$
+```
 
 ## Routed-Scale Versus Final-Scale Runs
 
@@ -89,21 +89,21 @@ approximations whose acceptability is decided only by final geometry.
 
 For `final_subdivision` runs, the final audit radius is based on
 
-$$
+```math
 N_{\mathrm{final}}
 =
 N_{\mathrm{routed}}
 \times
 f_{\mathrm{subdivision}},
-$$
+```
 
 not only \(N_{\mathrm{routed}}\). The routed-growth radius is then derived by
 volume conservation:
 
-$$
+```math
 r_{\mathrm{growth}}
 =r_{\mathrm{final}}f_{\mathrm{subdivision}}^{1/3}.
-$$
+```
 
 This keeps the discretization levels distinct. The scaffold is judged at its
 parent-territory scale, while the subdivided exported geometry is judged at the

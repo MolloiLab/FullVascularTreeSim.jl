@@ -10,9 +10,9 @@ NRRD `space origin` is the physical center of voxel index $(0,0,0)$. For a
 uniformly chosen foreground voxel $\mathbf{i}$ and independent
 $\boldsymbol{\eta}\sim U([-1/2,1/2)^3)$, the physical sample is
 
-$$
+```math
 \mathbf{x}=\mathbf{o}+D(\mathbf{i}+\boldsymbol{\eta}).
-$$
+```
 
 Sampling is with replacement, so the audit points are iid uniform samples of
 the target voxel volume. The writer converts the simulator's lower-corner
@@ -22,19 +22,19 @@ origin to the NRRD center-origin convention by adding half a voxel.
 
 For a segment primitive with midpoint $\mathbf{m}$ and half-length $h$,
 
-$$
+```math
 d(\mathbf{x},s)\ge
 \max(\lVert\mathbf{x}-\mathbf{m}\rVert_2-h,0).
-$$
+```
 
 Long CSV rows are split into collinear primitives no longer than a declared
 index length (1 mm by default). This preserves the represented geometry. A
 KD-tree returns the $k$ nearest primitive midpoints. After exact
 point-to-segment evaluation gives upper bound $U$, the result is certified when
 
-$$
+```math
 d_k^{\mathrm{mid}}\ge U+h_{\max}.
-$$
+```
 
 Every unqueried primitive then has distance at least $U$. If the inequality is
 not met, $k$ doubles and the proof is repeated. Thus `--segment-stride 1` with
@@ -70,10 +70,10 @@ included, so this catches failures that compact-tree audit files cannot see.
 Let $F_n$ be the empirical CDF of $n$ iid coverage distances. For confidence
 $1-\alpha$, the Dvoretzky-Kiefer-Wolfowitz band is
 
-$$
+```math
 \epsilon=\sqrt{\frac{\log(2/\alpha)}{2n}},\qquad
 \Pr\left(\sup_x|F_n(x)-F(x)|\le\epsilon\right)\ge1-\alpha.
-$$
+```
 
 The reported upper confidence bound for the population p95 is the empirical
 quantile at $0.95+\epsilon$. The launcher uses 200,000 samples and 99%
@@ -83,9 +83,9 @@ declared threshold.
 With `--max-p95-mm auto`, the threshold is the equal-volume radius implied by
 the actual predicted final terminal count $N$ and target volume $V$:
 
-$$
+```math
 r_{\mathrm{eq}}=\left(\frac{3V}{4\pi N}\right)^{1/3}.
-$$
+```
 
 For approximately 12,909.839 cm$^3$ and 20 million terminals this is about
 0.536 mm. This is a geometric design criterion, not a measured biological
