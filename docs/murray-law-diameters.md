@@ -138,12 +138,17 @@ terminal can be added only if:
 ```math
 N_{\mathrm{current}}+1
 \le
-N(d_{\mathrm{root}}) + 0.5
+\left\lfloor N(d_{\mathrm{root}})+\epsilon_N\right\rfloor
 ```
 
-The $0.5$ is a floating-point tolerance. The root capacity diameter is an
-input-derived budget from fixed anatomy or an explicit override; it is not
-invented by the growth algorithm.
+Here $\epsilon_N$ is only a scale-aware floating-point roundoff allowance; it
+is not half a terminal bed. The root capacity diameter is an input-derived
+budget from fixed anatomy or an explicit override; it is not invented by the
+growth algorithm.
+
+```math
+\epsilon_N=16\,\operatorname{eps}\!\left(\max(N(d_{\mathrm{root}}),1)\right).
+```
 
 Why this equation is used: it prevents a seed artery from being assigned more
 terminal beds than its supplied root diameter can support under the configured
@@ -167,6 +172,81 @@ d_s \leftarrow d(N_v)
 During routed growth this makes predicted segment diameter a deterministic
 function of subtree terminal count and the configured diameter law. Supplied
 XCAT diameters are not changed.
+
+### Post-Propagation Geometric Invariant
+
+The pre-insertion route check uses the radii that exist before a terminal is
+added. That is necessary but not sufficient: increasing $N_v$ can enlarge a
+grown ancestor even though its centerline does not move. Let $d_i^+$ denote the
+diameter after the proposed count update. Every non-connected pair that can
+have changed must satisfy:
+
+```math
+\operatorname{dist}(s_i,s_j)
+\ge
+r_i^+ + r_j^+
+=
+\frac{d_i^+ + d_j^+}{2}.
+```
+
+The post-propagation affected set contains both the grown ancestors whose
+Murray diameter is recomputed and every grown segment appended by the
+transaction. The appended grown set includes a distal continuation when an
+existing predicted segment is split as well as the new daughter path. A split
+continuation of supplied XCAT anatomy is not an affected scan origin because it
+only partitions one unchanged fixed capsule; it remains an obstacle to every
+grown scan. Thus pre-existing fixed-fixed anatomy is preserved, while every
+generated-versus-fixed pair is still enforced. The simulator rechecks every
+spatially possible pair containing at least one enlarged ancestor or appended
+grown segment. A previously legal pair containing neither has unchanged
+topology, geometry, and radii, so it cannot become illegal during that
+insertion.
+
+Overlap is exempt only inside the connected junction neighborhood. For two
+rays meeting at angle $\theta$, its geometrically required separation length is:
+
+```math
+s^*=\frac{r_i^+ + r_j^+}{2\sin(\theta/2)}.
+```
+
+If an existing ray has length $\ell_j<s^*$, unresolved separation may be
+delegated only when a real continuation edge leaves its far endpoint; that edge
+is then checked using its own topological gap. If the far endpoint is a
+terminal, the proposal is rejected. Treating a short terminal as an implicit
+continuation would bury a distinct outlet inside the daughter lumen and would
+replace two physical vessels with one fused tube.
+
+For a grown branch attached inside supplied XCAT anatomy, that neighborhood
+also contains the one connected initial prefix of the fixed-capsule union. The
+prefix is recomputed with the enlarged grown radius $r_i^+$ and may be exited
+once. A later contact after any extraluminal gap is not exempt. This is the same
+geometric condition used before insertion; applying a different locality rule
+after Murray propagation would make an unchanged centerline alternate between
+legal and illegal solely because the audit stage changed.
+
+The insertion is a transaction. If any nonlocal pair violates the radius-sum
+inequality after Murray propagation, the new vertices and segments are removed
+and the prior child list, segment endpoint, terminal counts, and diameters are
+restored exactly. This enforces both equations together; it does not weaken the
+Murray law, shrink a physical radius, or reinterpret a collision as an
+anastomosis.
+
+If existing ancestor $s$ causes the rejection, it is geometrically saturated
+for additional downstream demand. For fixed centerlines and nondecreasing
+Murray radii:
+
+```math
+N_s'\ge N_s+1
+\quad\Longrightarrow\quad
+r_s(N_s')\ge r_s(N_s+1).
+```
+
+Therefore an attachment anywhere below $s$ would repeat or worsen the same
+violation. The growth search excludes that descendant attachment subtree and
+selects the nearest remaining legal anchor. Existing vessels in the saturated
+subtree still count toward coverage; only further terminal propagation through
+the blocked ancestor is excluded. This is a monotonic infeasibility proof, not
+a heuristic penalty or a permanent change to supplied anatomy.
 
 ## XCAT Geometry And Diameter Handling
 

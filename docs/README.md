@@ -30,14 +30,20 @@ formulas that `VascularTreeSim.jl` writes for audits or flow-ready CSVs.
 - [routing-and-path-processing.md](routing-and-path-processing.md): exact route
   graph construction, shortest path objective, disabled direction-dependent
   costs, path processing, snapping, and tortuosity guards.
+- [exact-routing-performance.md](exact-routing-performance.md): indexed A*,
+  monotone blocked-edge reuse, exact collision-state reuse, measured speedup,
+  and the evidence-based CPU/GPU boundary.
 - [murray-law-diameters.md](murray-law-diameters.md): Murray diameter law,
   piecewise proximal/distal exponent, terminal capacity, root capacity, and
   branch angle.
 - [hydraulic-costs-and-guards.md](hydraulic-costs-and-guards.md): Poiseuille
   resistance, hydraulic candidate score, and growth-time rejection guards.
 - [terminal-subdivision-and-beds.md](terminal-subdivision-and-beds.md): binary
-  terminal subdivision, child lengths, clipping, L/D splitting, streamed export,
-  and collapsed terminal beds.
+  and demand-conditioned terminal subdivision, child lengths, clipping, L/D
+  splitting, streamed export, and collapsed terminal beds.
+- [capacitated-demand-assignment.md](capacitated-demand-assignment.md): hard
+  inverse-Murray quotas, Euclidean deferred acceptance, exact k-nearest
+  preferences, the construction-radius invariant, and territorial projection.
 - [final-terminal-coverage.md](final-terminal-coverage.md): why final 8um
   coverage must use the final terminal count in the equal-volume supply-radius
   equation, not the coarser routed scaffold count.

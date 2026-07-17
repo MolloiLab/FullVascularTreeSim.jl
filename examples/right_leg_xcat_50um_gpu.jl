@@ -26,7 +26,9 @@ const RIGHT_LEG_50UM_TREE_NAME = "XCATRightLegCorrected50um"
 const RIGHT_LEG_50UM_NRB_COORDINATE_SCALE = 0.1
 const RIGHT_LEG_50UM_NRB_DOMAIN_VOXEL_SPACING_CM = 0.1
 const RIGHT_LEG_50UM_NRB_DOMAIN_SAMPLES = (48, 48)
-const RIGHT_LEG_50UM_EXPLICIT_TERMINAL_UM = 8.0 * cbrt(16.0)
+const RIGHT_LEG_50UM_CONSTRUCTION_QUOTA = 66
+const RIGHT_LEG_50UM_EXPLICIT_TERMINAL_UM =
+    8.0 * cbrt(RIGHT_LEG_50UM_CONSTRUCTION_QUOTA)
 const RIGHT_LEG_50UM_MIN_EXPLICIT_ROUTED_TERMINAL_UM = 20.0
 const RIGHT_LEG_50UM_TERMINAL_BED_LENGTH_CM = 0.05
 const RIGHT_LEG_50UM_DISTAL_MURRAY_GAMMA = 3.0
@@ -78,7 +80,7 @@ const RIGHT_LEG_50UM_TARGET_TISSUE_MODE = "soft"
 const RIGHT_LEG_50UM_TARGET_DEMAND_MODE = "uniform"
 const RIGHT_LEG_50UM_TARGET_DEMAND_PROFILE = "uniform_voxel_volume"
 const RIGHT_LEG_50UM_TARGET_DEMAND_WEIGHTS = "muscle=1.0,nonmuscle_soft=1.0"
-const RIGHT_LEG_50UM_TARGET_SAMPLING_METHOD = "deterministic"
+const RIGHT_LEG_50UM_TARGET_SAMPLING_METHOD = "bcc"
 const RIGHT_LEG_50UM_HYDRAULIC_COST_WEIGHT = 0.0
 const RIGHT_LEG_50UM_HYDRAULIC_RANK_CANDIDATE_FACTOR = 0
 const RIGHT_LEG_50UM_HYDRAULIC_REFERENCE_LENGTH_CM = 1.0
@@ -242,9 +244,11 @@ end
 
 function target_sampling_method_from_env()
     method = lowercase(strip(get(ENV, "VTS_TARGET_SAMPLING_METHOD", RIGHT_LEG_50UM_TARGET_SAMPLING_METHOD)))
-    method in ("deterministic", "systematic", "quadrature", "random", "monte_carlo", "legacy_random") ||
-        error("VTS_TARGET_SAMPLING_METHOD must be deterministic or random, got `$method`")
+    method in ("deterministic", "systematic", "quadrature", "bcc", "body_centered_cubic",
+               "truncated_octahedral", "random", "monte_carlo", "legacy_random") ||
+        error("VTS_TARGET_SAMPLING_METHOD must be deterministic, bcc, or random, got `$method`")
     method in ("systematic", "quadrature") && return "deterministic"
+    method in ("body_centered_cubic", "truncated_octahedral") && return "bcc"
     method in ("monte_carlo", "legacy_random") && return "random"
     return method
 end
@@ -327,6 +331,37 @@ function subdivision_leaf_factor(growth_terminal_cm::Float64, final_terminal_cm:
     return 2 ^ levels
 end
 
+function demand_conditioned_subdivision_capacity(
+        growth_terminal_cm::Float64, final_terminal_cm::Float64;
+        gamma::Float64=3.0,
+        proximal_gamma::Float64=gamma,
+        transition_diameter_cm::Float64=Inf)
+    growth_terminal_cm > 0.0 || error("growth terminal diameter must be positive")
+    final_terminal_cm > 0.0 || error("final terminal diameter must be positive")
+    capacity = murray_terminal_capacity(
+        growth_terminal_cm, final_terminal_cm;
+        gamma=gamma,
+        proximal_gamma=proximal_gamma,
+        transition_diameter_cm=transition_diameter_cm)
+    isfinite(capacity) || error("demand-conditioned terminal capacity must be finite")
+    return max(1, floor(Int, capacity + 16eps(max(capacity, 1.0))))
+end
+
+function enforce_construction_quota(
+        subdivision_factor::Int,
+        construction_quota::Int;
+        active::Bool=true)
+    construction_quota > 0 || error("construction quota must be positive")
+    active || return nothing
+    subdivision_factor >= construction_quota || error(
+        "The routed growth diameter provides hard Murray capacity " *
+        "$(subdivision_factor), below declared construction quota " *
+        "$(construction_quota). Set VTS_EXPLICIT_TERMINAL_UM consistently " *
+        "or explicitly change VTS_CONSTRUCTION_QUOTA for a labeled " *
+        "sensitivity run.")
+    return nothing
+end
+
 function subdivision_chain_diameter_sum_cm(growth_terminal_cm::Float64, final_terminal_cm::Float64;
                                            gamma::Float64=3.0)
     growth_terminal_cm > 0.0 || error("growth terminal diameter must be positive")
@@ -341,10 +376,10 @@ function resolve_subdivision_ld_ratio(value::AbstractString,
                                       final_terminal_cm::Float64,
                                       gamma::Float64,
                                       effective_supply_radius_cm::Float64,
-                                      subdivision_factor::Int)
+                                      mean_leaf_load::Real)
     text = lowercase(strip(String(value)))
     if text in ("auto", "auto_equal_volume", "equal_volume", "equal_volume_reach")
-        if !(final_terminal_cm < growth_terminal_cm) || subdivision_factor <= 1
+        if !(final_terminal_cm < growth_terminal_cm) || mean_leaf_load <= 1
             return RIGHT_LEG_50UM_SUBDIVISION_LD_RATIO,
                 "default; no post-growth subdivision active"
         end
@@ -352,7 +387,8 @@ function resolve_subdivision_ld_ratio(value::AbstractString,
             gamma=gamma)
         chain_diameter_sum_cm > 0.0 ||
             error("Cannot derive subdivision L/D ratio because Murray subdivision depth is zero")
-        parent_territory_radius_cm = effective_supply_radius_cm * cbrt(Float64(subdivision_factor))
+        parent_territory_radius_cm =
+            effective_supply_radius_cm * cbrt(Float64(mean_leaf_load))
         ld_ratio = parent_territory_radius_cm / chain_diameter_sum_cm
         isfinite(ld_ratio) && ld_ratio > 0.0 ||
             error("Derived nonpositive subdivision L/D ratio from equal-volume reach")
@@ -380,8 +416,11 @@ function resolve_growth_target_branches(target_arg::AbstractString,
                                         growth_terminal_cm::Float64,
                                         distal_murray_gamma::Float64,
                                         proximal_murray_gamma::Float64,
-                                        murray_transition_cm::Float64)
+                                        murray_transition_cm::Float64;
+                                        minimum_routed_branches::Int=0)
     subdivision_factor > 0 || error("subdivision_factor must be positive")
+    minimum_routed_branches >= 0 || error(
+        "minimum_routed_branches must be nonnegative")
     requested_count = requested_target_count_from_arg(target_arg)
     if requested_count === nothing
         capacities = [
@@ -400,10 +439,33 @@ function resolve_growth_target_branches(target_arg::AbstractString,
     elseif target_branch_count_mode == "explicit"
         return requested_count, requested_count
     elseif target_branch_count_mode == "final_subdivision"
-        return ceil(Int, requested_count / subdivision_factor), requested_count
+        capacity_minimum = ceil(Int, requested_count / subdivision_factor)
+        return max(capacity_minimum, minimum_routed_branches), requested_count
     else
         error("Unknown target branch count mode `$target_branch_count_mode`")
     end
+end
+
+function projected_final_terminal_count(target_branches::Int,
+                                        subdivision_factor::Int,
+                                        requested_target_count::Union{Nothing, Int},
+                                        target_branch_count_mode::AbstractString,
+                                        subdivision_mode::AbstractString)
+    target_branches > 0 || error("target_branches must be positive")
+    subdivision_factor > 0 || error("subdivision_factor must be positive")
+    if target_branch_count_mode == "final_subdivision" &&
+            subdivision_mode == "demand_conditioned" &&
+            requested_target_count !== nothing
+        return requested_target_count
+    end
+    return target_branches * subdivision_factor
+end
+
+function requires_exact_routed_branch_count(target_branch_count_mode::AbstractString,
+                                            subdivision_mode::AbstractString,
+                                            stream_subdivision_export::Bool)
+    return target_branch_count_mode == "final_subdivision" &&
+        !(subdivision_mode == "demand_conditioned" && stream_subdivision_export)
 end
 
 function root_capacity_branch_caps(names::Vector{String},
@@ -426,19 +488,51 @@ function root_capacity_branch_caps(names::Vector{String},
     return caps
 end
 
+function validate_routed_capacity_contract(target_branches::Int,
+                                           total_root_capacity::Int,
+                                           projected_final_terminals::Int,
+                                           subdivision_factor::Int;
+                                           allow_capacity_limited_target::Bool=false)
+    target_branches > 0 || error("target_branches must be positive")
+    total_root_capacity >= 0 || error("total_root_capacity must be nonnegative")
+    projected_final_terminals > 0 || error("projected_final_terminals must be positive")
+    subdivision_factor > 0 || error("subdivision_factor must be positive")
+
+    aggregate_final_capacity = Int128(total_root_capacity) * Int128(subdivision_factor)
+    aggregate_final_capacity >= projected_final_terminals || error(
+        "The selected roots provide only $(aggregate_final_capacity) final-terminal capacity units " *
+        "($(total_root_capacity) routed outlets x $(subdivision_factor)), below the declared " *
+        "$(projected_final_terminals) final demands. No demand-conserving subdivision is possible " *
+        "without violating the Murray/root-capacity law.")
+    if target_branches <= total_root_capacity
+        return (
+            routed_branch_cap=target_branches,
+            capacity_limited=false,
+            aggregate_final_capacity=aggregate_final_capacity,
+        )
+    end
+
+    allow_capacity_limited_target || error(
+        "Requested $(target_branches) routed growth branches, but the selected roots can support only " *
+        "$(total_root_capacity) at the current growth terminal diameter and Murray/root-capacity law. " *
+        "Capacity-limited growth is permitted only for streamed demand-conditioned final subdivision, " *
+        "where the final demand count and strict requested-cap p95 gate remain unchanged.")
+    return (
+        routed_branch_cap=total_root_capacity,
+        capacity_limited=true,
+        aggregate_final_capacity=aggregate_final_capacity,
+    )
+end
+
 function constrain_branch_caps_to_root_capacity(branch_caps::Dict{String, Int},
                                                 names::Vector{String},
                                                 capacity_caps::Dict{String, Int},
                                                 weights::Dict{String, Float64},
                                                 target_branches::Int)
     total_capacity = sum(get(capacity_caps, name, 0) for name in names)
-    if target_branches > total_capacity
-        error("Requested $(target_branches) explicit growth branches, but the selected roots can support only " *
-              "$(total_capacity) at the current growth terminal diameter and Murray/root-capacity law. " *
-              "This would leave coverage unfinished and produce high p95. Reduce the requested explicit target, " *
-              "select/add more XCAT artery seeds, increase the routed growth terminal diameter, or use the original " *
-              "predictor-style gamma=3 capacity for a baseline run.")
-    end
+    target_branches <= total_capacity || error(
+        "Internal branch-cap allocation exceeds validated root capacity: " *
+        "target=$(target_branches), capacity=$(total_capacity)")
 
     constrained = Dict(name => min(get(branch_caps, name, 0), get(capacity_caps, name, 0)) for name in names)
     remaining = target_branches - sum(values(constrained))
@@ -567,6 +661,31 @@ function crop_target_domain_to_bounds(domain::VoxelShellDomain, bounds)
     println("[target-roi] bounds_cm=$(bounds.lo)->$(bounds.hi) target_voxels=$(after)/$(before)")
     flush(stdout)
     return _domain_with_mask(domain, cropped)
+end
+
+function assert_demand_plan_locality(plan, final_supply_radius_cm::Real)
+    final_supply_radius_cm >= 0.0 ||
+        error("final_supply_radius_cm must be nonnegative")
+    plan.capacity_reassigned_targets == 0 || error(
+        "Demand-conditioned subdivision reassigned " *
+        "$(plan.capacity_reassigned_targets) target(s) away from their nearest " *
+        "routed Voronoi territory. Murray capacity is a construction reserve, " *
+        "not permission to transport tissue demand between territories. Increase " *
+        "VTS_EXPLICIT_TERMINAL_UM while preserving VTS_MIN_ROUTED_BRANCHES.")
+    tolerance_cm = 64.0 * eps(Float64) * max(Float64(final_supply_radius_cm), 1.0)
+    plan.max_territory_projection_cm <= final_supply_radius_cm + tolerance_cm || error(
+        "Demand-conditioned subdivision required a maximum Voronoi outlet " *
+        "projection of $(round(10.0 * plan.max_territory_projection_cm; digits=6)) mm, " *
+        "exceeding the declared final supply radius " *
+        "$(round(10.0 * final_supply_radius_cm; digits=6)) mm. The endpoint " *
+        "correction is larger than the model's final spatial-resolution scale.")
+    plan.max_demand_endpoint_offset_cm <= final_supply_radius_cm + tolerance_cm || error(
+        "Demand-conditioned subdivision required a maximum collision-driven " *
+        "outlet displacement of " *
+        "$(round(10.0 * plan.max_demand_endpoint_offset_cm; digits=6)) mm, " *
+        "exceeding the declared final supply radius " *
+        "$(round(10.0 * final_supply_radius_cm; digits=6)) mm.")
+    return plan
 end
 
 function nrb_target_partition_domains(target_domain::VoxelShellDomain,
@@ -854,8 +973,18 @@ function write_right_leg_full_summary(path::AbstractString,
                                       streamed_graph_waypoint_segments::Union{Nothing, Int},
                                       streamed_collision_offset_routes::Union{Nothing, Int},
                                       streamed_displaced_demand_endpoints::Union{Nothing, Int},
+                                      streamed_compact_lumen_territory_exceptions::Union{Nothing, Int},
+                                      streamed_compact_lumen_subvoxel_routes::Union{Nothing, Int},
+                                      streamed_territory_projected_demand_endpoints::Union{Nothing, Int},
+                                      streamed_total_terminal_capacity::Union{Nothing, Int128},
+                                      streamed_capacity_spare::Union{Nothing, Int128},
+                                      streamed_capacity_reassigned_targets::Union{Nothing, Int},
+                                      streamed_assignment_candidate_count::Union{Nothing, Int},
+                                      streamed_assignment_proposals::Union{Nothing, Int},
+                                      streamed_max_assignment_distance_cm::Union{Nothing, Float64},
                                       streamed_max_collision_offset_cm::Union{Nothing, Float64},
                                       streamed_max_demand_endpoint_offset_cm::Union{Nothing, Float64},
+                                      streamed_max_territory_projection_cm::Union{Nothing, Float64},
                                       streamed_arterial_rows::Union{Nothing, Int},
                                       streamed_arterial_logical_generated::Union{Nothing, Int},
                                       streamed_arterial_physical_generated::Union{Nothing, Int},
@@ -962,8 +1091,10 @@ function write_right_leg_full_summary(path::AbstractString,
         println(io, "- Projected final terminal count: $(projected_final_terminals)")
         println(io, "- Supply-radius terminal count: $(supply_radius_terminal_count)")
         println(io, "- Adaptive territory branch caps: $(adaptive_branch_caps)")
-        println(io, "- Flow-ready hemodynamic export explicit minimum diameter: $(round(flow_explicit_min_diameter_um; digits=3)) um")
-        println(io, "- Combined geometry CSV includes fixed XCAT veins for visualization/reference; arterial flow should use the arterial/hemodynamic CSV exports.")
+        println(io, "- Compact routed-scaffold hemodynamic threshold: $(round(flow_explicit_min_diameter_um; digits=3)) um")
+        println(io, "- Complete FlowSim geometry input: the full arterial segment CSV. In streamed subdivision runs it includes every materialized distal row.")
+        println(io, "- Hemodynamic and topology CSV scope: compact routed scaffold only; streamed post-growth subdivision rows are excluded, so these files are diagnostics rather than a complete 8 um flow network.")
+        println(io, "- Combined geometry CSV scope: compact arterial scaffold plus fixed XCAT veins for visualization/reference; it is not an arterial FlowSim input.")
         println(io, "- Full combined segment CSV exported: $(full_geometry_exported)")
         println(io, "- Full arterial segment CSV exported: $(full_arterial_exported)")
         println(io, "- Streamed post-growth arterial subdivision export: $(stream_subdivision_export)")
@@ -979,8 +1110,18 @@ function write_right_leg_full_summary(path::AbstractString,
             println(io, "- Streamed nonconvex groups routed on the route graph: $(streamed_graph_routed_groups)")
             println(io, "- Streamed graph-routing waypoint segments: $(streamed_graph_waypoint_segments)")
             println(io, "- Streamed subvoxel collision-offset routes: $(streamed_collision_offset_routes)")
-            println(io, "- Streamed displaced demand endpoints: $(streamed_displaced_demand_endpoints)")
+            println(io, "- Streamed collision-displaced demand endpoints: $(streamed_displaced_demand_endpoints)")
+            println(io, "- Streamed compact-lumen territory exceptions: $(streamed_compact_lumen_territory_exceptions)")
+            println(io, "- Streamed compact-lumen local subvoxel routes: $(streamed_compact_lumen_subvoxel_routes)")
+            println(io, "- Streamed minimum-displacement Voronoi-projected outlets: $(streamed_territory_projected_demand_endpoints)")
+            println(io, "- Streamed hard Murray terminal capacity: $(streamed_total_terminal_capacity)")
+            println(io, "- Streamed unused hard Murray capacity: $(streamed_capacity_spare)")
+            println(io, "- Streamed demands reassigned from their nearest terminal by capacity matching: $(streamed_capacity_reassigned_targets)")
+            println(io, "- Streamed exact nearest-terminal candidate count used by matching: $(streamed_assignment_candidate_count)")
+            println(io, "- Streamed deferred-acceptance proposals: $(streamed_assignment_proposals)")
+            println(io, "- Streamed maximum assigned demand-to-terminal distance: $(round(streamed_max_assignment_distance_cm * 10; digits=6)) mm")
             println(io, "- Streamed maximum collision offset: $(round(streamed_max_collision_offset_cm * 10; digits=4)) mm")
+            println(io, "- Streamed maximum Voronoi outlet projection: $(round(streamed_max_territory_projection_cm * 10; digits=6)) mm")
             println(io, "- Streamed maximum demand-endpoint offset: $(round(streamed_max_demand_endpoint_offset_cm * 10; digits=4)) mm")
         end
         if streamed_arterial_rows !== nothing
@@ -1086,7 +1227,7 @@ function write_right_leg_full_summary(path::AbstractString,
         println(io, "- Terminal bifurcation split fraction: $(terminal_bifurcation_split_fraction) (0.5 = symmetric no-prior split)")
         println(io, "- Snap terminal to target: $(snap_terminal_to_target)")
         println(io, "- Maximum terminal snap: $(round(max_terminal_snap_cm * 10; digits=3)) mm")
-        println(io, "- Maximum external anchor entry gap: $(round(max_anchor_gap_cm * 10; digits=3)) mm")
+        println(io, "- Maximum external free-space entry gap beyond parent lumen: $(round(max_anchor_gap_cm * 10; digits=3)) mm")
         println(io, "- Indexed anchor lookup: $(use_indexed_anchor)")
         println(io, "- A* routing: $(use_astar_routing)")
         println(io, "- Frontier candidate factor: $(frontier_candidate_factor)")
@@ -1205,6 +1346,10 @@ function main_right_leg_xcat_50um_gpu()
     fixed_vein_min_length_cm = length(ARGS) >= 23 ? parse(Float64, ARGS[23]) : RIGHT_LEG_50UM_FIXED_VEIN_MIN_LENGTH_CM
     biology_first = parse_bool_arg(get(ENV, "VTS_BIOLOGY_FIRST", string(RIGHT_LEG_50UM_BIOLOGY_FIRST)))
     target_branch_count_mode = target_branch_count_mode_from_env(biology_first)
+    minimum_routed_branches = parse(Int,
+        get(ENV, "VTS_MIN_ROUTED_BRANCHES", "0"))
+    minimum_routed_branches >= 0 ||
+        error("VTS_MIN_ROUTED_BRANCHES must be nonnegative")
     stop_on_coverage_goal = target_branch_count_mode != "final_subdivision"
     allow_post_growth_subdivision = parse_bool_arg(get(ENV, "VTS_ALLOW_POST_GROWTH_SUBDIVISION",
         biology_first ? "false" : string(RIGHT_LEG_50UM_ALLOW_POST_GROWTH_SUBDIVISION)))
@@ -1265,6 +1410,8 @@ function main_right_leg_xcat_50um_gpu()
         string(max(terminal_um, min_explicit_routed_terminal_um)) :
         string(RIGHT_LEG_50UM_EXPLICIT_TERMINAL_UM)
     explicit_terminal_um = parse(Float64, get(ENV, "VTS_EXPLICIT_TERMINAL_UM", explicit_terminal_default))
+    construction_quota = parse(Int, get(ENV, "VTS_CONSTRUCTION_QUOTA",
+        string(RIGHT_LEG_50UM_CONSTRUCTION_QUOTA)))
     terminal_bed_diameter_um = parse(Float64, get(ENV, "VTS_TERMINAL_BED_DIAMETER_UM", string(terminal_um)))
     terminal_bed_length_cm = parse(Float64, get(ENV, "VTS_TERMINAL_BED_LENGTH_CM", string(RIGHT_LEG_50UM_TERMINAL_BED_LENGTH_CM)))
     flow_explicit_min_default = biology_first ? string(explicit_terminal_um) : string(RIGHT_LEG_50UM_FLOW_EXPLICIT_MIN_DIAMETER_UM)
@@ -1474,8 +1621,18 @@ function main_right_leg_xcat_50um_gpu()
     # the requested count is the routed CCO branch budget before subdivision.
     # `final_subdivision` means the requested count is the post-subdivision leaf
     # count and must be back-computed by the actual binary leaf multiplier.
-    subdivision_factor = subdivision_leaf_factor(growth_terminal_cm, final_terminal_cm;
-        gamma=distal_murray_gamma)
+    subdivision_factor = subdivision_mode == "demand_conditioned" ?
+        demand_conditioned_subdivision_capacity(
+            growth_terminal_cm, final_terminal_cm;
+            gamma=distal_murray_gamma,
+            proximal_gamma=proximal_murray_gamma,
+            transition_diameter_cm=murray_transition_cm) :
+        subdivision_leaf_factor(growth_terminal_cm, final_terminal_cm;
+            gamma=distal_murray_gamma)
+    enforce_construction_quota(
+        subdivision_factor, construction_quota;
+        active=target_branch_count_mode == "final_subdivision" &&
+            subdivision_mode == "demand_conditioned")
     target_branches, requested_target_count = resolve_growth_target_branches(
         target_arg,
         target_branch_count_mode,
@@ -1484,9 +1641,14 @@ function main_right_leg_xcat_50um_gpu()
         growth_terminal_cm,
         distal_murray_gamma,
         proximal_murray_gamma,
-        murray_transition_cm)
-    unconstrained_branch_caps = branch_caps_from_weights(growth_tree_names,
-        [capacity_weights[name] for name in growth_tree_names], target_branches)
+        murray_transition_cm;
+        minimum_routed_branches=minimum_routed_branches)
+    projected_final_terminals = projected_final_terminal_count(
+        target_branches,
+        subdivision_factor,
+        requested_target_count,
+        target_branch_count_mode,
+        subdivision_mode)
     root_capacity_caps = root_capacity_branch_caps(
         growth_tree_names,
         root_diameters,
@@ -1495,17 +1657,29 @@ function main_right_leg_xcat_50um_gpu()
         distal_murray_gamma,
         proximal_murray_gamma,
         murray_transition_cm)
+    capacity_contract = validate_routed_capacity_contract(
+        target_branches,
+        sum(values(root_capacity_caps)),
+        projected_final_terminals,
+        subdivision_factor;
+        allow_capacity_limited_target=
+            target_branch_count_mode == "final_subdivision" &&
+            subdivision_mode == "demand_conditioned" &&
+            stream_subdivision_export)
+    routed_branch_cap = capacity_contract.routed_branch_cap
+    unconstrained_branch_caps = branch_caps_from_weights(growth_tree_names,
+        [capacity_weights[name] for name in growth_tree_names], routed_branch_cap)
     branch_caps = constrain_branch_caps_to_root_capacity(
         unconstrained_branch_caps,
         growth_tree_names,
         root_capacity_caps,
         capacity_weights,
-        target_branches)
-    # Projected post-subdivision terminal count = grown branches x per-terminal subdivision
-    # leaves. The `auto` branch sizes target_branches to the GROWTH stage only, so without
-    # this guard the subdivision can materialize hundreds of millions of segments while
-    # coverage_count stays small and the coverage check below misses it.
-    projected_final_terminals = target_branches * subdivision_factor
+        routed_branch_cap)
+    # Symmetric subdivision has a fixed leaf multiplier. Demand-conditioned
+    # subdivision instead conserves the explicit demand-point count exactly and
+    # assigns a variable positive number of leaves to each routed terminal.
+    mean_final_leaves_per_routed_terminal =
+        projected_final_terminals / target_branches
     supply_radius_terminal_count = target_branch_count_mode == "final_subdivision" ?
         projected_final_terminals : target_branches
     target_volume_cm3 = domain_volume_cm3(domain)
@@ -1515,10 +1689,12 @@ function main_right_leg_xcat_50um_gpu()
             supply_radius_terminal_count;
             count_basis=target_branch_count_mode == "final_subdivision" ?
                 "projected final terminal count" : "routed growth terminal count")
-    if target_branch_count_mode == "final_subdivision" && subdivision_factor > 1
-        growth_supply_radius_cm = effective_supply_radius_cm * cbrt(Float64(subdivision_factor))
+    if target_branch_count_mode == "final_subdivision" &&
+            mean_final_leaves_per_routed_terminal > 1
+        growth_supply_radius_cm = effective_supply_radius_cm *
+            cbrt(mean_final_leaves_per_routed_terminal)
         growth_supply_radius_basis =
-            "final-geometry supply radius x cube root of subdivision leaf factor ($(subdivision_factor))"
+            "final-geometry supply radius x cube root of mean final leaves per routed terminal ($(round(mean_final_leaves_per_routed_terminal; digits=6)))"
     else
         growth_supply_radius_cm = effective_supply_radius_cm
         growth_supply_radius_basis = effective_supply_radius_basis
@@ -1545,7 +1721,7 @@ function main_right_leg_xcat_50um_gpu()
         final_terminal_cm,
         distal_murray_gamma,
         effective_supply_radius_cm,
-        subdivision_factor)
+        mean_final_leaves_per_routed_terminal)
     coverage_count_override = strip(get(ENV, "VTS_COVERAGE_SAMPLE_COUNT",
         get(ENV, "VTS_COVERAGE_COUNT", "")))
     coverage_count_basis = ""
@@ -1582,6 +1758,8 @@ function main_right_leg_xcat_50um_gpu()
     println("Biology-first mode: $(biology_first)")
     println("Final terminal diameter: $(terminal_um) um")
     println("Explicit routed growth terminal diameter: $(round(growth_terminal_cm * 1e4; digits=3)) um")
+    println("Declared construction quota: $(construction_quota)")
+    println("Realized routed-terminal hard capacity: $(subdivision_factor)")
     println("Terminal bed mode: $(terminal_bed_mode)")
     terminal_bed_mode &&
         println("Terminal microvascular bed diameter: $(round(terminal_bed_diameter_um; digits=3)) um")
@@ -1603,6 +1781,7 @@ function main_right_leg_xcat_50um_gpu()
     println("Post-growth subdivision clip orientation attempts: $(subdivision_clip_orientation_attempts)")
     println("Subdivide fixed XCAT-only terminal outlets: $(subdivide_xcat_terminals)")
     println("Target branch count mode: $(target_branch_count_mode)")
+    println("Minimum routed branch count: $(minimum_routed_branches)")
     println("Stop growth when coverage first passes: $(stop_on_coverage_goal)")
     println("Requested target count: $(requested_target_count === nothing ? "auto" : string(requested_target_count))")
     println("Adaptive branch caps: $(adaptive_branch_caps)")
@@ -1611,7 +1790,9 @@ function main_right_leg_xcat_50um_gpu()
     println("Growth seeds: " * join([path.surface for path in growth_artery_paths], ", "))
     println("Seed proximal capacity diameters: " * join(["$(round(trees[name].root_diameter_cm * 10; digits=3)) mm" for name in growth_tree_names], ", "))
     println("Target added routed-growth branches: $(target_branches)")
+    println("Murray-limited routed branch cap: $(routed_branch_cap) capacity_limited=$(capacity_contract.capacity_limited) aggregate_final_capacity=$(capacity_contract.aggregate_final_capacity)")
     println("Projected final terminal count: $(projected_final_terminals)")
+    println("Mean final leaves per routed terminal: $(round(mean_final_leaves_per_routed_terminal; digits=6))")
     println("Supply-radius terminal count: $(supply_radius_terminal_count)")
     println("Total root capacity at routed-growth diameter: $(sum(root_capacity_caps[name] for name in growth_tree_names))")
     println("Per-seed root capacities: " * join(["$(name)=$(root_capacity_caps[name])" for name in growth_tree_names], ", "))
@@ -1681,7 +1862,7 @@ function main_right_leg_xcat_50um_gpu()
     println("Terminal-path audit includes segment chains: $(terminal_path_audit_include_segments)")
     println("Snap terminal to target: $(snap_terminal_to_target)")
     println("Maximum terminal snap: $(round(max_terminal_snap_cm * 10; digits=3)) mm")
-    println("Maximum external anchor entry gap: $(round(max_anchor_gap_cm * 10; digits=3)) mm")
+    println("Maximum external free-space entry gap beyond parent lumen: $(round(max_anchor_gap_cm * 10; digits=3)) mm")
     println("Indexed anchor lookup: $(use_indexed_anchor)")
     println("A* routing: $(use_astar_routing)")
     println("Frontier candidate factor: $(frontier_candidate_factor)")
@@ -1803,11 +1984,20 @@ function main_right_leg_xcat_50um_gpu()
               "p95=$(stats.p95) cm, required_p95<=$(stats.target_p95_distance_cm) cm, " *
               "unused_branch_cap=$(stats.branch_cap_unfilled). The run remains diagnostic only.")
     end
-    if target_branch_count_mode == "final_subdivision" && stats.branch_cap_unfilled != 0
+    if requires_exact_routed_branch_count(
+            target_branch_count_mode, subdivision_mode, stream_subdivision_export) &&
+            stats.branch_cap_unfilled != 0
         error("Production terminal-count guard failed before subdivision/export: " *
               "$(stats.branch_cap_unfilled) routed beds remain unfilled, " *
               "stop_reason=$(stats.stop_reason). A requested final terminal count is an input, " *
               "not a soft coverage target.")
+    elseif target_branch_count_mode == "final_subdivision" &&
+            stats.branch_cap_unfilled != 0
+        println("[growth] $(stats.branch_cap_unfilled) routed-branch slots were unused; " *
+                "continuation is conditional on the subdivision planner proving that " *
+                "the realized compact terminals have at least $(projected_final_terminals) " *
+                "units of hard Murray capacity. Demand conservation alone is not sufficient.")
+        flush(stdout)
     end
     route_repair_stats = Dict{String, NamedTuple}()
     stream_subdivision_plans = Any[]
@@ -1820,8 +2010,18 @@ function main_right_leg_xcat_50um_gpu()
     streamed_graph_waypoint_segments = nothing
     streamed_collision_offset_routes = nothing
     streamed_displaced_demand_endpoints = nothing
+    streamed_compact_lumen_territory_exceptions = nothing
+    streamed_compact_lumen_subvoxel_routes = nothing
+    streamed_territory_projected_demand_endpoints = nothing
+    streamed_total_terminal_capacity = nothing
+    streamed_capacity_spare = nothing
+    streamed_capacity_reassigned_targets = nothing
+    streamed_assignment_candidate_count = nothing
+    streamed_assignment_proposals = nothing
+    streamed_max_assignment_distance_cm = nothing
     streamed_max_collision_offset_cm = nothing
     streamed_max_demand_endpoint_offset_cm = nothing
+    streamed_max_territory_projection_cm = nothing
     subdivision_mode == "demand_conditioned" && length(growth_tree_names) != 1 &&
         error("Demand-conditioned right-leg subdivision currently requires one connected arterial scaffold")
     for name in growth_tree_names
@@ -1837,8 +2037,7 @@ function main_right_leg_xcat_50um_gpu()
         assert_growth_domain!(trees[name], route_domain;
             max_xcat_entry_gap_cm=max_anchor_gap_cm)
         if stream_subdivision_export
-            push!(stream_subdivision_plans,
-                prepare_streamed_terminal_subdivision!(trees[name];
+            plan = prepare_streamed_terminal_subdivision!(trees[name];
                     target_diameter_cm=final_terminal_cm,
                     gamma=distal_murray_gamma,
                     proximal_gamma=proximal_murray_gamma,
@@ -1850,8 +2049,14 @@ function main_right_leg_xcat_50um_gpu()
                     skip_xcat=true,
                     domain=route_domain,
                     routing_graph=route_graph,
+                    maximum_nearest_reassignments=0,
+                    maximum_demand_endpoint_offset_cm=
+                        effective_supply_radius_cm,
                     target_points_cm=subdivision_mode == "demand_conditioned" ?
-                        coverage_points : nothing))
+                        coverage_points : nothing)
+            subdivision_mode == "demand_conditioned" &&
+                assert_demand_plan_locality(plan, effective_supply_radius_cm)
+            push!(stream_subdivision_plans, plan)
         elseif final_terminal_cm < growth_terminal_cm && allow_post_growth_subdivision
             subdivide_terminals!(trees[name];
                 target_diameter_cm=final_terminal_cm,
@@ -1881,10 +2086,20 @@ function main_right_leg_xcat_50um_gpu()
         streamed_graph_waypoint_segments = sum((plan.graph_waypoint_segments for plan in stream_subdivision_plans); init=0)
         streamed_collision_offset_routes = sum((plan.collision_offset_routes for plan in stream_subdivision_plans); init=0)
         streamed_displaced_demand_endpoints = sum((plan.displaced_demand_endpoints for plan in stream_subdivision_plans); init=0)
+        streamed_compact_lumen_territory_exceptions = sum((plan.compact_lumen_territory_exceptions for plan in stream_subdivision_plans); init=0)
+        streamed_compact_lumen_subvoxel_routes = sum((plan.compact_lumen_subvoxel_routes for plan in stream_subdivision_plans); init=0)
+        streamed_territory_projected_demand_endpoints = sum((plan.territory_projected_demand_endpoints for plan in stream_subdivision_plans); init=0)
+        streamed_total_terminal_capacity = sum((plan.total_terminal_capacity for plan in stream_subdivision_plans); init=Int128(0))
+        streamed_capacity_spare = sum((plan.capacity_spare for plan in stream_subdivision_plans); init=Int128(0))
+        streamed_capacity_reassigned_targets = sum((plan.capacity_reassigned_targets for plan in stream_subdivision_plans); init=0)
+        streamed_assignment_candidate_count = maximum((plan.assignment_candidate_count for plan in stream_subdivision_plans); init=0)
+        streamed_assignment_proposals = sum((plan.assignment_proposals for plan in stream_subdivision_plans); init=0)
+        streamed_max_assignment_distance_cm = maximum((plan.max_assignment_distance_cm for plan in stream_subdivision_plans); init=0.0)
         streamed_max_collision_offset_cm = maximum((plan.max_collision_offset_cm for plan in stream_subdivision_plans); init=0.0)
         streamed_max_demand_endpoint_offset_cm = maximum((plan.max_demand_endpoint_offset_cm for plan in stream_subdivision_plans); init=0.0)
+        streamed_max_territory_projection_cm = maximum((plan.max_territory_projection_cm for plan in stream_subdivision_plans); init=0.0)
         streamed_fraction = streamed_final_leaf_terminals / max(projected_final_terminals, 1)
-        println("[stream-subdivide-plan] actual_final_leaves=$(streamed_final_leaf_terminals) projected_final_leaves=$(projected_final_terminals) fraction=$(round(streamed_fraction; digits=6)) boundary_steered=$(streamed_boundary_steered) boundary_shortened=$(streamed_boundary_shortened) unplaceable=$(streamed_unplaceable_branches) legal_target_fallbacks=$(streamed_legal_target_fallbacks) graph_routed_groups=$(streamed_graph_routed_groups) graph_waypoint_segments=$(streamed_graph_waypoint_segments) collision_offset_routes=$(streamed_collision_offset_routes) displaced_demand_endpoints=$(streamed_displaced_demand_endpoints) max_collision_offset_mm=$(round(streamed_max_collision_offset_cm * 10; digits=4)) min_fraction=$(min_streamed_final_leaf_fraction)")
+        println("[stream-subdivide-plan] actual_final_leaves=$(streamed_final_leaf_terminals) projected_final_leaves=$(projected_final_terminals) fraction=$(round(streamed_fraction; digits=6)) hard_capacity=$(streamed_total_terminal_capacity) capacity_spare=$(streamed_capacity_spare) capacity_reassigned_targets=$(streamed_capacity_reassigned_targets) assignment_candidate_count=$(streamed_assignment_candidate_count) assignment_proposals=$(streamed_assignment_proposals) max_assignment_distance_mm=$(round(streamed_max_assignment_distance_cm * 10; digits=6)) boundary_steered=$(streamed_boundary_steered) boundary_shortened=$(streamed_boundary_shortened) unplaceable=$(streamed_unplaceable_branches) legal_target_fallbacks=$(streamed_legal_target_fallbacks) graph_routed_groups=$(streamed_graph_routed_groups) graph_waypoint_segments=$(streamed_graph_waypoint_segments) collision_offset_routes=$(streamed_collision_offset_routes) collision_displaced_demand_endpoints=$(streamed_displaced_demand_endpoints) compact_lumen_territory_exceptions=$(streamed_compact_lumen_territory_exceptions) compact_lumen_subvoxel_routes=$(streamed_compact_lumen_subvoxel_routes) territory_projected_demand_endpoints=$(streamed_territory_projected_demand_endpoints) max_collision_offset_mm=$(round(streamed_max_collision_offset_cm * 10; digits=4)) max_territory_projection_mm=$(round(streamed_max_territory_projection_cm * 10; digits=6)) min_fraction=$(min_streamed_final_leaf_fraction)")
         flush(stdout)
         if target_branch_count_mode == "final_subdivision" &&
            min_streamed_final_leaf_fraction > 0.0 &&
@@ -1901,13 +2116,9 @@ function main_right_leg_xcat_50um_gpu()
     route_repair_max_shift_cm = isempty(route_repair_stats) ? 0.0 :
         maximum(stat.max_shift_cm for stat in values(route_repair_stats))
     println("[route postcheck] posthoc_repair=$(allow_posthoc_route_repair) repaired=$(route_repair_total) skipped=$(route_repair_skipped) max_shift=$(round(route_repair_max_shift_cm * 10; digits=3)) mm")
-    if arterial_scaffold_mode == "connected"
-        restore_xcat_seed_diameters!(trees[only(growth_tree_names)], scaffold_ordered_paths)
-    else
-        for (path, name) in zip(growth_artery_paths, growth_tree_names)
-            restore_xcat_seed_diameters!(trees[name], [path])
-        end
-    end
+    # Fixed XCAT segment diameters are immutable piecewise-constant inputs.
+    # Topological attachment may partition a segment, but re-interpolating the
+    # resulting pieces here would alter anatomy after collision planning.
     for name in growth_tree_names
         assert_tree_topology!(trees[name])
         assert_fixed_segment_capacity!(trees[name];
@@ -1984,9 +2195,10 @@ function main_right_leg_xcat_50um_gpu()
             write_arterial_growth_csv(arterial_csv_path, RIGHT_LEG_50UM_TREE_NAME, tree)
         end
     else
-        println("[export] skipped full arterial CSV; hemodynamic export remains enabled. Set VTS_EXPORT_FULL_ARTERIAL_CSV=true to write $(arterial_csv_path)")
+        println("[export] skipped the complete arterial geometry CSV. Any compact hemodynamic diagnostic written by this run is not a substitute. Set VTS_EXPORT_FULL_ARTERIAL_CSV=true to write $(arterial_csv_path)")
     end
     if emit_hemodynamic_csv
+        println("[export-contract] writing compact routed-scaffold hemodynamic diagnostics; streamed post-growth subdivision rows are not represented")
         write_hemodynamic_tree_csv(hemodynamic_csv_path, RIGHT_LEG_50UM_TREE_NAME, tree;
             min_explicit_diameter_um=flow_explicit_min_diameter_um, viscosity_poise=blood_viscosity_poise)
     else
@@ -2160,8 +2372,18 @@ function main_right_leg_xcat_50um_gpu()
         streamed_graph_waypoint_segments=streamed_graph_waypoint_segments,
         streamed_collision_offset_routes=streamed_collision_offset_routes,
         streamed_displaced_demand_endpoints=streamed_displaced_demand_endpoints,
+        streamed_compact_lumen_territory_exceptions=streamed_compact_lumen_territory_exceptions,
+        streamed_compact_lumen_subvoxel_routes=streamed_compact_lumen_subvoxel_routes,
+        streamed_territory_projected_demand_endpoints=streamed_territory_projected_demand_endpoints,
+        streamed_total_terminal_capacity=streamed_total_terminal_capacity,
+        streamed_capacity_spare=streamed_capacity_spare,
+        streamed_capacity_reassigned_targets=streamed_capacity_reassigned_targets,
+        streamed_assignment_candidate_count=streamed_assignment_candidate_count,
+        streamed_assignment_proposals=streamed_assignment_proposals,
+        streamed_max_assignment_distance_cm=streamed_max_assignment_distance_cm,
         streamed_max_collision_offset_cm=streamed_max_collision_offset_cm,
         streamed_max_demand_endpoint_offset_cm=streamed_max_demand_endpoint_offset_cm,
+        streamed_max_territory_projection_cm=streamed_max_territory_projection_cm,
         streamed_arterial_rows=streamed_arterial_export_stats === nothing ? nothing : streamed_arterial_export_stats.rows,
         streamed_arterial_logical_generated=streamed_arterial_export_stats === nothing ? nothing : streamed_arterial_export_stats.logical_generated_segments,
         streamed_arterial_physical_generated=streamed_arterial_export_stats === nothing ? nothing : streamed_arterial_export_stats.physical_generated_rows,
@@ -2186,13 +2408,13 @@ function main_right_leg_xcat_50um_gpu()
     println("  xcat structural/fixed segments exported = $(count(tree.is_xcat))")
     println("  fixed non-growth artery segments = $(artery_overlay_segments)")
     println("  fixed vein segments       = $(vein_overlay_segments)")
-    println("  total segments exported   = $(length(tree.segment_start))")
+    println("  compact routed-tree segments = $(length(tree.segment_start))")
     if streamed_arterial_export_stats !== nothing
         println("  streamed arterial CSV rows = $(streamed_arterial_export_stats.rows)")
         println("  streamed logical subdivision segments = $(streamed_arterial_export_stats.logical_generated_segments)")
         println("  streamed physical rows after L/D splitting = $(streamed_arterial_export_stats.physical_generated_rows)")
     end
-    println("  flow explicit min diameter = $(round(flow_explicit_min_diameter_um; digits=3)) um")
+    println("  compact hemodynamic threshold = $(round(flow_explicit_min_diameter_um; digits=3)) um")
     println("  min diameter              = $(round(minimum(tree.segment_diameter_cm) * 1e4; digits=1)) um")
     println("  max diameter              = $(round(maximum(tree.segment_diameter_cm) * 10; digits=2)) mm")
     println("  p95 coverage              = $(round(stats.p95 * 10; digits=2)) mm")

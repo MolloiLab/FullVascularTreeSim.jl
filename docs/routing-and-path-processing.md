@@ -124,6 +124,26 @@ nonzero value. Re-enabling curvature cost requires a directed-edge state graph.
 
 ## Shortest Path Objective
 
+Let $S$ be the finite set of legal anchor-to-graph connector candidates and
+$G$ the finite set of legal graph-to-demand connector candidates. For
+$s\in S$, $g\in G$, and graph path $P_{sg}$, the complete discrete routing
+objective is
+
+```math
+C(s,P_{sg},g)
+=
+\|\mathbf x_{\mathrm{anchor}}-\mathbf x_s\|_2
++\sum_{(u,v)\in P_{sg}}c_{uv}
++\|\mathbf x_g-\mathbf x_{\mathrm{target}}\|_2.
+```
+
+Growth has one graph target, so its final connector term is zero. Demand
+routing uses both connector terms. Multi-source/multi-goal A* initializes each
+source label with its first connector cost and minimizes the terminal label
+plus the goal connector cost. It therefore returns the global minimum over the
+declared connector candidates instead of the first feasible pair in
+distance-sorted enumeration order.
+
 The Dijkstra step update is:
 
 ```math
@@ -144,8 +164,15 @@ The heap priority is:
 f(v) = D(v)+h(v)
 ```
 
-Why this equation is used: the graph route remains a shortest feasible path,
-with optional smoothness and shell-position terms.
+Why this equation is used: the complete connector-plus-graph route remains a
+shortest feasible route over the finite numerical candidate sets, with
+optional shell-position terms.
+
+Because $C_{\mathrm{shell}}\ge 1$, the Euclidean heuristic is consistent by the
+triangle inequality. The indexed A* heap and persistent exact blocked-edge
+cache are derived in [exact-routing-performance.md](exact-routing-performance.md).
+Those mechanisms change search work, not the route objective or finite-radius
+admissibility predicate.
 
 ## Path Subsampling
 

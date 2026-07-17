@@ -29,6 +29,46 @@ end
     @test maximum(row.gap_cm for row in audit) <= 0.10
     @test tree.root_diameter_cm ≈ 0.50
 
+    fixed_reference = fixed_segment_geometry_snapshot(tree)
+    split_tree = deepcopy(tree)
+    split_segment = findfirst(split_tree.is_xcat)
+    split_start = split_tree.vertices[split_tree.segment_start[split_segment]]
+    split_stop = split_tree.vertices[split_tree.segment_end[split_segment]]
+    VascularTreeSim._split_segment!(
+        split_tree, split_segment, 0.5 .* (split_start .+ split_stop))
+    split_audit = fixed_segment_geometry_audit(split_tree, fixed_reference)
+    @test split_audit.valid
+    @test split_audit.current_fixed_segments == length(fixed_reference) + 1
+    assert_fixed_segment_geometry_preserved!(split_tree, fixed_reference)
+
+    duplicated_partition = growth_tree_from_seed(
+        "DuplicatedFixedPartition", SVector(0.0, 0.0, 0.0);
+        terminal_diameter_cm=0.02)
+    @test VascularTreeSim._add_branch_path!(
+        duplicated_partition, duplicated_partition.root_vertex,
+        [SVector(1.0, 0.0, 0.0)]; max_segment_length_cm=1.0)
+    duplicated_partition.is_xcat[1] = true
+    duplicated_partition.segment_label[1] = "fixed_reference"
+    duplicated_reference = fixed_segment_geometry_snapshot(duplicated_partition)
+    VascularTreeSim._split_segment!(
+        duplicated_partition, 1, SVector(0.5, 0.0, 0.0))
+    duplicated_partition.vertices[duplicated_partition.segment_end[2]] =
+        SVector(0.0, 0.0, 0.0)
+    @test tree_topology_audit(duplicated_partition).valid
+    duplicated_audit = fixed_segment_geometry_audit(
+        duplicated_partition, duplicated_reference)
+    @test !duplicated_audit.valid
+    @test duplicated_reference[1].source_segment in
+        duplicated_audit.partition_mismatches
+
+    changed_tree = deepcopy(split_tree)
+    changed_tree.segment_diameter_cm[split_segment] *= 1.001
+    changed_audit = fixed_segment_geometry_audit(changed_tree, fixed_reference)
+    @test !changed_audit.valid
+    @test split_segment in changed_audit.changed_diameters
+    @test_throws ErrorException assert_fixed_segment_geometry_preserved!(
+        changed_tree, fixed_reference)
+
     mktempdir() do dir
         mask_path, _ = write_right_leg_binary_mask_artifacts(
             dir, trues(2, 2, 2), SVector(1.0, 2.0, 3.0), SVector(0.2, 0.4, 0.6);

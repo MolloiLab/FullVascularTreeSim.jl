@@ -170,6 +170,25 @@ Why this equation is used: it preserves the same Euclidean point-to-segment
 distance objective while avoiding full scans over all segments at every target
 point.
 
+## Growth Collision State
+
+The growth engine caches the exact per-segment radii and their maximum for one
+accepted tree state:
+
+```math
+r_j=\frac{d_j}{2},
+\qquad
+R_{\max}=\max_j r_j.
+```
+
+A failed proposal leaves the tree unchanged, so the cache remains exact. An
+accepted branch refreshes the complete state immediately after its Murray and
+collision transaction succeeds. Broad-phase queries use $R_{\max}$ only as a
+conservative AABB padding; every narrow-phase decision still uses the exact
+pairwise clearance $r_{\mathrm{new}}+r_j$. See
+[exact-routing-performance.md](exact-routing-performance.md) for the invariance
+argument and benchmark.
+
 ## Incremental Updates
 
 After a new branch is added, only new segments are scanned for possible target

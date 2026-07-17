@@ -8,16 +8,46 @@ INPUT="${VTS_INPUT_ROOT:-/media/molloi-lab/2TB4/Artin/right_leg_corrected_50um_f
 STAMP="$(date +%Y%m%d_%H%M%S)"
 
 TERMINAL_UM="${VTS_TERMINAL_UM:-8.0}"
-# 8 * 16^(1/3) um: exact Murray-equivalent parent of sixteen 8 um leaves.
-EXPLICIT_TERMINAL_UM="${VTS_EXPLICIT_TERMINAL_UM:-20.15873679831797}"
+CONSTRUCTION_QUOTA="${VTS_CONSTRUCTION_QUOTA:-66}"
+# 8 * 66^(1/3) um: the bounded fixed-point construction envelope for at most
+# sixty-six 8 um leaves. Spatial resolution is set separately below. The q=66
+# confirmation observed a maximum nearest-Voronoi load of 60, and predicted
+# diameters may only shrink after demand assignment.
+EXPLICIT_TERMINAL_UM="${VTS_EXPLICIT_TERMINAL_UM:-32.32992016497752}"
 TARGET_FINAL_TERMINALS="${VTS_TARGET_BRANCHES:-20000000}"
+MIN_ROUTED_BRANCHES="${VTS_MIN_ROUTED_BRANCHES:-$(((TARGET_FINAL_TERMINALS + 16) / 17))}"
 RUN_LABEL="${VTS_RUN_LABEL:-right_leg_grounded_8um_20m_everything_${STAMP}}"
 OUT="${VTS_OUTPUT_DIR:-${WORK_ROOT}/output/${RUN_LABEL}}"
 LOG_DIR="${VTS_LOG_DIR:-${WORK_ROOT}/logs}"
 LOG="${VTS_LOG_PATH:-${LOG_DIR}/${RUN_LABEL}.log}"
+PREFLIGHT_LOG="${VTS_PREFLIGHT_LOG_PATH:-${LOG_DIR}/${RUN_LABEL}.preflight.log}"
 
 mkdir -p "${OUT}" "${LOG_DIR}"
 cd "${REPO}"
+
+SIMULATOR_SOURCE_SHA256="$(python3 -c '
+import hashlib
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1]).resolve()
+paths = [root / "Project.toml", root / "Manifest.toml"]
+for directory in ("src", "examples", "scripts"):
+    paths.extend(
+        path for path in (root / directory).rglob("*")
+        if path.is_file()
+        and "__pycache__" not in path.parts
+        and path.suffix in {".jl", ".py", ".sh"}
+    )
+digest = hashlib.sha256()
+for path in sorted(paths):
+    relative = path.relative_to(root).as_posix().encode("utf-8")
+    digest.update(relative)
+    digest.update(b"\0")
+    digest.update(path.read_bytes())
+    digest.update(b"\0")
+print(digest.hexdigest())
+' "${REPO}")"
 
 export JULIA_DEPOT_PATH="${JULIA_DEPOT_PATH:-/media/molloi-lab/2TB4/Artin/julia_depot}"
 export JULIA_NUM_THREADS="${JULIA_NUM_THREADS:-16}"
@@ -26,9 +56,17 @@ export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 export VTS_CHECKPOINT_DIR="${VTS_CHECKPOINT_DIR:-${OUT}/checkpoints}"
 export VTS_CHECKPOINT_INTERVAL_SECONDS="${VTS_CHECKPOINT_INTERVAL_SECONDS:-1800}"
 export VTS_CHECKPOINT_KEEP="${VTS_CHECKPOINT_KEEP:-3}"
+export VTS_WORK_ROOT="${WORK_ROOT}"
+export VTS_INPUT_ROOT="${INPUT}"
+export VTS_TERMINAL_UM="${TERMINAL_UM}"
+export VTS_CONSTRUCTION_QUOTA="${CONSTRUCTION_QUOTA}"
+export VTS_TARGET_BRANCHES="${TARGET_FINAL_TERMINALS}"
+export VTS_MIN_ROUTED_BRANCHES="${MIN_ROUTED_BRANCHES}"
 
-# Route a nominal 20 um (Murray-exact 20.159 um) constructive scaffold, then
-# materialize sixteen 8 um leaves per routed terminal bed.
+# Route the q=66 construction envelope at an independently declared spatial
+# resolution, then partition the exact final demand set among routed terminals.
+# The sixty-six-leaf Murray reserve is a hard upper bound; final group loads
+# may be smaller, and compact diameters may only shrink during recomputation.
 # The final streamed CSV, rather than the compact scaffold, is independently
 # audited against the target mask before the launcher can succeed.
 export VTS_BIOLOGY_FIRST="${VTS_BIOLOGY_FIRST:-false}"
@@ -86,7 +124,7 @@ case "${VTS_TARGET_DEMAND_PROFILE}" in
 esac
 export VTS_TARGET_DEMAND_WEIGHTS="${VTS_TARGET_DEMAND_WEIGHTS:-${DEFAULT_TARGET_DEMAND_WEIGHTS}}"
 export VTS_TARGET_DEMAND_BASIS="${VTS_TARGET_DEMAND_BASIS:-${DEFAULT_TARGET_DEMAND_BASIS}}"
-export VTS_TARGET_SAMPLING_METHOD="${VTS_TARGET_SAMPLING_METHOD:-deterministic}"
+export VTS_TARGET_SAMPLING_METHOD="${VTS_TARGET_SAMPLING_METHOD:-bcc}"
 export VTS_TARGET_ROI_BOUNDS_CM="${VTS_TARGET_ROI_BOUNDS_CM:-}"
 export VTS_MAX_COVERAGE_POINTS="${VTS_MAX_COVERAGE_POINTS:-25000000}"
 export VTS_COVERAGE_SAMPLE_COUNT="${VTS_COVERAGE_SAMPLE_COUNT:-}"
@@ -177,6 +215,23 @@ FINAL_AUDIT_SAMPLES="${VTS_FINAL_AUDIT_SAMPLES:-200000}"
 FINAL_AUDIT_CONFIDENCE="${VTS_FINAL_AUDIT_CONFIDENCE:-0.99}"
 FINAL_AUDIT_MAX_P95_MM="${VTS_FINAL_AUDIT_MAX_P95_MM:-auto}"
 FINAL_AUDIT_MAX_PRIMITIVE_MM="${VTS_FINAL_AUDIT_MAX_PRIMITIVE_MM:-1.0}"
+CLEARANCE_AUDIT_WORKERS="${VTS_CLEARANCE_AUDIT_WORKERS:-16}"
+CLEARANCE_AUDIT_BATCH_SIZE="${VTS_CLEARANCE_AUDIT_BATCH_SIZE:-10000}"
+RUN_PREFLIGHT="${VTS_RUN_PREFLIGHT:-true}"
+
+case "${RUN_PREFLIGHT}" in
+    true|TRUE|1|yes|YES)
+        /home/molloi-lab/.juliaup/bin/julia --project=. \
+            scripts/right_leg_original_style_preflight.jl \
+            > "${PREFLIGHT_LOG}" 2>&1
+        ;;
+    false|FALSE|0|no|NO)
+        ;;
+    *)
+        echo "VTS_RUN_PREFLIGHT must be true or false, got ${RUN_PREFLIGHT}" >&2
+        exit 2
+        ;;
+esac
 
 {
     echo "run=right_leg_original_style_8um_full"
@@ -186,10 +241,17 @@ FINAL_AUDIT_MAX_PRIMITIVE_MM="${VTS_FINAL_AUDIT_MAX_PRIMITIVE_MM:-1.0}"
     echo "xcat_nrb_path=${VTS_XCAT_NRB_PATH}"
     echo "output=${OUT}"
     echo "log=${LOG}"
+    echo "preflight_enabled=${RUN_PREFLIGHT}"
+    echo "preflight_log=${PREFLIGHT_LOG}"
+    echo "simulator_source_sha256=${SIMULATOR_SOURCE_SHA256}"
+    echo "julia_version=$(/home/molloi-lab/.juliaup/bin/julia --version)"
+    echo "python_version=$(python3 --version 2>&1)"
     echo "cuda_visible_devices=${CUDA_VISIBLE_DEVICES}"
     echo "terminal_um=${TERMINAL_UM}"
+    echo "construction_quota=${VTS_CONSTRUCTION_QUOTA}"
     echo "explicit_terminal_um=${VTS_EXPLICIT_TERMINAL_UM}"
     echo "target_final_terminals=${TARGET_FINAL_TERMINALS}"
+    echo "minimum_routed_branches=${MIN_ROUTED_BRANCHES}"
     echo "target_branch_count_mode=${VTS_TARGET_BRANCH_COUNT_MODE}"
     echo "allow_post_growth_subdivision=${VTS_ALLOW_POST_GROWTH_SUBDIVISION}"
     echo "terminal_bed_mode=${VTS_TERMINAL_BED_MODE}"
@@ -201,11 +263,13 @@ FINAL_AUDIT_MAX_PRIMITIVE_MM="${VTS_FINAL_AUDIT_MAX_PRIMITIVE_MM:-1.0}"
     echo "subdivision_max_ld_ratio=${VTS_SUBDIVISION_MAX_LD_RATIO}"
     echo "subdivision_clip_below_um=${VTS_SUBDIVISION_CLIP_BELOW_UM}"
     echo "export_full_arterial_csv=${VTS_EXPORT_FULL_ARTERIAL_CSV}"
+    echo "full_arterial_csv_scope=complete_flow_geometry_including_streamed_subdivision"
     echo "stream_subdivision_export=${VTS_STREAM_SUBDIVISION_EXPORT}"
     echo "stream_subdivision_chunk_rows=${VTS_STREAM_SUBDIVISION_CHUNK_ROWS}"
     echo "min_streamed_final_leaf_fraction=${VTS_MIN_STREAMED_FINAL_LEAF_FRACTION}"
     echo "flow_explicit_min_diameter_um=${VTS_FLOW_EXPLICIT_MIN_DIAMETER_UM}"
     echo "write_hemodynamic_csv=${VTS_WRITE_HEMODYNAMIC_CSV}"
+    echo "hemodynamic_csv_scope=compact_routed_scaffold_excludes_streamed_subdivision"
     echo "write_terminal_bed_csv=${VTS_WRITE_TERMINAL_BED_CSV}"
     echo "write_topology_audit_csv=${VTS_WRITE_TOPOLOGY_AUDIT_CSV}"
     echo "write_terminal_path_audit_csv=${VTS_WRITE_TERMINAL_PATH_AUDIT_CSV}"
@@ -258,6 +322,10 @@ FINAL_AUDIT_MAX_PRIMITIVE_MM="${VTS_FINAL_AUDIT_MAX_PRIMITIVE_MM:-1.0}"
     echo "final_audit_confidence=${FINAL_AUDIT_CONFIDENCE}"
     echo "final_audit_max_p95_mm=${FINAL_AUDIT_MAX_P95_MM}"
     echo "final_audit_max_primitive_mm=${FINAL_AUDIT_MAX_PRIMITIVE_MM}"
+    echo "compact_clearance_audit=true"
+    echo "cross_chunk_clearance_audit=true"
+    echo "clearance_audit_workers=${CLEARANCE_AUDIT_WORKERS}"
+    echo "clearance_audit_batch_size=${CLEARANCE_AUDIT_BATCH_SIZE}"
 } > "${OUT}/run_metadata.txt"
 
 /home/molloi-lab/.juliaup/bin/julia --project=. \
@@ -295,6 +363,29 @@ python3 scripts/audit_final_geometry_coverage.py "${OUT}" \
     --max-primitive-length-mm "${FINAL_AUDIT_MAX_PRIMITIVE_MM}" \
     --max-children 2 \
     --max-length-diameter-ratio "${VTS_SUBDIVISION_MAX_LD_RATIO}" \
+    >> "${LOG}" 2>&1
+
+mapfile -t ARTERIAL_CSV_CANDIDATES < <(
+    find "${OUT}" -maxdepth 1 -type f \
+        -name 'xcat_right_leg_corrected_*_arterial_segments.csv' -print
+)
+if [[ "${#ARTERIAL_CSV_CANDIDATES[@]}" -ne 1 ]]; then
+    echo "Expected exactly one flow-facing arterial CSV, found ${#ARTERIAL_CSV_CANDIDATES[@]}" \
+        >> "${LOG}"
+    exit 2
+fi
+ARTERIAL_CSV="${ARTERIAL_CSV_CANDIDATES[0]}"
+
+python3 scripts/audit_compact_tree_clearance.py "${ARTERIAL_CSV}" \
+    --workers "${CLEARANCE_AUDIT_WORKERS}" \
+    --batch-size "${CLEARANCE_AUDIT_BATCH_SIZE}" \
+    --output-json "${OUT}/compact_tree_clearance_audit.json" \
+    >> "${LOG}" 2>&1
+
+python3 scripts/audit_cross_chunk_clearance.py "${ARTERIAL_CSV}" \
+    --workers "${CLEARANCE_AUDIT_WORKERS}" \
+    --batch-size "${CLEARANCE_AUDIT_BATCH_SIZE}" \
+    --output-json "${OUT}/cross_chunk_clearance_audit.json" \
     >> "${LOG}" 2>&1
 
 printf 'completed=%s\n' "$(date --iso-8601=seconds)" >> "${OUT}/run_metadata.txt"

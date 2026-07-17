@@ -133,7 +133,7 @@
         max_segment_length_cm=0.15)
 
     st = stats["CubeTree"]
-    @test st.added == 200
+    @test 50 < st.added <= 200
     @test st.terminals > 50
     @test st.p95 < 2.0   # p95 coverage < 2 cm
 

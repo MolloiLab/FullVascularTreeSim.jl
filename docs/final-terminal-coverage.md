@@ -44,16 +44,34 @@ This is the correct characteristic scale for the 200um scaffold, but it is not
 the final 8um acceptance scale. A final 8um claim still requires the independent
 0.536 mm exported-geometry audit.
 
-For the selected nominal 20um scaffold, each routed terminal produces 16 final
-8um leaves. The exact Murray-equivalent routed-bed diameter is
+The reference scaffold requests a routed cap corresponding to a nominal mean
+of 17 final demands per routed terminal:
 
 ```math
-d_{\mathrm{growth}}=8\,\mu\mathrm{m}\;16^{1/3}
-=20.1587\,\mu\mathrm{m},
+N_{g,\mathrm{cap}}=\left\lceil\frac{N_f}{17}\right\rceil.
 ```
 
-so integer subdivision neither creates nor destroys diameter capacity. The two
-spatial scales are
+The construction diameter is deliberately a separate quantity:
+
+```math
+d_{\mathrm{construction}}
+=8\,\mu\mathrm{m}\;66^{1/3}
+=32.32992016497752\,\mu\mathrm{m}.
+```
+
+Thus every realized routed tip has a hard inverse-Murray capacity of 66 while
+the cap's nominal demand is approximately 17. The extra capacity is a
+conservative finite-radius construction envelope, not terminal demand.
+Demand-conditioned growth may realize fewer tips when no additional legal
+finite-radius branch exists, but only if it still passes the stricter p95 gate
+computed from $N_{g,\mathrm{cap}}$, has enough aggregate capacity, and passes
+final geometry. Reference runs
+require ordinary nearest-Voronoi ownership, so the reserve cannot change the
+spatial allocation. Murray recomputation then reduces each predicted compact
+diameter to its actual downstream demand count and is forbidden to increase
+any construction diameter.
+
+The two spatial scales depend on actual demand density, not unused reserve:
 
 ```math
 r_{\mathrm{final}}=0.536\ \mathrm{mm},
@@ -61,8 +79,9 @@ r_{\mathrm{final}}=0.536\ \mathrm{mm},
 
 ```math
 r_{\mathrm{growth}}
-=r_{\mathrm{final}}16^{1/3}
-\approx1.351\ \mathrm{mm}.
+=r_{\mathrm{final}}
+\left(\frac{N_f}{N_{g,\mathrm{cap}}}\right)^{1/3}
+\approx1.379\ \mathrm{mm}.
 ```
 
 ## Routed-Scale Versus Final-Scale Runs
@@ -80,9 +99,11 @@ The simulator can run in two materially different modes:
   proof of sub-millimeter tissue coverage unless an independent final-coverage
   audit confirms it.
 
-The reference 8um launcher uses the Murray-exact 20.1587um routed bed and then
-requires the exact final-CSV topology and 99% DKW coverage audit. An explicit
-8um route remains the limiting direct discretization; coarser routed beds are
+The reference 8um launcher uses the converged 32.32992016497752um envelope only
+as a conservative construction bound, requests
+$N_{g,\mathrm{cap}}=\lceil N_f/17\rceil$ routed beds, and then requires the
+exact final-CSV topology and 99% DKW coverage audit. An explicit 8um route
+remains the limiting direct discretization; coarser routed beds are
 approximations whose acceptability is decided only by final geometry.
 
 ## Coverage Metric Guards
@@ -91,10 +112,8 @@ For `final_subdivision` runs, the final audit radius is based on
 
 ```math
 N_{\mathrm{final}}
-=
-N_{\mathrm{routed}}
-\times
-f_{\mathrm{subdivision}},
+=\sum_{j=1}^{N_{\mathrm{routed}}}n_j,
+\qquad 1\le n_j\le q_j,
 ```
 
 not only $`N_{\mathrm{routed}}`$. The routed-growth radius is then derived by
@@ -102,7 +121,8 @@ volume conservation:
 
 ```math
 r_{\mathrm{growth}}
-=r_{\mathrm{final}}f_{\mathrm{subdivision}}^{1/3}.
+=r_{\mathrm{final}}
+\left(\frac{N_f}{N_{g,\mathrm{cap}}}\right)^{1/3}.
 ```
 
 This keeps the discretization levels distinct. The scaffold is judged at its

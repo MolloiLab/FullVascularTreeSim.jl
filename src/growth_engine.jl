@@ -912,6 +912,260 @@ function _write_growth_checkpoint!(checkpoint_dir::AbstractString,
     return final_path
 end
 
+function _register_growth_murray_saturation!(
+        tree::GrowthTree,
+        rejection,
+        saturated_segments::BitSet,
+        excluded_anchor_segments::BitSet)
+    rejection === nothing && return 0
+    hasproperty(rejection, :reason) &&
+        rejection.reason === :murray_radius_expansion_overlap || return 0
+    hasproperty(rejection, :saturated_segments) || return 0
+    before = length(saturated_segments)
+    for segment in rejection.saturated_segments
+        push!(saturated_segments, segment)
+        union!(excluded_anchor_segments,
+            _growth_downstream_attachment_segments(tree, segment))
+    end
+    return length(saturated_segments) - before
+end
+
+function _growth_free_graph_sources(
+        graph::DomainGraph,
+        domain::VoxelShellDomain,
+        tree::GrowthTree,
+        segment_index::SegmentSpatialIndex,
+        anchor::GrowthAnchor,
+        candidate_radius_cm::Float64,
+        obstacle_radii_cm::Vector{Float64},
+        maximum_obstacle_radius_cm::Float64,
+        maximum_xcat_radius_cm::Float64;
+        max_anchor_gap_cm::Float64=Inf,
+        source_limit::Int=16)
+    point_ids = graph.voxel_index_map
+    point_ids === nothing && return Int[]
+    size(point_ids) == size(domain.mask) ||
+        error("Growth route graph and route domain dimensions differ")
+    ci, cj, ck = _point_to_voxel_index(
+        domain.origin_cm, domain.spacing_cm, size(domain.mask), anchor.point)
+    maximum_clearance_cm = candidate_radius_cm + maximum_obstacle_radius_cm
+    anchor_external_xcat = _anchor_touches_xcat(tree, anchor) &&
+        !_point_in_domain(domain, anchor.point)
+    search_extent_cm = maximum_clearance_cm +
+        (anchor_external_xcat && isfinite(max_anchor_gap_cm) ?
+            max_anchor_gap_cm : 0.0)
+    search_ring = max(2, ceil(Int,
+        search_extent_cm / minimum(domain.spacing_cm)) + 2)
+    candidates = Tuple{Float64, Int}[]
+    for dk in -search_ring:search_ring,
+            dj in -search_ring:search_ring,
+            di in -search_ring:search_ring
+        i, j, k = ci + di, cj + dj, ck + dk
+        (1 <= i <= size(point_ids, 1) &&
+         1 <= j <= size(point_ids, 2) &&
+         1 <= k <= size(point_ids, 3)) || continue
+        graph_index = Int(point_ids[i, j, k])
+        graph_index > 0 || continue
+        graph_point = graph.points[graph_index]
+        distance_cm = norm(graph_point - anchor.point)
+        if anchor_external_xcat && isfinite(max_anchor_gap_cm)
+            external_gap_cm = _growth_xcat_exit_excess_length_cm(
+                tree, anchor, graph_point, candidate_radius_cm;
+                segment_index=segment_index,
+                obstacle_radii_cm=obstacle_radii_cm,
+                maximum_xcat_radius_cm=maximum_xcat_radius_cm)
+            external_gap_cm <= max_anchor_gap_cm * (1.0 + 1.0e-9) || continue
+        end
+        !anchor_external_xcat &&
+            !_segment_stays_in_domain(domain, anchor.point, graph_point) &&
+            continue
+        push!(candidates, (distance_cm, graph_index))
+    end
+    sort!(candidates; by=value -> (value[1], value[2]))
+
+    sources = Int[]
+    seen = BitSet()
+    for (_, graph_index) in candidates
+        graph_index in seen && continue
+        push!(seen, graph_index)
+        graph_point = graph.points[graph_index]
+        _growth_graph_edge_has_compact_clearance(
+            tree, graph_point, graph_point, candidate_radius_cm,
+            obstacle_radii_cm, maximum_obstacle_radius_cm;
+            segment_index=segment_index) || continue
+        isempty(_growth_path_compact_collisions(
+            tree, anchor, SVector{3, Float64}[graph_point];
+            segment_index=segment_index,
+            obstacle_radii_cm=obstacle_radii_cm,
+            maximum_obstacle_radius_cm=maximum_obstacle_radius_cm,
+            maximum_xcat_radius_cm=maximum_xcat_radius_cm,
+            obstacle_radii_validated=true)) || continue
+        push!(sources, graph_index)
+        length(sources) >= source_limit && break
+    end
+    return sources
+end
+
+mutable struct GrowthCollisionState
+    obstacle_radii_cm::Vector{Float64}
+    maximum_obstacle_radius_cm::Float64
+    maximum_xcat_radius_cm::Float64
+end
+
+function _refresh_growth_collision_state!(state::GrowthCollisionState,
+                                          tree::GrowthTree)
+    segment_count = length(tree.segment_start)
+    resize!(state.obstacle_radii_cm, segment_count)
+    maximum_radius_cm = 0.0
+    maximum_xcat_radius_cm = -Inf
+    @inbounds for segment in 1:segment_count
+        radius_cm = 0.5 * tree.segment_diameter_cm[segment]
+        isfinite(radius_cm) && radius_cm > 0.0 ||
+            error("growth-tree obstacle radii must be finite and positive")
+        state.obstacle_radii_cm[segment] = radius_cm
+        maximum_radius_cm = max(maximum_radius_cm, radius_cm)
+        tree.is_xcat[segment] &&
+            (maximum_xcat_radius_cm = max(maximum_xcat_radius_cm, radius_cm))
+    end
+    state.maximum_obstacle_radius_cm = maximum_radius_cm
+    state.maximum_xcat_radius_cm = maximum_xcat_radius_cm
+    return state
+end
+
+function GrowthCollisionState(tree::GrowthTree)
+    state = GrowthCollisionState(Float64[], 0.0, -Inf)
+    return _refresh_growth_collision_state!(state, tree)
+end
+
+mutable struct GrowthRoutingCache
+    blocked_edges::Set{UInt64}
+    astar_calls::Int64
+    astar_nanoseconds::Int64
+    path_edges_checked::Int64
+    newly_blocked_edges::Int64
+    reroutes::Int64
+end
+
+GrowthRoutingCache() = GrowthRoutingCache(
+    Set{UInt64}(), 0, 0, 0, 0, 0)
+
+function _growth_routing_counter_totals(caches)
+    return (
+        astar_calls=sum(cache.astar_calls for cache in values(caches); init=Int64(0)),
+        astar_nanoseconds=sum(cache.astar_nanoseconds for cache in values(caches); init=Int64(0)),
+        path_edges_checked=sum(cache.path_edges_checked for cache in values(caches); init=Int64(0)),
+        newly_blocked_edges=sum(cache.newly_blocked_edges for cache in values(caches); init=Int64(0)),
+        reroutes=sum(cache.reroutes for cache in values(caches); init=Int64(0)),
+        cached_blocked_edges=sum(length(cache.blocked_edges) for cache in values(caches); init=0),
+    )
+end
+
+function _growth_routing_counter_delta(current, previous)
+    return (
+        astar_calls=current.astar_calls - previous.astar_calls,
+        astar_seconds=(current.astar_nanoseconds - previous.astar_nanoseconds) / 1.0e9,
+        path_edges_checked=current.path_edges_checked - previous.path_edges_checked,
+        newly_blocked_edges=current.newly_blocked_edges - previous.newly_blocked_edges,
+        reroutes=current.reroutes - previous.reroutes,
+        cached_blocked_edges=current.cached_blocked_edges,
+    )
+end
+
+function _growth_shortest_path_astar_compact!(
+        workspace::RouteWorkspace,
+        graph::DomainGraph,
+        domain::VoxelShellDomain,
+        tree::GrowthTree,
+        segment_index::SegmentSpatialIndex,
+        anchor::GrowthAnchor,
+        target_index::Int;
+        turn_penalty::Float64=0.0,
+        max_anchor_gap_cm::Float64=Inf,
+        collision_state::Union{Nothing,GrowthCollisionState}=nothing,
+        routing_cache::Union{Nothing,GrowthRoutingCache}=nothing)
+    state = collision_state === nothing ? GrowthCollisionState(tree) : collision_state
+    length(state.obstacle_radii_cm) == length(tree.segment_start) ||
+        error("growth collision state is stale")
+    obstacle_radii_cm = state.obstacle_radii_cm
+    candidate_radius_cm = 0.5 * tree.terminal_diameter_cm
+    maximum_obstacle_radius_cm = state.maximum_obstacle_radius_cm
+    sources = _growth_free_graph_sources(
+        graph, domain, tree, segment_index, anchor, candidate_radius_cm,
+        obstacle_radii_cm, maximum_obstacle_radius_cm,
+        state.maximum_xcat_radius_cm;
+        max_anchor_gap_cm=max_anchor_gap_cm)
+    isempty(sources) && return Int[]
+    source_connector_costs_cm =
+        [norm(graph.points[source] - anchor.point) for source in sources]
+    return _growth_shortest_path_astar_lazy_compact!(
+        workspace, graph, sources, target_index, tree, segment_index,
+        candidate_radius_cm, obstacle_radii_cm, maximum_obstacle_radius_cm;
+        turn_penalty=turn_penalty,
+        source_connector_costs_cm=source_connector_costs_cm,
+        routing_cache=routing_cache)
+end
+
+@inline _growth_undirected_graph_edge(u::Int, v::Int) =
+    u < v ? (u, v) : (v, u)
+
+"""
+Run A* with lazy, exact compact-capsule validation.
+
+A candidate shortest path is cheap to propose. Every edge on that path is then
+checked against the exact finite-radius capsule predicate. Colliding edges are
+removed and A* is repeated. Each failed iteration removes at least one graph
+edge, so the procedure terminates on a finite graph and returns exactly the
+same admissible path set as checking every explored A* edge eagerly.
+"""
+function _growth_shortest_path_astar_lazy_compact!(
+        workspace::RouteWorkspace,
+        graph::DomainGraph,
+        sources::Vector{Int},
+        target_index::Int,
+        tree::GrowthTree,
+        segment_index::SegmentSpatialIndex,
+        candidate_radius_cm::Float64,
+        obstacle_radii_cm::Vector{Float64},
+        maximum_obstacle_radius_cm::Float64;
+        turn_penalty::Float64=0.0,
+        source_connector_costs_cm::Union{Nothing,Vector{Float64}}=nothing,
+        routing_cache::Union{Nothing,GrowthRoutingCache}=nothing)
+    cache = routing_cache === nothing ? GrowthRoutingCache() : routing_cache
+    blocked_edges = cache.blocked_edges
+    connector_costs_cm = source_connector_costs_cm === nothing ?
+        zeros(Float64, length(sources)) : source_connector_costs_cm
+    length(connector_costs_cm) == length(sources) ||
+        error("growth source connector count does not match source count")
+    while true
+        astar_started_at = time_ns()
+        path = _shortest_path_astar_candidates!(
+            workspace, graph, sources, connector_costs_cm,
+            [target_index], [0.0], graph.points[target_index];
+            turn_penalty=turn_penalty,
+            forbidden_edges=blocked_edges)
+        cache.astar_nanoseconds += time_ns() - astar_started_at
+        cache.astar_calls += 1
+        isempty(path) && return Int[]
+        new_blocked_edges = 0
+        for edge_position in 1:(length(path) - 1)
+            u = path[edge_position]
+            v = path[edge_position + 1]
+            cache.path_edges_checked += 1
+            _growth_graph_edge_has_compact_clearance(
+                tree, graph.points[u], graph.points[v], candidate_radius_cm,
+                obstacle_radii_cm, maximum_obstacle_radius_cm;
+                segment_index=segment_index) && continue
+            edge = _route_undirected_edge_key(u, v)
+            edge in blocked_edges && continue
+            push!(blocked_edges, edge)
+            cache.newly_blocked_edges += 1
+            new_blocked_edges += 1
+        end
+        new_blocked_edges == 0 && return path
+        cache.reroutes += 1
+    end
+end
+
 function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         effective_supply_radius_cm::Float64=0.0,
         capillary_diameter_cm::Float64=8e-4,
@@ -982,6 +1236,9 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
     route_points_cm = graph_points_cm === nothing ? points_cm : graph_points_cm
     branch_names = sort(collect(keys(trees)))
     isempty(branch_names) && error("At least one growth tree is required")
+    fixed_geometry_references = Dict(
+        name => fixed_segment_geometry_snapshot(trees[name])
+        for name in branch_names)
     n_trees = length(branch_names)
     n_points = size(points_cm, 1)
     effective_supply_radius_cm >= 0.0 || error("effective_supply_radius_cm must be nonnegative")
@@ -1077,7 +1334,7 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         dir = dirname(progress_csv)
         !isempty(dir) && mkpath(dir)
         open(progress_csv, "w") do io
-            println(io, "round,round_seconds,total_added,global_p95_cm,global_max_cm,unclaimed_targets,per_tree_added,per_tree_p95,territory_counts,stall_rounds,stall_reference_p95_cm,stall_observed_improvement_cm,stall_required_improvement_cm,hydraulic_rejected,new_branch_resistance_rel_p95,terminal_path_resistance_rel_p95,branch_cap_total,branch_cap_unfilled")
+            println(io, "round,round_seconds,total_added,global_p95_cm,global_max_cm,unclaimed_targets,per_tree_added,per_tree_p95,territory_counts,stall_rounds,stall_reference_p95_cm,stall_observed_improvement_cm,stall_required_improvement_cm,hydraulic_rejected,new_branch_resistance_rel_p95,terminal_path_resistance_rel_p95,branch_cap_total,branch_cap_unfilled,route_astar_calls,route_astar_seconds,route_path_edges_checked,route_newly_blocked_edges,route_reroutes,route_cached_blocked_edges")
         end
     end
     branch_caps = Dict{String, Int}()
@@ -1175,8 +1432,12 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
 
     # Build segment spatial indices for each tree
     seg_indices = Dict{String, SegmentSpatialIndex}()
+    collision_states = Dict{String, GrowthCollisionState}()
+    routing_caches = Dict{String, GrowthRoutingCache}()
     for name in branch_names
         seg_indices[name] = build_segment_index(trees[name])
+        collision_states[name] = GrowthCollisionState(trees[name])
+        routing_caches[name] = GrowthRoutingCache()
     end
 
     point_components = Int[]
@@ -1352,6 +1613,11 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
 
     # ── Competitive round-robin growth ──
     total_added = Dict(name => 0 for name in branch_names)
+    total_terminal_snap_fallback_attempted = 0
+    total_terminal_snap_fallback_accepted = 0
+    total_newly_covered_frontiers_skipped = 0
+    murray_saturated_segments = Dict(name => BitSet() for name in branch_names)
+    excluded_anchor_segments = Dict(name => BitSet() for name in branch_names)
     if adaptive_branch_caps
         changed = _redistribute_branch_caps_by_territory!(
             branch_caps, branch_names, initial_owner_counts, total_added;
@@ -1401,11 +1667,15 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
 
     while true
         round_started_at = time()
+        routing_counters_before = _growth_routing_counter_totals(routing_caches)
         round_num += 1
         round_progress = false
         round_hydraulic_rejected = 0
         round_new_branch_resistance_rel = Float64[]
         round_terminal_path_resistance_rel = Float64[]
+        round_terminal_snap_fallback_attempted = 0
+        round_terminal_snap_fallback_accepted = 0
+        round_newly_covered_frontiers_skipped = 0
         round_frontier_seconds = 0.0
         round_growth_seconds = 0.0
         round_distance_seconds = 0.0
@@ -1471,44 +1741,109 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
             route_geometry_rejected = 0
             hydraulic_rejected = 0
             add_rejected = 0
+            compact_clearance_rejected = 0
+            self_clearance_rejected = 0
+            terminal_snap_fallback_attempted = 0
+            terminal_snap_fallback_accepted = 0
+            newly_covered_frontiers_skipped = 0
+            first_clearance_rejection = nothing
             growth_started_at = time()
             for idx in frontiers
                 owner[idx] == ti || continue
                 # global_min_dist is effective; compare raw against supply radius
                 (global_min_dist[idx] * w_ti) <= effective_supply_radius_cm && continue
                 p = SVector(points_cm[idx, 1], points_cm[idx, 2], points_cm[idx, 3])
+                # Frontier ranking is frozen at the beginning of the batch, but
+                # the tree and its segment index advance after every accepted
+                # proposal. Recheck the exact current distance so a branch added
+                # earlier in this batch cannot turn an already supplied sample
+                # into a redundant short daughter.
+                current_tree_distance_cm = isempty(tree.segment_start) ?
+                    norm(p - tree.vertices[tree.root_vertex]) :
+                    _indexed_segment_distance(
+                        seg_indices[name], p[1], p[2], p[3])
+                if current_tree_distance_cm <=
+                        effective_supply_radius_cm * (1.0 + 1.0e-9)
+                    newly_covered_frontiers_skipped += 1
+                    round_newly_covered_frontiers_skipped += 1
+                    total_newly_covered_frontiers_skipped += 1
+                    continue
+                end
                 anchor = use_indexed_anchor ?
                     _find_growth_anchor_indexed(tree, seg_indices[name], p;
                         split_range=anchor_split_range,
-                        terminal_bifurcation_split_fraction=terminal_bifurcation_split_fraction) :
+                        terminal_bifurcation_split_fraction=terminal_bifurcation_split_fraction,
+                        excluded_segments=excluded_anchor_segments[name]) :
                     _find_growth_anchor(tree, p;
                         split_range=anchor_split_range,
-                        terminal_bifurcation_split_fraction=terminal_bifurcation_split_fraction)
+                        terminal_bifurcation_split_fraction=terminal_bifurcation_split_fraction,
+                        excluded_segments=excluded_anchor_segments[name])
                 anchor_point = anchor.point
                 path_seg_before = length(tree.segment_start)
-                source_idx, _ = _nearest_graph_index(sgrid, anchor_point)
                 target_idx = isempty(target_graph_indices) ? first(_nearest_graph_index(sgrid, p)) : target_graph_indices[idx]
                 path_ids = use_astar_routing ?
-                    _shortest_path_astar!(route_workspace, graph, source_idx, target_idx; turn_penalty=turn_penalty) :
-                    _shortest_path(graph, source_idx, target_idx; turn_penalty=turn_penalty)
+                    _growth_shortest_path_astar_compact!(
+                        route_workspace, graph, domain, tree,
+                        seg_indices[name], anchor, target_idx;
+                        turn_penalty=turn_penalty,
+                        max_anchor_gap_cm=max_anchor_gap_cm,
+                        collision_state=collision_states[name],
+                        routing_cache=routing_caches[name]) :
+                    _shortest_path(graph,
+                        first(_nearest_graph_index(sgrid, anchor_point)),
+                        target_idx; turn_penalty=turn_penalty)
                 if isempty(path_ids)
                     route_empty += 1
                     continue
                 end
-                path_points = _prepare_branch_path([graph.points[i] for i in path_ids], domain;
+                graph_path_points = [graph.points[i] for i in path_ids]
+                path_points = _prepare_branch_path(graph_path_points, domain;
                     max_nodes=max_path_nodes, smooth_passes=smooth_passes, spline_density=spline_density)
+                path_points = _trim_growth_route_prefix(anchor_point, path_points)
+                if !isempty(path_points) && !isempty(
+                        _growth_path_compact_collisions(
+                            tree, anchor, path_points;
+                            segment_index=seg_indices[name],
+                            obstacle_radii_cm=collision_states[name].obstacle_radii_cm,
+                            maximum_obstacle_radius_cm=collision_states[name].maximum_obstacle_radius_cm,
+                            maximum_xcat_radius_cm=collision_states[name].maximum_xcat_radius_cm,
+                            obstacle_radii_validated=true))
+                    # Spline fitting and waypoint reduction are geometric
+                    # approximations and can cut across a capsule even when
+                    # every A* edge is legal. Preserve the exact graph route in
+                    # that case; later densification changes no centerline.
+                    path_points = graph_path_points
+                end
                 if isempty(path_points)
                     prepared_empty += 1
                     continue
                 end
+                terminal_snap_appended = false
                 if snap_terminal_to_target && !isempty(path_points)
                     snap_distance = norm(p - path_points[end])
                     if snap_distance > DEGENERATE_SEGMENT_LENGTH_CM &&
                             snap_distance <= max_terminal_snap_cm &&
                             _segment_stays_in_domain(domain, path_points[end], p)
                         push!(path_points, p)
+                        terminal_snap_appended = true
                     end
                 end
+                anchor, path_points, _ = _canonicalize_growth_path_prefix(
+                    tree, anchor, path_points)
+                if isempty(path_points)
+                    prepared_empty += 1
+                    continue
+                end
+                anchor_point = anchor.point
+                terminal_snap_retained = terminal_snap_appended &&
+                    norm(path_points[end] - p) <= DEGENERATE_SEGMENT_LENGTH_CM
+                unsnapped_path_points = terminal_snap_retained &&
+                    length(path_points) > 1 ? copy(path_points[1:(end - 1)]) :
+                    SVector{3, Float64}[]
+                terminal_snap_fallback_eligible =
+                    !isempty(unsnapped_path_points) &&
+                    norm(p - unsnapped_path_points[end]) <=
+                        effective_supply_radius_cm * (1.0 + 1.0e-9)
                 route_length = _path_length_from_anchor(anchor_point, path_points)
                 chord_length = norm(path_points[end] - anchor_point)
                 route_tortuosity = chord_length > 1e-8 ? route_length / chord_length : 1.0
@@ -1555,7 +1890,8 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
                         continue
                     end
                 end
-                if _add_branch_path!(tree, anchor, path_points;
+                rejection_reason = Ref{Any}(nothing)
+                accepted = _add_branch_path!(tree, anchor, path_points;
                         gamma=gamma,
                         proximal_gamma=proximal_gamma,
                         transition_diameter_cm=murray_transition_diameter_cm,
@@ -1563,12 +1899,55 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
                         max_segment_length_cm=max_segment_length_cm,
                         domain=domain,
                         max_anchor_gap_cm=max_anchor_gap_cm,
-                        terminal_bifurcation_split_fraction=terminal_bifurcation_split_fraction)
-                    if use_indexed_anchor && length(tree.segment_start) > path_seg_before
+                        terminal_bifurcation_split_fraction=terminal_bifurcation_split_fraction,
+                        segment_index=seg_indices[name],
+                        obstacle_radii_cm=collision_states[name].obstacle_radii_cm,
+                        maximum_obstacle_radius_cm=collision_states[name].maximum_obstacle_radius_cm,
+                        maximum_xcat_radius_cm=collision_states[name].maximum_xcat_radius_cm,
+                        obstacle_radii_validated=true,
+                        rejection_reason_ref=rejection_reason)
+                !accepted && _register_growth_murray_saturation!(
+                    tree, rejection_reason[], murray_saturated_segments[name],
+                    excluded_anchor_segments[name])
+                if !accepted && terminal_snap_fallback_eligible
+                    terminal_snap_fallback_attempted += 1
+                    round_terminal_snap_fallback_attempted += 1
+                    total_terminal_snap_fallback_attempted += 1
+                    fallback_rejection_reason = Ref{Any}(nothing)
+                    accepted = _add_branch_path!(tree, anchor, unsnapped_path_points;
+                        gamma=gamma,
+                        proximal_gamma=proximal_gamma,
+                        transition_diameter_cm=murray_transition_diameter_cm,
+                        max_branch_length_cm=max_branch_length_cm,
+                        max_segment_length_cm=max_segment_length_cm,
+                        domain=domain,
+                        max_anchor_gap_cm=max_anchor_gap_cm,
+                        terminal_bifurcation_split_fraction=terminal_bifurcation_split_fraction,
+                        segment_index=seg_indices[name],
+                        obstacle_radii_cm=collision_states[name].obstacle_radii_cm,
+                        maximum_obstacle_radius_cm=collision_states[name].maximum_obstacle_radius_cm,
+                        maximum_xcat_radius_cm=collision_states[name].maximum_xcat_radius_cm,
+                        obstacle_radii_validated=true,
+                        rejection_reason_ref=fallback_rejection_reason)
+                    !accepted && _register_growth_murray_saturation!(
+                        tree, fallback_rejection_reason[],
+                        murray_saturated_segments[name],
+                        excluded_anchor_segments[name])
+                    if accepted
+                        terminal_snap_fallback_accepted += 1
+                        round_terminal_snap_fallback_accepted += 1
+                        total_terminal_snap_fallback_accepted += 1
+                    elseif fallback_rejection_reason[] !== nothing
+                        rejection_reason = fallback_rejection_reason
+                    end
+                end
+                if accepted
+                    if length(tree.segment_start) > path_seg_before
                         anchor.segment != 0 &&
                             _refresh_segment_index_segment!(seg_indices[name], tree, anchor.segment)
                         seg_indices[name] = update_segment_index!(seg_indices[name], tree, path_seg_before + 1)
                     end
+                    _refresh_growth_collision_state!(collision_states[name], tree)
                     total_added[name] += 1
                     local_added += 1
                     round_progress = true
@@ -1576,11 +1955,27 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
                     total_added[name] >= branch_caps[name] && break
                 else
                     add_rejected += 1
+                    if rejection_reason[] !== nothing
+                        reason = rejection_reason[].reason
+                        reason in (:compact_capsule_overlap,
+                                   :murray_radius_expansion_overlap) &&
+                            (compact_clearance_rejected += 1)
+                        reason === :path_self_overlap &&
+                            (self_clearance_rejected += 1)
+                        first_clearance_rejection === nothing &&
+                            (first_clearance_rejection = rejection_reason[])
+                    end
                 end
             end
             round_growth_seconds += time() - growth_started_at
+            if first_clearance_rejection !== nothing &&
+                    first_clearance_rejection.reason ===
+                        :murray_radius_expansion_overlap
+                println("[growth-murray-debug] $(name) round=$(round_num) first_rejection=$(first_clearance_rejection)")
+                flush(stdout)
+            end
             if local_added == 0
-                println("[growth-debug] $(name) round=$(round_num) frontiers=$(length(frontiers)) route_empty=$(route_empty) prepared_empty=$(prepared_empty) route_geometry_rejected=$(route_geometry_rejected) hydraulic_rejected=$(hydraulic_rejected) add_rejected=$(add_rejected)")
+                println("[growth-debug] $(name) round=$(round_num) frontiers=$(length(frontiers)) newly_covered_skipped=$(newly_covered_frontiers_skipped) route_empty=$(route_empty) prepared_empty=$(prepared_empty) route_geometry_rejected=$(route_geometry_rejected) hydraulic_rejected=$(hydraulic_rejected) add_rejected=$(add_rejected) compact_clearance_rejected=$(compact_clearance_rejected) self_clearance_rejected=$(self_clearance_rejected) murray_saturated=$(length(murray_saturated_segments[name])) excluded_attachments=$(length(excluded_anchor_segments[name])) terminal_snap_fallback=$(terminal_snap_fallback_accepted)/$(terminal_snap_fallback_attempted) first_clearance_rejection=$(first_clearance_rejection)")
                 flush(stdout)
             end
 
@@ -1588,8 +1983,9 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
             seg_after = length(tree.segment_start)
             if seg_after > seg_before
                 distance_started_at = time()
-                if !use_indexed_anchor
-                    seg_indices[name] = update_segment_index!(seg_indices[name], tree, seg_before + 1)
+                if length(seg_indices[name].ax) < seg_after
+                    seg_indices[name] = update_segment_index!(
+                        seg_indices[name], tree, length(seg_indices[name].ax) + 1)
                 end
                 if use_gpu && gpu_state !== nothing
                     # GPU incremental: scan only new segments on device
@@ -1736,6 +2132,9 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
             stall_rounds >= max_stall_rounds
 
         if round_num <= 3 || round_num % 5 == 0
+            routing_counters = _growth_routing_counter_delta(
+                _growth_routing_counter_totals(routing_caches),
+                routing_counters_before)
             round_seconds = round(time() - round_started_at; digits=2)
             territory_counts = join(["$(branch_names[ti])=$(owner_counts[ti])" for ti in 1:n_trees], " ")
             added_str = join(["$(name)=$(total_added[name])" for name in branch_names], " ")
@@ -1745,8 +2144,13 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
             hydraulic_msg = hydraulic_guards_enabled ?
                 " hydraulic_rejected=$(round_hydraulic_rejected) newR95=$(round(new_branch_rel_p95; digits=3)) pathR95=$(round(terminal_path_rel_p95; digits=3))" :
                 ""
+            terminal_snap_msg = round_terminal_snap_fallback_attempted > 0 ?
+                " terminal_snap_fallback=$(round_terminal_snap_fallback_accepted)/$(round_terminal_snap_fallback_attempted)" : ""
+            fresh_frontier_msg = round_newly_covered_frontiers_skipped > 0 ?
+                " newly_covered_skipped=$(round_newly_covered_frontiers_skipped)" : ""
             timing_msg = " timings=[frontier=$(round(round_frontier_seconds; digits=2))s growth=$(round(round_growth_seconds; digits=2))s distance=$(round(round_distance_seconds; digits=2))s floor=$(round(round_floor_seconds; digits=2))s stats=$(round(round_stats_seconds; digits=2))s]"
-            println("[growth] round=$(round_num) seconds=$(round_seconds) added=[$(added_str)] global_p95=$(round(current_p95; digits=5)) tree_p95=[$(tree_p95_str)] territory=[$(territory_counts)]$(hydraulic_msg)$(timing_msg)")
+            routing_msg = " routing=[astar=$(routing_counters.astar_calls) astar_s=$(round(routing_counters.astar_seconds; digits=2)) edge_checks=$(routing_counters.path_edges_checked) new_blocked=$(routing_counters.newly_blocked_edges) reroutes=$(routing_counters.reroutes) cached_blocked=$(routing_counters.cached_blocked_edges)]"
+            println("[growth] round=$(round_num) seconds=$(round_seconds) added=[$(added_str)] global_p95=$(round(current_p95; digits=5)) tree_p95=[$(tree_p95_str)] territory=[$(territory_counts)]$(hydraulic_msg)$(terminal_snap_msg)$(fresh_frontier_msg)$(timing_msg)$(routing_msg)")
             if progress_csv !== nothing
                 open(progress_csv, "a") do io
                     println(io, join((
@@ -1768,6 +2172,12 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
                         terminal_path_rel_p95,
                         sum(values(branch_caps)),
                         sum(max(branch_caps[name] - total_added[name], 0) for name in branch_names),
+                        routing_counters.astar_calls,
+                        routing_counters.astar_seconds,
+                        routing_counters.path_edges_checked,
+                        routing_counters.newly_blocked_edges,
+                        routing_counters.reroutes,
+                        routing_counters.cached_blocked_edges,
                     ), ","))
                 end
             end
@@ -1845,6 +2255,8 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
     # fixed-anatomy capacity contracts.
     for name in branch_names
         topology = assert_tree_topology!(trees[name])
+        fixed_geometry = assert_fixed_segment_geometry_preserved!(
+            trees[name], fixed_geometry_references[name])
         capacity = assert_fixed_segment_capacity!(trees[name];
             gamma=gamma,
             proximal_gamma=proximal_gamma,
@@ -1852,6 +2264,7 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         domain_audit = assert_growth_domain!(trees[name], domain;
             max_xcat_entry_gap_cm=max_anchor_gap_cm)
         println("[growth-audit] $(name) topology=valid max_children=$(topology.max_children) " *
+                "fixed_geometry=preserved fixed_segments=$(fixed_geometry.current_fixed_segments) " *
                 "fixed_capacity=valid max_utilization=$(round(capacity.max_utilization; digits=6)) " *
                 "domain=valid fixed_entries=$(domain_audit.allowed_xcat_entries)")
     end
@@ -1898,6 +2311,13 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         stall_observed_improvement_cm=stall_observed_improvement_cm,
         stall_required_improvement_cm=stall_required_improvement_cm,
         stall_stopping_enabled=stall_stopping_enabled,
+        terminal_snap_fallback_attempted=total_terminal_snap_fallback_attempted,
+        terminal_snap_fallback_accepted=total_terminal_snap_fallback_accepted,
+        newly_covered_frontiers_skipped=total_newly_covered_frontiers_skipped,
+        murray_saturated_segments=sum(length(murray_saturated_segments[name])
+            for name in branch_names),
+        excluded_anchor_segments=sum(length(excluded_anchor_segments[name])
+            for name in branch_names),
     )
     for (ti, name) in enumerate(branch_names)
         idxs = territories[name]
@@ -1927,6 +2347,8 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
             territory_prior_fraction=territory_prior_sum > 0.0 ? territory_prior[ti] / territory_prior_sum : NaN,
             saturated=tree_saturated[name],
             stall_rounds=tree_stall[name],
+            murray_saturated_segments=length(murray_saturated_segments[name]),
+            excluded_anchor_segments=length(excluded_anchor_segments[name]),
         )
     end
     return graph, territories, stats

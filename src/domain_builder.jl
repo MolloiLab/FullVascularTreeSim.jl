@@ -164,8 +164,9 @@ end
 function _domain_sampling_method(method)
     text = lowercase(strip(String(method)))
     text in ("deterministic", "systematic", "quadrature") && return :deterministic
+    text in ("bcc", "body_centered_cubic", "truncated_octahedral") && return :bcc
     text in ("random", "monte_carlo", "legacy_random") && return :random
-    error("Unknown domain sampling method `$method`; expected deterministic or random")
+    error("Unknown domain sampling method `$method`; expected deterministic, bcc, or random")
 end
 
 function _mask_foreground_indices(mask::BitArray{3})
@@ -204,6 +205,218 @@ function _linear_index_to_subscripts(idx0::Int, dims::NTuple{3, Int})
     return i, j, k
 end
 
+function _mask_foreground_bounds(mask::BitArray{3})
+    lo = [typemax(Int), typemax(Int), typemax(Int)]
+    hi = [0, 0, 0]
+    @inbounds for k in axes(mask, 3), j in axes(mask, 2), i in axes(mask, 1)
+        mask[i, j, k] || continue
+        lo[1] = min(lo[1], i); hi[1] = max(hi[1], i)
+        lo[2] = min(lo[2], j); hi[2] = max(hi[2], j)
+        lo[3] = min(lo[3], k); hi[3] = max(hi[3], k)
+    end
+    hi[1] > 0 || error("Cannot sample from an empty domain mask")
+    return (lo=(lo[1], lo[2], lo[3]), hi=(hi[1], hi[2], hi[3]))
+end
+
+@inline function _point_in_mask(mask::BitArray{3}, origin, voxel_spacing,
+                                x::Float64, y::Float64, z::Float64)
+    i = floor(Int, (x - origin[1]) / voxel_spacing[1]) + 1
+    j = floor(Int, (y - origin[2]) / voxel_spacing[2]) + 1
+    k = floor(Int, (z - origin[3]) / voxel_spacing[3]) + 1
+    return 1 <= i <= size(mask, 1) &&
+        1 <= j <= size(mask, 2) &&
+        1 <= k <= size(mask, 3) && mask[i, j, k]
+end
+
+function _bcc_physical_bounds(domain::VoxelShellDomain, bounds)
+    lo = ntuple(d -> domain.origin_cm[d] + (bounds.lo[d] - 1) * domain.spacing_cm[d], 3)
+    hi = ntuple(d -> domain.origin_cm[d] + bounds.hi[d] * domain.spacing_cm[d], 3)
+    return lo, hi
+end
+
+function _bcc_axis_indices(lo::Float64, hi::Float64, base::Float64,
+                           lattice_spacing_cm::Float64)
+    first_index = floor(Int, (lo - base) / lattice_spacing_cm) - 1
+    last_index = ceil(Int, (hi - base) / lattice_spacing_cm) + 1
+    return first_index:last_index
+end
+
+function _bcc_lattice_count(domain::VoxelShellDomain, lattice_spacing_cm::Float64,
+                            bounds)
+    lattice_spacing_cm > 0.0 || error("BCC lattice spacing must be positive")
+    lo, hi = _bcc_physical_bounds(domain, bounds)
+    anchor = domain.origin_cm + 0.5 .* domain.spacing_cm
+    count_inside = 0
+    @inbounds for sublattice in 0:1
+        offset = 0.5 * sublattice * lattice_spacing_cm
+        bx, by, bz = anchor[1] + offset, anchor[2] + offset, anchor[3] + offset
+        xr = _bcc_axis_indices(lo[1], hi[1], bx, lattice_spacing_cm)
+        yr = _bcc_axis_indices(lo[2], hi[2], by, lattice_spacing_cm)
+        zr = _bcc_axis_indices(lo[3], hi[3], bz, lattice_spacing_cm)
+        for kz in zr, jy in yr, ix in xr
+            x = bx + ix * lattice_spacing_cm
+            y = by + jy * lattice_spacing_cm
+            z = bz + kz * lattice_spacing_cm
+            _point_in_mask(domain.mask, domain.origin_cm, domain.spacing_cm, x, y, z) || continue
+            count_inside += 1
+        end
+    end
+    return count_inside
+end
+
+function _fill_bcc_lattice_points!(points::Matrix{Float64}, domain::VoxelShellDomain,
+                                   lattice_spacing_cm::Float64, bounds,
+                                   expected_count::Int)
+    lo, hi = _bcc_physical_bounds(domain, bounds)
+    anchor = domain.origin_cm + 0.5 .* domain.spacing_cm
+    row = 0
+    @inbounds for sublattice in 0:1
+        offset = 0.5 * sublattice * lattice_spacing_cm
+        bx, by, bz = anchor[1] + offset, anchor[2] + offset, anchor[3] + offset
+        xr = _bcc_axis_indices(lo[1], hi[1], bx, lattice_spacing_cm)
+        yr = _bcc_axis_indices(lo[2], hi[2], by, lattice_spacing_cm)
+        zr = _bcc_axis_indices(lo[3], hi[3], bz, lattice_spacing_cm)
+        for kz in zr, jy in yr, ix in xr
+            x = bx + ix * lattice_spacing_cm
+            y = by + jy * lattice_spacing_cm
+            z = bz + kz * lattice_spacing_cm
+            _point_in_mask(domain.mask, domain.origin_cm, domain.spacing_cm, x, y, z) || continue
+            row += 1
+            row <= size(points, 1) || error("BCC lattice count changed during materialization")
+            points[row, 1] = x
+            points[row, 2] = y
+            points[row, 3] = z
+        end
+    end
+    row == expected_count || error("BCC lattice materialized $row sites, expected $expected_count")
+    return row
+end
+
+function _bcc_spacing_at_or_below_count(domain::VoxelShellDomain, n::Int, bounds)
+    ideal_spacing_cm = cbrt(2.0 * domain_volume_cm3(domain) / n)
+    lattice_spacing_cm = ideal_spacing_cm
+    best_spacing_cm = NaN
+    best_count = -1
+    for _ in 1:8
+        candidate_count = _bcc_lattice_count(domain, lattice_spacing_cm, bounds)
+        if candidate_count <= n && candidate_count > best_count
+            best_count = candidate_count
+            best_spacing_cm = lattice_spacing_cm
+        end
+        candidate_count == n && break
+        if candidate_count == 0
+            lattice_spacing_cm *= 0.8
+        else
+            next_spacing = lattice_spacing_cm * cbrt(candidate_count / n)
+            if next_spacing == lattice_spacing_cm
+                lattice_spacing_cm *= candidate_count > n ? 1.001 : 0.999
+            else
+                lattice_spacing_cm = next_spacing
+            end
+        end
+    end
+    if best_count < 0
+        lattice_spacing_cm = max(lattice_spacing_cm, ideal_spacing_cm)
+        for _ in 1:100
+            lattice_spacing_cm *= 1.001
+            candidate_count = _bcc_lattice_count(domain, lattice_spacing_cm, bounds)
+            if candidate_count <= n
+                best_count = candidate_count
+                best_spacing_cm = lattice_spacing_cm
+                break
+            end
+        end
+    end
+    best_count >= 0 || error("Could not tune a BCC lattice at or below $n sites")
+    return best_spacing_cm, best_count, ideal_spacing_cm
+end
+
+function _nearest_retained_bcc_distance2(domain::VoxelShellDomain,
+                                         point::SVector{3, Float64},
+                                         lattice_spacing_cm::Float64,
+                                         max_ring::Int)
+    anchor = domain.origin_cm + 0.5 .* domain.spacing_cm
+    best_d2 = Inf
+    centers = ntuple(sublattice -> begin
+        offset = 0.5 * (sublattice - 1)
+        ntuple(d -> round(Int, (point[d] - anchor[d]) / lattice_spacing_cm - offset), 3)
+    end, 2)
+    @inbounds for ring in 0:max_ring
+        for sublattice in 0:1
+            offset = 0.5 * sublattice
+            center = centers[sublattice + 1]
+            for dz in -ring:ring, dy in -ring:ring, dx in -ring:ring
+                max(abs(dx), abs(dy), abs(dz)) == ring || continue
+                ix = center[1] + dx
+                iy = center[2] + dy
+                iz = center[3] + dz
+                x = anchor[1] + (ix + offset) * lattice_spacing_cm
+                y = anchor[2] + (iy + offset) * lattice_spacing_cm
+                z = anchor[3] + (iz + offset) * lattice_spacing_cm
+                _point_in_mask(domain.mask, domain.origin_cm, domain.spacing_cm, x, y, z) || continue
+                d2 = (point[1] - x)^2 + (point[2] - y)^2 + (point[3] - z)^2
+                best_d2 = min(best_d2, d2)
+            end
+        end
+        unseen_lower2 = (lattice_spacing_cm * (ring + 0.5))^2
+        best_d2 < unseen_lower2 && return best_d2
+    end
+    isfinite(best_d2) || error("Could not locate a retained BCC site for completion")
+    return best_d2
+end
+
+function _sample_domain_points_bcc(domain::VoxelShellDomain, n::Int,
+                                   foreground::Vector{UInt32})
+    bounds = _mask_foreground_bounds(domain.mask)
+    lattice_spacing_cm, base_count, ideal_spacing_cm =
+        _bcc_spacing_at_or_below_count(domain, n, bounds)
+    deficit = n - base_count
+    if base_count == 0 || deficit > length(foreground)
+        @warn "BCC exact-count completion is not supported for this sparse request; using systematic quadrature" n base_count foreground_voxels=length(foreground)
+        return sample_domain_points(domain, n; method=:deterministic)
+    end
+
+    points = Matrix{Float64}(undef, n, 3)
+    _fill_bcc_lattice_points!(points, domain, lattice_spacing_cm, bounds, base_count)
+    if deficit > 0
+        dims = size(domain.mask)
+        scores = Vector{Float64}(undef, length(foreground))
+        lo, hi = _bcc_physical_bounds(domain, bounds)
+        max_extent_cm = maximum(hi[d] - lo[d] for d in 1:3)
+        max_ring = ceil(Int, max_extent_cm / lattice_spacing_cm) + 2
+        Threads.@threads for position in eachindex(foreground)
+            idx0 = Int(foreground[position]) - 1
+            i, j, k = _linear_index_to_subscripts(idx0, dims)
+            point = voxel_center_cm(domain, i, j, k)
+            scores[position] = _nearest_retained_bcc_distance2(
+                domain, point, lattice_spacing_cm, max_ring)
+        end
+        selected = partialsortperm(scores, 1:deficit; rev=true)
+        sort!(selected; by=position -> foreground[position])
+        @inbounds for (offset, position) in enumerate(selected)
+            idx0 = Int(foreground[position]) - 1
+            i, j, k = _linear_index_to_subscripts(idx0, dims)
+            point = voxel_center_cm(domain, i, j, k)
+            row = base_count + offset
+            points[row, 1] = point[1]
+            points[row, 2] = point[2]
+            points[row, 3] = point[3]
+        end
+        min_score = minimum(scores[position] for position in selected)
+        max_score = maximum(scores[position] for position in selected)
+        println("[sampling-bcc] requested=$n base=$base_count supplements=$deficit " *
+            "spacing_mm=$(round(10lattice_spacing_cm; digits=6)) " *
+            "ideal_spacing_mm=$(round(10ideal_spacing_cm; digits=6)) " *
+            "supplement_distance_mm=$(round(10sqrt(min_score); digits=6)):$(round(10sqrt(max_score); digits=6))")
+    else
+        println("[sampling-bcc] requested=$n base=$base_count supplements=0 " *
+            "spacing_mm=$(round(10lattice_spacing_cm; digits=6)) " *
+            "ideal_spacing_mm=$(round(10ideal_spacing_cm; digits=6))")
+    end
+    flush(stdout)
+    return points
+end
+
 """
     sample_domain_points(domain, n; method=:deterministic, rng_seed=42)
 
@@ -215,7 +428,9 @@ Every voxel receives either `floor(n / voxel_count)` or
 use the voxel center. Pairs use a symmetric minimax body-diagonal rule, and
 higher multiplicities use a small Halton sequence inside the voxel. The random
 method preserves the old with-replacement Monte Carlo behavior for explicitly
-labeled stochastic runs.
+labeled stochastic runs. The `bcc` method uses a physical body-centered cubic
+lattice, whose Voronoi cells are truncated octahedra, and fills a small clipped
+boundary-count deficit at the farthest retained foreground voxel centers.
 """
 function sample_domain_points(domain::VoxelShellDomain, n::Int; method=:deterministic, rng_seed::Int=42)
     n >= 0 || error("sample count must be nonnegative")
@@ -225,6 +440,7 @@ function sample_domain_points(domain::VoxelShellDomain, n::Int; method=:determin
     m > 0 || error("Cannot sample from an empty domain mask")
     mode = _domain_sampling_method(method)
     dims = size(domain.mask)
+    mode == :bcc && return _sample_domain_points_bcc(domain, n, foreground)
     pts = Matrix{Float64}(undef, n, 3)
     if mode == :random
         rng = MersenneTwister(rng_seed)

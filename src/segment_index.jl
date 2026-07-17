@@ -18,6 +18,7 @@ struct SegmentSpatialIndex
     bx::Vector{Float64}
     by::Vector{Float64}
     bz::Vector{Float64}
+    padding_cm::Vector{Float64}  # optional per-segment broad-phase padding
 end
 
 function _seg_cell_idx(idx::SegmentSpatialIndex, x::Float64, y::Float64, z::Float64)
@@ -67,14 +68,24 @@ function _segment_index_unvisited_distance2(idx::SegmentSpatialIndex,
 end
 
 """
-    build_segment_index(tree::GrowthTree; cell_size=0.0) -> SegmentSpatialIndex
+    build_segment_index(tree::GrowthTree; cell_size=0.0,
+                        segment_padding_cm=nothing) -> SegmentSpatialIndex
 
 Build a spatial index over all segments in the tree. If `cell_size` is 0,
-auto-computes a reasonable cell size based on mean segment length.
+auto-computes a reasonable cell size based on mean segment length. Optional
+per-segment padding expands each indexed bounding box without changing exact
+centerline distances; this supports complete finite-radius capsule broad phases.
 """
-function build_segment_index(tree::GrowthTree; cell_size::Float64=0.0)
+function build_segment_index(tree::GrowthTree; cell_size::Float64=0.0,
+                             segment_padding_cm=nothing)
     nseg = length(tree.segment_start)
     nseg == 0 && return _empty_segment_index()
+    padding_cm = segment_padding_cm === nothing ? zeros(Float64, nseg) :
+        Float64[value for value in segment_padding_cm]
+    length(padding_cm) == nseg ||
+        error("segment_padding_cm must have one value per tree segment")
+    all(isfinite(value) && value >= 0.0 for value in padding_cm) ||
+        error("segment_padding_cm values must be finite and nonnegative")
 
     # Extract endpoints into SoA arrays
     ax = Vector{Float64}(undef, nseg)
@@ -91,11 +102,15 @@ function build_segment_index(tree::GrowthTree; cell_size::Float64=0.0)
     for s in 1:nseg
         a = tree.vertices[tree.segment_start[s]]
         b = tree.vertices[tree.segment_end[s]]
+        padding = padding_cm[s]
         ax[s] = a[1]; ay[s] = a[2]; az[s] = a[3]
         bx[s] = b[1]; by[s] = b[2]; bz[s] = b[3]
-        x_min = min(x_min, a[1], b[1]); x_max = max(x_max, a[1], b[1])
-        y_min = min(y_min, a[2], b[2]); y_max = max(y_max, a[2], b[2])
-        z_min = min(z_min, a[3], b[3]); z_max = max(z_max, a[3], b[3])
+        x_min = min(x_min, a[1] - padding, b[1] - padding)
+        x_max = max(x_max, a[1] + padding, b[1] + padding)
+        y_min = min(y_min, a[2] - padding, b[2] - padding)
+        y_max = max(y_max, a[2] + padding, b[2] + padding)
+        z_min = min(z_min, a[3] - padding, b[3] - padding)
+        z_max = max(z_max, a[3] + padding, b[3] + padding)
         total_len += sqrt((b[1]-a[1])^2 + (b[2]-a[2])^2 + (b[3]-a[3])^2)
     end
 
@@ -113,13 +128,18 @@ function build_segment_index(tree::GrowthTree; cell_size::Float64=0.0)
     n_cells = dims[1] * dims[2] * dims[3]
     cells = [Int[] for _ in 1:n_cells]
 
-    idx = SegmentSpatialIndex(cs, origin, dims, cells, ax, ay, az, bx, by, bz)
+    idx = SegmentSpatialIndex(
+        cs, origin, dims, cells, ax, ay, az, bx, by, bz, padding_cm)
 
     # Insert each segment into all cells its bounding box overlaps
     for s in 1:nseg
-        lo_x = min(ax[s], bx[s]); hi_x = max(ax[s], bx[s])
-        lo_y = min(ay[s], by[s]); hi_y = max(ay[s], by[s])
-        lo_z = min(az[s], bz[s]); hi_z = max(az[s], bz[s])
+        padding = padding_cm[s]
+        lo_x = min(ax[s], bx[s]) - padding
+        hi_x = max(ax[s], bx[s]) + padding
+        lo_y = min(ay[s], by[s]) - padding
+        hi_y = max(ay[s], by[s]) + padding
+        lo_z = min(az[s], bz[s]) - padding
+        hi_z = max(az[s], bz[s]) + padding
 
         ix0, iy0, iz0 = _seg_cell_idx(idx, lo_x, lo_y, lo_z)
         ix1, iy1, iz1 = _seg_cell_idx(idx, hi_x, hi_y, hi_z)
@@ -134,7 +154,38 @@ end
 
 function _empty_segment_index()
     return SegmentSpatialIndex(1.0, (0.0, 0.0, 0.0), (1, 1, 1),
-        [Int[]], Float64[], Float64[], Float64[], Float64[], Float64[], Float64[])
+        [Int[]], Float64[], Float64[], Float64[], Float64[], Float64[], Float64[],
+        Float64[])
+end
+
+"""
+    _segment_index_aabb_candidates(idx, lo, hi) -> Vector{Int}
+
+Return every indexed segment whose centerline bounding box may intersect the
+closed axis-aligned query box. Segments can occupy several grid cells, so the
+result is deduplicated and sorted for deterministic downstream geometry checks.
+"""
+function _segment_index_aabb_candidates(
+        idx::SegmentSpatialIndex,
+        lo::SVector{3, Float64},
+        hi::SVector{3, Float64})
+    isempty(idx.ax) && return Int[]
+    all(lo .<= hi) || error("segment-index AABB lower bounds must not exceed upper bounds")
+
+    grid_lo = SVector{3, Float64}(idx.origin)
+    grid_hi = grid_lo + idx.cell_size * SVector{3, Float64}(idx.dims)
+    any(hi .< grid_lo) && return Int[]
+    any(lo .> grid_hi) && return Int[]
+
+    clipped_lo = max.(lo, grid_lo)
+    clipped_hi = min.(hi, grid_hi)
+    ix0, iy0, iz0 = _seg_cell_idx(idx, clipped_lo...)
+    ix1, iy1, iz1 = _seg_cell_idx(idx, clipped_hi...)
+    candidates = BitSet()
+    for iz in iz0:iz1, iy in iy0:iy1, ix in ix0:ix1
+        union!(candidates, idx.cells[_seg_linear_idx(idx, ix, iy, iz)])
+    end
+    return collect(candidates)
 end
 
 """
@@ -225,7 +276,8 @@ end
 end
 
 function _indexed_nearest_segment_projection(idx::SegmentSpatialIndex,
-                                             point::SVector{3, Float64})
+                                             point::SVector{3, Float64};
+                                             excluded_segments=nothing)
     isempty(idx.ax) && return 0, 0.0, point, Inf
     px, py, pz = point
     cix, ciy, ciz = _seg_cell_idx(idx, px, py, pz)
@@ -250,6 +302,8 @@ function _indexed_nearest_segment_projection(idx::SegmentSpatialIndex,
 
                     cell = idx.cells[_seg_linear_idx(idx, ix, iy, iz)]
                     for s in cell
+                        excluded_segments !== nothing &&
+                            s in excluded_segments && continue
                         d2, t, qx, qy, qz = _point_seg_projection_info(idx, s, px, py, pz)
                         if d2 < best_d2
                             best_d2 = d2
@@ -281,9 +335,11 @@ end
 function _find_growth_anchor_indexed(tree::GrowthTree, idx::SegmentSpatialIndex,
                                      point::SVector{3, Float64};
                                      split_range=(0.0, 1.0),
-                                     terminal_bifurcation_split_fraction::Float64=0.5)
+                                     terminal_bifurcation_split_fraction::Float64=0.5,
+                                     excluded_segments=nothing)
     split_range = _validate_anchor_split_range(split_range)
-    seg_id, t, proj, _ = _indexed_nearest_segment_projection(idx, point)
+    seg_id, t, proj, _ = _indexed_nearest_segment_projection(
+        idx, point; excluded_segments=excluded_segments)
     if seg_id == 0
         return GrowthAnchor(tree.root_vertex, 0, tree.vertices[tree.root_vertex])
     end
@@ -318,6 +374,8 @@ If the new segments are outside the current bounding box, rebuilds entirely.
 function update_segment_index!(idx::SegmentSpatialIndex, tree::GrowthTree, seg_start_idx::Int)
     nseg = length(tree.segment_start)
     seg_start_idx > nseg && return idx
+    any(>(0.0), idx.padding_cm) &&
+        error("A radius-padded segment index is immutable; rebuild it after tree growth")
 
     # Check if new segments fit within existing grid
     needs_rebuild = false
@@ -342,12 +400,14 @@ function update_segment_index!(idx::SegmentSpatialIndex, tree::GrowthTree, seg_s
     old_nseg = length(idx.ax)
     resize!(idx.ax, nseg); resize!(idx.ay, nseg); resize!(idx.az, nseg)
     resize!(idx.bx, nseg); resize!(idx.by, nseg); resize!(idx.bz, nseg)
+    resize!(idx.padding_cm, nseg)
 
     for s in seg_start_idx:nseg
         a = tree.vertices[tree.segment_start[s]]
         b = tree.vertices[tree.segment_end[s]]
         idx.ax[s] = a[1]; idx.ay[s] = a[2]; idx.az[s] = a[3]
         idx.bx[s] = b[1]; idx.by[s] = b[2]; idx.bz[s] = b[3]
+        idx.padding_cm[s] = 0.0
 
         lo_x = min(a[1], b[1]); hi_x = max(a[1], b[1])
         lo_y = min(a[2], b[2]); hi_y = max(a[2], b[2])

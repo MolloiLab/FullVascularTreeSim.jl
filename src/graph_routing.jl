@@ -68,22 +68,108 @@ mutable struct RouteWorkspace
     closed::Vector{Int32}
     stamp::Int32
     heap::Vector{Tuple{Float64, Int}}
+    heap_position::Vector{Int32}
+    heap_seen::Vector{Int32}
 end
 
 function RouteWorkspace(n::Int)
+    n <= typemax(Int32) || error("RouteWorkspace supports at most $(typemax(Int32)) graph nodes")
     return RouteWorkspace(fill(Inf, n), zeros(Int, n), zeros(Int32, n),
-        zeros(Int32, n), Int32(0), Tuple{Float64, Int}[])
+        zeros(Int32, n), Int32(0), Tuple{Float64, Int}[], zeros(Int32, n),
+        zeros(Int32, n))
 end
 
 function _next_route_stamp!(workspace::RouteWorkspace)
     if workspace.stamp == typemax(Int32)
         fill!(workspace.seen, Int32(0))
         fill!(workspace.closed, Int32(0))
+        fill!(workspace.heap_seen, Int32(0))
+        fill!(workspace.heap_position, Int32(0))
         workspace.stamp = Int32(0)
     end
     workspace.stamp += Int32(1)
     empty!(workspace.heap)
     return workspace.stamp
+end
+
+@inline function _route_heap_swap!(workspace::RouteWorkspace, first::Int,
+                                   second::Int)
+    workspace.heap[first], workspace.heap[second] =
+        workspace.heap[second], workspace.heap[first]
+    workspace.heap_position[workspace.heap[first][2]] = Int32(first)
+    workspace.heap_position[workspace.heap[second][2]] = Int32(second)
+    return nothing
+end
+
+function _route_heap_sift_up!(workspace::RouteWorkspace, position::Int)
+    while position > 1
+        parent = position >> 1
+        workspace.heap[parent][1] <= workspace.heap[position][1] && break
+        _route_heap_swap!(workspace, parent, position)
+        position = parent
+    end
+    return nothing
+end
+
+function _route_heap_sift_down!(workspace::RouteWorkspace, position::Int)
+    heap_size = length(workspace.heap)
+    while true
+        smallest = position
+        left = position << 1
+        right = left + 1
+        left <= heap_size &&
+            workspace.heap[left][1] < workspace.heap[smallest][1] &&
+            (smallest = left)
+        right <= heap_size &&
+            workspace.heap[right][1] < workspace.heap[smallest][1] &&
+            (smallest = right)
+        smallest == position && break
+        _route_heap_swap!(workspace, position, smallest)
+        position = smallest
+    end
+    return nothing
+end
+
+"""
+Insert a graph node into the A* heap or decrease its existing priority. The
+per-search stamp avoids clearing the full position array between routes, while
+the indexed heap guarantees one live entry per node.
+"""
+function _route_heap_push_or_decrease!(workspace::RouteWorkspace, node::Int,
+                                       priority::Float64, stamp::Int32)
+    if workspace.heap_seen[node] == stamp
+        position = Int(workspace.heap_position[node])
+        if position > 0
+            priority < workspace.heap[position][1] || return nothing
+            workspace.heap[position] = (priority, node)
+            _route_heap_sift_up!(workspace, position)
+            return nothing
+        end
+    end
+    push!(workspace.heap, (priority, node))
+    position = length(workspace.heap)
+    workspace.heap_seen[node] = stamp
+    workspace.heap_position[node] = Int32(position)
+    _route_heap_sift_up!(workspace, position)
+    return nothing
+end
+
+function _route_heap_pop!(workspace::RouteWorkspace)
+    item = workspace.heap[1]
+    last = pop!(workspace.heap)
+    workspace.heap_position[item[2]] = Int32(0)
+    if !isempty(workspace.heap)
+        workspace.heap[1] = last
+        workspace.heap_position[last[2]] = Int32(1)
+        _route_heap_sift_down!(workspace, 1)
+    end
+    return item
+end
+
+@inline function _route_undirected_edge_key(first::Int, second::Int)
+    lo = min(first, second)
+    hi = max(first, second)
+    return (UInt64(lo) << 32) | UInt64(hi)
 end
 
 # ── k-nearest neighbor helpers ──
@@ -288,8 +374,14 @@ function growth_domain_audit(tree::GrowthTree, domain;
         b = tree.vertices[end_v]
         _edge_stays_in_domain(domain, a, b) && continue
         length_cm = norm(b - a)
-        fixed_entry = _anchor_touches_xcat(tree, start_v) &&
-            length_cm <= max_xcat_entry_gap_cm && _point_in_domain(domain, b)
+        fixed_entry = false
+        if _anchor_touches_xcat(tree, start_v) && _point_in_domain(domain, b)
+            anchor = GrowthAnchor(start_v, 0, a)
+            external_gap_cm = _growth_xcat_exit_excess_length_cm(
+                tree, anchor, b, 0.5 * tree.segment_diameter_cm[seg])
+            fixed_entry = external_gap_cm <=
+                max_xcat_entry_gap_cm * (1.0 + 1.0e-9)
+        end
         if fixed_entry
             allowed_xcat_entries += 1
         else
@@ -641,7 +733,9 @@ end
 function _shortest_path_astar!(workspace::RouteWorkspace, graph::DomainGraph,
                                source::Int, target::Int;
                                turn_penalty::Float64=0.0,
-                               forbidden_nodes::Union{Nothing, AbstractSet{Int}}=nothing)
+                               forbidden_nodes::Union{Nothing, AbstractSet{Int}}=nothing,
+                               forbidden_edges::Union{Nothing, Set{UInt64}}=nothing,
+                               edge_is_forbidden=nothing)
     turn_penalty == 0.0 || error("nonzero turn_penalty requires directed-edge path state and is disabled; use 0.0")
     source == target && return [source]
     stamp = _next_route_stamp!(workspace)
@@ -650,22 +744,28 @@ function _shortest_path_astar!(workspace::RouteWorkspace, graph::DomainGraph,
     workspace.dist[source] = 0.0
     workspace.prev[source] = 0
     workspace.seen[source] = stamp
-    _heap_push!(workspace.heap, (norm(graph.points[source] - target_pt), source))
+    _route_heap_push_or_decrease!(workspace, source,
+        norm(graph.points[source] - target_pt), stamp)
 
     while !isempty(workspace.heap)
-        _, u = _heap_pop!(workspace.heap)
+        _, u = _route_heap_pop!(workspace)
         workspace.closed[u] == stamp && continue
         workspace.closed[u] = stamp
         u == target && break
 
         for (v, c) in zip(graph.neighbors[u], graph.costs[u])
             forbidden_nodes !== nothing && v in forbidden_nodes && continue
+            forbidden_edges !== nothing &&
+                _route_undirected_edge_key(u, v) in forbidden_edges && continue
+            edge_is_forbidden !== nothing && edge_is_forbidden(u, v) && continue
+            workspace.closed[v] == stamp && continue
             alt = workspace.dist[u] + c
             if workspace.seen[v] != stamp || alt < workspace.dist[v]
                 workspace.seen[v] = stamp
                 workspace.dist[v] = alt
                 workspace.prev[v] = u
-                _heap_push!(workspace.heap, (alt + norm(graph.points[v] - target_pt), v))
+                _route_heap_push_or_decrease!(workspace, v,
+                    alt + norm(graph.points[v] - target_pt), stamp)
             end
         end
     end
@@ -676,6 +776,103 @@ function _shortest_path_astar!(workspace::RouteWorkspace, graph::DomainGraph,
     while u != 0
         push!(path, u)
         u = workspace.prev[u]
+    end
+    reverse!(path)
+    return path
+end
+
+"""
+    _shortest_path_astar_candidates!(workspace, graph, sources, source_costs,
+                                     goals, goal_costs, target_point; ...)
+
+Return the globally minimum-cost route across the supplied connector
+candidates. `source_costs` and `goal_costs` are the exact off-graph connector
+costs. The Euclidean distance to `target_point` remains an admissible and
+consistent heuristic because every graph edge costs at least its Euclidean
+length and each goal connector is a straight Euclidean segment.
+"""
+function _shortest_path_astar_candidates!(
+        workspace::RouteWorkspace,
+        graph::DomainGraph,
+        sources::AbstractVector{Int},
+        source_costs::AbstractVector{Float64},
+        goals::AbstractVector{Int},
+        goal_costs::AbstractVector{Float64},
+        target_point::SVector{3, Float64};
+        turn_penalty::Float64=0.0,
+        forbidden_nodes::Union{Nothing, AbstractSet{Int}}=nothing,
+        forbidden_edges::Union{Nothing, Set{UInt64}}=nothing,
+        edge_is_forbidden=nothing)
+    turn_penalty == 0.0 || error(
+        "nonzero turn_penalty requires directed-edge path state and is disabled; use 0.0")
+    length(sources) == length(source_costs) ||
+        error("source connector count does not match source count")
+    length(goals) == length(goal_costs) ||
+        error("goal connector count does not match goal count")
+    isempty(sources) && return Int[]
+    isempty(goals) && return Int[]
+    node_count = length(graph.points)
+    all(source -> 1 <= source <= node_count, sources) ||
+        error("candidate source is outside the route graph")
+    all(goal -> 1 <= goal <= node_count, goals) ||
+        error("candidate goal is outside the route graph")
+    all(cost -> isfinite(cost) && cost >= 0.0, source_costs) ||
+        error("source connector costs must be finite and nonnegative")
+    all(cost -> isfinite(cost) && cost >= 0.0, goal_costs) ||
+        error("goal connector costs must be finite and nonnegative")
+
+    stamp = _next_route_stamp!(workspace)
+    for (source, connector_cost) in zip(sources, source_costs)
+        if workspace.seen[source] != stamp || connector_cost < workspace.dist[source]
+            workspace.dist[source] = connector_cost
+            workspace.prev[source] = 0
+            workspace.seen[source] = stamp
+            _route_heap_push_or_decrease!(workspace, source,
+                connector_cost + norm(graph.points[source] - target_point), stamp)
+        end
+    end
+    isempty(workspace.heap) && return Int[]
+
+    best_goal = 0
+    best_total_cost = Inf
+    while !isempty(workspace.heap)
+        priority, u = _route_heap_pop!(workspace)
+        priority >= best_total_cost && break
+        workspace.closed[u] == stamp && continue
+        workspace.closed[u] = stamp
+
+        for goal_position in eachindex(goals)
+            goals[goal_position] == u || continue
+            total_cost = workspace.dist[u] + goal_costs[goal_position]
+            if total_cost < best_total_cost
+                best_total_cost = total_cost
+                best_goal = u
+            end
+        end
+
+        for (v, cost) in zip(graph.neighbors[u], graph.costs[u])
+            forbidden_nodes !== nothing && v in forbidden_nodes && continue
+            forbidden_edges !== nothing &&
+                _route_undirected_edge_key(u, v) in forbidden_edges && continue
+            edge_is_forbidden !== nothing && edge_is_forbidden(u, v) && continue
+            workspace.closed[v] == stamp && continue
+            alternate_cost = workspace.dist[u] + cost
+            if workspace.seen[v] != stamp || alternate_cost < workspace.dist[v]
+                workspace.seen[v] = stamp
+                workspace.dist[v] = alternate_cost
+                workspace.prev[v] = u
+                _route_heap_push_or_decrease!(workspace, v,
+                    alternate_cost + norm(graph.points[v] - target_point), stamp)
+            end
+        end
+    end
+
+    best_goal == 0 && return Int[]
+    path = Int[]
+    node = best_goal
+    while node != 0
+        push!(path, node)
+        node = workspace.prev[node]
     end
     reverse!(path)
     return path

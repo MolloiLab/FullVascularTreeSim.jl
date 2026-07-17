@@ -122,7 +122,7 @@
         max_segment_length_cm=0.15)
 
     st = stats["CylinderTree"]
-    @test st.added == 400
+    @test 100 < st.added <= 400
     @test st.terminals > 100
     @test st.p95 < 1.5
 
