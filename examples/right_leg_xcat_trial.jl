@@ -794,107 +794,6 @@ function mark_paths_in_mask!(mask::BitArray{3}, paths::Vector{XCATSeedPath},
     return mask
 end
 
-function nearest_mask_point_cm(mask::BitArray{3}, origin_cm::SVector{3, Float64},
-                               spacing_cm::SVector{3, Float64}, point::SVector{3, Float64};
-                               max_radius_voxels::Int=2)
-    max_radius_voxels < 0 && error("max_radius_voxels must be >= 0")
-    i0, j0, k0 = mask_index_from_point(mask, origin_cm, spacing_cm, point)
-    dims = size(mask)
-    best_point = point
-    best_d2 = Inf
-    for radius in 0:max_radius_voxels
-        for k in max(1, k0 - radius):min(dims[3], k0 + radius),
-            j in max(1, j0 - radius):min(dims[2], j0 + radius),
-            i in max(1, i0 - radius):min(dims[1], i0 + radius)
-            mask[i, j, k] || continue
-            candidate = SVector(
-                origin_cm[1] + (i - 0.5) * spacing_cm[1],
-                origin_cm[2] + (j - 0.5) * spacing_cm[2],
-                origin_cm[3] + (k - 0.5) * spacing_cm[3])
-            d2 = sum(abs2, candidate - point)
-            if d2 < best_d2
-                best_d2 = d2
-                best_point = candidate
-            end
-        end
-        isfinite(best_d2) && return (found=true, point=best_point, distance_cm=sqrt(best_d2))
-    end
-    return (found=false, point=point, distance_cm=Inf)
-end
-
-function vertex_touches_xcat_segment(tree::GrowthTree, vertex::Int)
-    incoming = tree.incoming_segment[vertex]
-    incoming != 0 && tree.is_xcat[incoming] && return true
-    for child in tree.children[vertex]
-        seg = tree.incoming_segment[child]
-        seg != 0 && tree.is_xcat[seg] && return true
-    end
-    return false
-end
-
-function vertex_touches_grown_segment(tree::GrowthTree, vertex::Int)
-    incoming = tree.incoming_segment[vertex]
-    incoming != 0 && !tree.is_xcat[incoming] && return true
-    for child in tree.children[vertex]
-        seg = tree.incoming_segment[child]
-        seg != 0 && !tree.is_xcat[seg] && return true
-    end
-    return false
-end
-
-function repair_grown_segments_to_mask!(tree::GrowthTree, mask::BitArray{3},
-                                        origin_cm::SVector{3, Float64},
-                                        spacing_cm::SVector{3, Float64};
-                                        max_radius_voxels::Int=2,
-                                        max_passes::Int=3)
-    max_passes < 1 && error("max_passes must be >= 1")
-    repaired = 0
-    skipped = 0
-    max_shift_cm = 0.0
-    completed_passes = 0
-    for pass in 1:max_passes
-        completed_passes = pass
-        repaired_this_pass = 0
-        for vertex in eachindex(tree.vertices)
-            vertex_touches_grown_segment(tree, vertex) || continue
-            vertex_touches_xcat_segment(tree, vertex) && continue
-            point = tree.vertices[vertex]
-            mask_value_at_point(mask, origin_cm, spacing_cm, point) && continue
-            nearest = nearest_mask_point_cm(mask, origin_cm, spacing_cm, point;
-                max_radius_voxels=max_radius_voxels)
-            if nearest.found
-                tree.vertices[vertex] = nearest.point
-                repaired += 1
-                repaired_this_pass += 1
-                max_shift_cm = max(max_shift_cm, nearest.distance_cm)
-            else
-                skipped += 1
-            end
-        end
-        n_before = length(tree.segment_start)
-        for seg_id in 1:n_before
-            tree.is_xcat[seg_id] && continue
-            a = tree.vertices[tree.segment_start[seg_id]]
-            b = tree.vertices[tree.segment_end[seg_id]]
-            midpoint = 0.5 * (a + b)
-            mask_value_at_point(mask, origin_cm, spacing_cm, midpoint) && continue
-            nearest = nearest_mask_point_cm(mask, origin_cm, spacing_cm, midpoint;
-                max_radius_voxels=max_radius_voxels)
-            if nearest.found
-                VascularTreeSim._split_segment!(tree, seg_id, nearest.point)
-                repaired += 1
-                repaired_this_pass += 1
-                max_shift_cm = max(max_shift_cm, nearest.distance_cm)
-            else
-                skipped += 1
-            end
-        end
-        repaired_this_pass == 0 && break
-    end
-    return (repaired=repaired, skipped=skipped, max_shift_cm=max_shift_cm, passes=completed_passes)
-end
-
-repair_grown_segment_midpoints_to_mask!(args...; kwargs...) = repair_grown_segments_to_mask!(args...; kwargs...)
 
 function write_vessel_path_audit_csv(path::AbstractString, rows;
                                      mask::Union{Nothing, BitArray{3}}=nothing,
@@ -1062,7 +961,8 @@ end
 function _nearest_scaffold_attachment(vertices::Vector{SVector{3, Float64}},
                                       segment_start::Vector{Int},
                                       segment_end::Vector{Int},
-                                      point::SVector{3, Float64})
+                                      point::SVector{3, Float64};
+                                      accept_segment=segment -> true)
     if isempty(segment_start)
         vertex, distance = _nearest_scaffold_vertex(vertices, point)
         return (anchor_vertex=vertex, anchor_segment=0,
@@ -1073,6 +973,7 @@ function _nearest_scaffold_attachment(vertices::Vector{SVector{3, Float64}},
     best_point = vertices[1]
     best_distance = Inf
     for segment in eachindex(segment_start)
+        accept_segment(segment) || continue
         a = vertices[segment_start[segment]]
         b = vertices[segment_end[segment]]
         ab = b - a
@@ -1088,6 +989,8 @@ function _nearest_scaffold_attachment(vertices::Vector{SVector{3, Float64}},
             best_distance = distance
         end
     end
+    best_segment != 0 || error(
+        "No eligible scaffold segment is available for arterial attachment")
     start_v = segment_start[best_segment]
     end_v = segment_end[best_segment]
     if norm(best_point - vertices[start_v]) <= VascularTreeSim.DEGENERATE_SEGMENT_LENGTH_CM
@@ -1104,11 +1007,14 @@ end
 function _connected_path_candidate(vertices::Vector{SVector{3, Float64}},
                                    segment_start::Vector{Int},
                                    segment_end::Vector{Int},
-                                   path::XCATSeedPath)
+                                   path::XCATSeedPath;
+                                   accept_segment=segment -> true)
     first_attachment = _nearest_scaffold_attachment(
-        vertices, segment_start, segment_end, first(path.points))
+        vertices, segment_start, segment_end, first(path.points);
+        accept_segment=accept_segment)
     last_attachment = _nearest_scaffold_attachment(
-        vertices, segment_start, segment_end, last(path.points))
+        vertices, segment_start, segment_end, last(path.points);
+        accept_segment=accept_segment)
     first_d = first_attachment.gap_cm
     last_d = last_attachment.gap_cm
     if first_d <= last_d
@@ -1163,13 +1069,16 @@ function _commit_scaffold_attachment!(tree_arrays, candidate)
 end
 
 function _append_connected_seed_path!(tree_arrays, path::XCATSeedPath;
-                                      max_connector_cm::Float64=0.5)
+                                      max_connector_cm::Float64=0.5,
+                                      accept_segment=segment -> true)
     vertices, parent_vertex, incoming_segment, children,
         segment_start, segment_end, segment_diameter_cm,
         segment_label, is_xcat, subtree_terminal_count = tree_arrays
 
     max_connector_cm >= 0.0 || error("max_connector_cm must be nonnegative")
-    candidate = _connected_path_candidate(vertices, segment_start, segment_end, path)
+    candidate = _connected_path_candidate(
+        vertices, segment_start, segment_end, path;
+        accept_segment=accept_segment)
     candidate.gap_cm <= max_connector_cm ||
         error("Cannot attach artery path `$(path.surface)` to the connected scaffold: nearest endpoint gap " *
               "$(round(candidate.gap_cm * 10; digits=3)) mm exceeds the allowed " *
@@ -1451,6 +1360,70 @@ function append_vein_overlays!(tree::GrowthTree, vein_paths::Vector{XCATSeedPath
 end
 
 append_fixed_overlays!(tree::GrowthTree, paths::Vector{XCATSeedPath}) = append_vein_overlays!(tree, paths)
+
+"""
+Append fixed arterial centerline paths to an existing connected scaffold without
+creating additional inlets. Original path points and diameters are copied
+exactly; bounded inferred connectors are the only added geometry.
+
+Paths are attached in deterministic minimum-gap order. Eligible anchors are
+restricted to fixed arterial segments, so export assembly cannot graft supplied
+anatomy onto a predicted distal branch.
+"""
+function append_connected_fixed_overlays!(
+        tree::GrowthTree, paths::Vector{XCATSeedPath};
+        max_connector_cm::Float64=0.5)
+    max_connector_cm >= 0.0 || error(
+        "max_connector_cm must be nonnegative")
+    isempty(paths) && return (segments_added=0, connector_audit=NamedTuple[])
+    arrays = (
+        tree.vertices,
+        tree.parent_vertex,
+        tree.incoming_segment,
+        tree.children,
+        tree.segment_start,
+        tree.segment_end,
+        tree.segment_diameter_cm,
+        tree.segment_label,
+        tree.is_xcat,
+        tree.subtree_terminal_count,
+    )
+    fixed_arterial_segment = segment -> begin
+        tree.is_xcat[segment] || return false
+        label = lowercase(tree.segment_label[segment])
+        return !(occursin("vein", label) || occursin("ven", label))
+    end
+    remaining = copy(paths)
+    connector_audit = NamedTuple[]
+    segment_count_before = length(tree.segment_start)
+    while !isempty(remaining)
+        best_index = 0
+        best_candidate = nothing
+        for (index, path) in enumerate(remaining)
+            candidate = _connected_path_candidate(
+                tree.vertices, tree.segment_start, tree.segment_end, path;
+                accept_segment=fixed_arterial_segment)
+            if best_candidate === nothing ||
+                    (candidate.gap_cm, candidate.path.surface) <
+                    (best_candidate.gap_cm, best_candidate.path.surface)
+                best_index = index
+                best_candidate = candidate
+            end
+        end
+        path = remaining[best_index]
+        audit = _append_connected_seed_path!(
+            arrays, path;
+            max_connector_cm=max_connector_cm,
+            accept_segment=fixed_arterial_segment)
+        push!(connector_audit, audit)
+        deleteat!(remaining, best_index)
+    end
+    assert_tree_topology!(tree)
+    return (
+        segments_added=length(tree.segment_start) - segment_count_before,
+        connector_audit=connector_audit,
+    )
+end
 
 function write_right_leg_trial_summary(path::AbstractString, raw_path, organ_ids_path, log_path,
                                        artery_source, vein_source, xcat_info, keep_desc,

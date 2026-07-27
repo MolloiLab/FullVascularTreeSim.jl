@@ -22,6 +22,81 @@ mutable struct GrowthTree
     root_diameter_cm::Float64              # locked diameter of root (ostium) segment
 end
 
+"""
+    reroot_fixed_tree!(tree, new_root; root_diameter_cm=nothing)
+
+Orient an immutable fixed-vessel tree away from a new physiological outlet.
+The undirected segment set, vertex coordinates, labels, and diameters are
+preserved exactly; only parent/child direction is rebuilt. This is needed when
+an XCAT tube meets its outlet at an interior centerline point rather than at a
+NURBS cap. Predicted geometry is rejected because rerooting it after
+construction would change the construction hypothesis.
+"""
+function reroot_fixed_tree!(tree::GrowthTree, new_root::Integer;
+                            root_diameter_cm=nothing)
+    all(tree.is_xcat) || error(
+        "reroot_fixed_tree! accepts only immutable fixed-vessel geometry")
+    nv = length(tree.vertices)
+    ns = length(tree.segment_start)
+    1 <= new_root <= nv || error("new fixed-tree root is out of bounds")
+    ns == nv - 1 || error(
+        "fixed-tree rerooting requires a connected acyclic segment graph")
+
+    adjacency = [Tuple{Int, Int}[] for _ in 1:nv]
+    for segment in 1:ns
+        first_vertex = tree.segment_start[segment]
+        second_vertex = tree.segment_end[segment]
+        1 <= first_vertex <= nv && 1 <= second_vertex <= nv || error(
+            "fixed-tree segment $(segment) has an invalid vertex")
+        first_vertex != second_vertex || error(
+            "fixed-tree segment $(segment) is a self-loop")
+        push!(adjacency[first_vertex], (second_vertex, segment))
+        push!(adjacency[second_vertex], (first_vertex, segment))
+    end
+
+    parent_vertex = zeros(Int, nv)
+    incoming_segment = zeros(Int, nv)
+    children = [Int[] for _ in 1:nv]
+    visited = falses(nv)
+    visited[new_root] = true
+    queue = Int[Int(new_root)]
+    cursor = 1
+    while cursor <= length(queue)
+        vertex = queue[cursor]
+        cursor += 1
+        for (neighbor, segment) in adjacency[vertex]
+            neighbor == parent_vertex[vertex] && continue
+            visited[neighbor] && error(
+                "fixed-tree rerooting found a cycle or duplicate segment")
+            visited[neighbor] = true
+            parent_vertex[neighbor] = vertex
+            incoming_segment[neighbor] = segment
+            push!(children[vertex], neighbor)
+            tree.segment_start[segment] = vertex
+            tree.segment_end[segment] = neighbor
+            push!(queue, neighbor)
+        end
+    end
+    all(visited) || error("fixed-tree rerooting found disconnected geometry")
+
+    tree.parent_vertex = parent_vertex
+    tree.incoming_segment = incoming_segment
+    tree.children = children
+    tree.root_vertex = Int(new_root)
+    fill!(tree.subtree_terminal_count, 0)
+    incident_segments = [segment for (_, segment) in adjacency[new_root]]
+    isempty(incident_segments) && error(
+        "fixed-tree outlet root has no incident segment")
+    resolved_root_diameter = root_diameter_cm === nothing ?
+        maximum(tree.segment_diameter_cm[incident_segments]) :
+        Float64(root_diameter_cm)
+    isfinite(resolved_root_diameter) && resolved_root_diameter > 0.0 ||
+        error("fixed-tree root diameter must be finite and positive")
+    tree.root_diameter_cm = resolved_root_diameter
+    assert_tree_topology!(tree)
+    return tree
+end
+
 const DEGENERATE_SEGMENT_LENGTH_CM = 1e-6
 const DEGENERATE_SEGMENT_LENGTH2_CM = DEGENERATE_SEGMENT_LENGTH_CM^2
 
@@ -198,6 +273,11 @@ function _split_segment!(tree::GrowthTree, seg_id::Int, point::SVector{3, Float6
     1 <= seg_id <= length(tree.segment_start) || error("segment id $(seg_id) is outside the tree")
     start_v = tree.segment_start[seg_id]
     end_v = tree.segment_end[seg_id]
+    projected_point = _closest_point_on_segment_cm(
+        point, tree.vertices[start_v], tree.vertices[end_v])
+    norm(point - projected_point) <= DEGENERATE_SEGMENT_LENGTH_CM ||
+        error("segment $(seg_id) cannot be split at a point outside its current centerline")
+    point = projected_point
     norm(point - tree.vertices[start_v]) <= DEGENERATE_SEGMENT_LENGTH_CM && return start_v
     norm(point - tree.vertices[end_v]) <= DEGENERATE_SEGMENT_LENGTH_CM && return end_v
     parent_children = tree.children[start_v]
@@ -233,6 +313,24 @@ function _validate_anchor_split_range(split_range)
     return (lo, hi)
 end
 
+function _growth_anchor_matches_tree(
+        tree::GrowthTree,
+        anchor::GrowthAnchor;
+        tolerance_cm::Float64=DEGENERATE_SEGMENT_LENGTH_CM)
+    isfinite(tolerance_cm) && tolerance_cm >= 0.0 ||
+        error("growth-anchor tolerance must be finite and nonnegative")
+    if anchor.segment != 0
+        1 <= anchor.segment <= length(tree.segment_start) || return false
+        start_point = tree.vertices[tree.segment_start[anchor.segment]]
+        end_point = tree.vertices[tree.segment_end[anchor.segment]]
+        projection = _closest_point_on_segment_cm(
+            anchor.point, start_point, end_point)
+        return norm(anchor.point - projection) <= tolerance_cm
+    end
+    1 <= anchor.vertex <= length(tree.vertices) || return false
+    return norm(anchor.point - tree.vertices[anchor.vertex]) <= tolerance_cm
+end
+
 function _anchor_split_allowed(t::Real, split_range)
     lo, hi = _validate_anchor_split_range(split_range)
     return lo < Float64(t) < hi
@@ -252,7 +350,9 @@ function _growth_anchor_from_vertex(tree::GrowthTree, vertex::Int;
         0.0 < terminal_bifurcation_split_fraction < 1.0 ||
         error("terminal_bifurcation_split_fraction must be finite and in (0, 1)")
 
-    if isempty(tree.children[vertex]) && tree.incoming_segment[vertex] != 0
+    if isempty(tree.children[vertex]) &&
+            tree.subtree_terminal_count[vertex] == 1 &&
+            tree.incoming_segment[vertex] != 0
         seg = tree.incoming_segment[vertex]
         a = tree.vertices[tree.segment_start[seg]]
         b = tree.vertices[tree.segment_end[seg]]
@@ -278,8 +378,24 @@ function _growth_anchor_from_projection(tree::GrowthTree, seg_id::Int, t::Float6
     end_v = tree.segment_end[seg_id]
     vertex = norm(query - tree.vertices[start_v]) <= norm(query - tree.vertices[end_v]) ?
         start_v : end_v
-    return _growth_anchor_from_vertex(tree, vertex;
+    anchor = _growth_anchor_from_vertex(tree, vertex;
         terminal_bifurcation_split_fraction=terminal_bifurcation_split_fraction)
+    if anchor.segment == 0 && length(tree.children[vertex]) >= 2
+        # A binary junction cannot accept a third daughter. Preserve binary
+        # topology constructively by introducing the new junction on the
+        # selected incident segment, using the same declared split fraction as
+        # terminal bifurcation. This avoids retrying an impossible vertex while
+        # leaving the exact transaction responsible for capacity and clearance.
+        fraction = vertex == start_v ? terminal_bifurcation_split_fraction :
+            1.0 - terminal_bifurcation_split_fraction
+        point = tree.vertices[start_v] +
+            fraction * (tree.vertices[end_v] - tree.vertices[start_v])
+        if _anchor_split_allowed(fraction, split_range) &&
+                _segment_split_is_nondegenerate(tree, seg_id, point)
+            return GrowthAnchor(0, seg_id, point)
+        end
+    end
+    return anchor
 end
 
 function _find_growth_anchor(tree::GrowthTree, point::SVector{3, Float64};
@@ -342,30 +458,48 @@ function _terminal_capacity_limit(diameter_cm::Float64, terminal_diameter_cm::Fl
 end
 
 function _fixed_segment_accepts_terminal(tree::GrowthTree, seg::Int, current_downstream::Int;
+                                         added::Int=1,
                                          gamma::Float64,
                                          proximal_gamma::Float64,
                                          transition_diameter_cm::Float64)
+    added >= 0 || error("added terminal count must be nonnegative")
     tree.is_xcat[seg] || return true
     limit = _terminal_capacity_limit(tree.segment_diameter_cm[seg], tree.terminal_diameter_cm;
         gamma=gamma,
         proximal_gamma=proximal_gamma,
         transition_diameter_cm=transition_diameter_cm)
-    return current_downstream + 1 <= limit
+    return current_downstream + added <= limit
+end
+
+function _growth_terminal_count_delta(tree::GrowthTree, anchor::GrowthAnchor)
+    anchor.segment != 0 && return 1
+    vertex = anchor.vertex
+    isempty(tree.children[vertex]) || return 1
+    existing = tree.subtree_terminal_count[vertex]
+    0 <= existing <= 1 || error(
+        "leaf vertex $(vertex) has invalid downstream terminal count $(existing)")
+    # A predicted leaf already represents one outlet. Extending it would move
+    # that outlet rather than construct another one, so the zero result is an
+    # explicit rejection signal for construction code. A fixed seed leaf starts
+    # with count zero and its first supplied daughter contributes one terminal.
+    return 1 - existing
 end
 
 function _can_add_terminal_at_anchor(tree::GrowthTree, anchor::GrowthAnchor;
+        added::Int=1,
         gamma::Float64=3.0,
         proximal_gamma::Float64=gamma,
         transition_diameter_cm::Float64=Inf)
     _validate_murray_params(tree.terminal_diameter_cm, gamma, proximal_gamma,
         transition_diameter_cm)
+    added >= 0 || error("added terminal count must be nonnegative")
 
     if tree.root_diameter_cm > 0.0
         root_limit = _terminal_capacity_limit(tree.root_diameter_cm, tree.terminal_diameter_cm;
             gamma=gamma,
             proximal_gamma=proximal_gamma,
             transition_diameter_cm=transition_diameter_cm)
-        tree.subtree_terminal_count[tree.root_vertex] + 1 <= root_limit || return false
+        tree.subtree_terminal_count[tree.root_vertex] + added <= root_limit || return false
     end
 
     vertex = anchor.vertex
@@ -373,6 +507,7 @@ function _can_add_terminal_at_anchor(tree::GrowthTree, anchor::GrowthAnchor;
         seg = anchor.segment
         downstream = tree.segment_end[seg]
         _fixed_segment_accepts_terminal(tree, seg, tree.subtree_terminal_count[downstream];
+            added=added,
             gamma=gamma,
             proximal_gamma=proximal_gamma,
             transition_diameter_cm=transition_diameter_cm) || return false
@@ -383,6 +518,7 @@ function _can_add_terminal_at_anchor(tree::GrowthTree, anchor::GrowthAnchor;
         seg = tree.incoming_segment[vertex]
         if seg != 0
             _fixed_segment_accepts_terminal(tree, seg, tree.subtree_terminal_count[vertex];
+                added=added,
                 gamma=gamma,
                 proximal_gamma=proximal_gamma,
                 transition_diameter_cm=transition_diameter_cm) || return false
@@ -390,6 +526,74 @@ function _can_add_terminal_at_anchor(tree::GrowthTree, anchor::GrowthAnchor;
         vertex = tree.parent_vertex[vertex]
     end
     return true
+end
+
+function _growth_terminal_capacity_rejection(
+        tree::GrowthTree,
+        anchor::GrowthAnchor;
+        added::Int,
+        gamma::Float64,
+        proximal_gamma::Float64,
+        transition_diameter_cm::Float64)
+    added >= 0 || error(
+        "a Murray-capacity rejection requires a nonnegative terminal increment")
+
+    root_downstream = tree.subtree_terminal_count[tree.root_vertex]
+    root_capacity = tree.root_diameter_cm > 0.0 ?
+        _terminal_capacity_limit(
+            tree.root_diameter_cm, tree.terminal_diameter_cm;
+            gamma=gamma,
+            proximal_gamma=proximal_gamma,
+            transition_diameter_cm=transition_diameter_cm) : typemax(Int)
+    root_capacity_saturated = root_downstream + added > root_capacity
+
+    saturated_segments = Int[]
+    fixed_capacity_details = NamedTuple[]
+    function inspect_fixed_segment!(segment::Int, downstream::Int)
+        tree.is_xcat[segment] || return
+        capacity = _terminal_capacity_limit(
+            tree.segment_diameter_cm[segment], tree.terminal_diameter_cm;
+            gamma=gamma,
+            proximal_gamma=proximal_gamma,
+            transition_diameter_cm=transition_diameter_cm)
+        downstream + added > capacity || return
+        push!(saturated_segments, segment)
+        push!(fixed_capacity_details, (
+            segment=segment,
+            downstream_terminals=downstream,
+            requested_added_terminals=added,
+            integer_capacity=capacity,
+            diameter_cm=tree.segment_diameter_cm[segment],
+        ))
+    end
+
+    vertex = anchor.vertex
+    if anchor.segment != 0
+        segment = anchor.segment
+        inspect_fixed_segment!(segment,
+            tree.subtree_terminal_count[tree.segment_end[segment]])
+        vertex = tree.segment_start[segment]
+    end
+    while vertex != 0
+        segment = tree.incoming_segment[vertex]
+        segment != 0 && inspect_fixed_segment!(
+            segment, tree.subtree_terminal_count[vertex])
+        vertex = tree.parent_vertex[vertex]
+    end
+    unique!(saturated_segments)
+
+    root_capacity_saturated || !isempty(saturated_segments) || error(
+        "Murray-capacity rejection has no reproducible blocking constraint")
+    return (
+        reason=:murray_terminal_capacity_exhausted,
+        added_terminals=added,
+        root_capacity_saturated=root_capacity_saturated,
+        root_downstream_terminals=root_downstream,
+        root_integer_capacity=root_capacity,
+        saturated_segments=saturated_segments,
+        fixed_capacity_details=fixed_capacity_details,
+        anchor=anchor,
+    )
 end
 
 """
@@ -627,6 +831,7 @@ function tree_topology_audit(tree::GrowthTree;
             child_reference_errors=1,
             repeated_or_cyclic_references=0,
             degenerate_segments=0,
+            terminal_count_errors=1,
             max_children=0,
             declared_root_errors=1,
             predicted_multifurcations=Int[],
@@ -640,6 +845,7 @@ function tree_topology_audit(tree::GrowthTree;
     parent_segment_errors = 0
     child_reference_errors = 0
     degenerate_segments = 0
+    terminal_count_errors = 0
     child_references = zeros(UInt8, nv)
     max_children = 0
     predicted_multifurcations = Int[]
@@ -663,6 +869,14 @@ function tree_topology_audit(tree::GrowthTree;
 
     for vertex in 1:nv
         children = tree.children[vertex]
+        terminal_count = tree.subtree_terminal_count[vertex]
+        if terminal_count < 0 ||
+                (!isempty(children) &&
+                 all(child -> 1 <= child <= nv, children) &&
+                 terminal_count != sum(
+                    tree.subtree_terminal_count[child] for child in children))
+            terminal_count_errors += 1
+        end
         max_children = max(max_children, length(children))
         has_predicted_child = false
         for child in children
@@ -727,6 +941,7 @@ function tree_topology_audit(tree::GrowthTree;
     valid = length(roots) == 1 && reachable_vertices == nv && ns == max(nv - 1, 0) &&
         parent_segment_errors == 0 && child_reference_errors == 0 &&
         repeated_or_cyclic_references == 0 && degenerate_segments == 0 &&
+        terminal_count_errors == 0 &&
         declared_root_errors == 0 &&
         isempty(predicted_multifurcations) &&
         isempty(duplicate_geometric_child_pairs)
@@ -740,6 +955,7 @@ function tree_topology_audit(tree::GrowthTree;
         child_reference_errors=child_reference_errors,
         repeated_or_cyclic_references=repeated_or_cyclic_references,
         degenerate_segments=degenerate_segments,
+        terminal_count_errors=terminal_count_errors,
         max_children=max_children,
         declared_root_errors=declared_root_errors,
         predicted_multifurcations=predicted_multifurcations,
@@ -753,6 +969,7 @@ function assert_tree_topology!(tree::GrowthTree; kwargs...)
     error("invalid topology for $(tree.name): roots=$(audit.roots), reachable=$(audit.reachable_vertices)/$(audit.vertices), " *
           "parent_segment_errors=$(audit.parent_segment_errors), child_reference_errors=$(audit.child_reference_errors), " *
           "repeated_or_cyclic=$(audit.repeated_or_cyclic_references), degenerate=$(audit.degenerate_segments), " *
+          "terminal_count_errors=$(audit.terminal_count_errors), " *
           "declared_root_errors=$(audit.declared_root_errors), " *
           "predicted_multifurcations=$(length(audit.predicted_multifurcations)), " *
           "duplicate_geometric_child_pairs=$(length(audit.duplicate_geometric_child_pairs))")
@@ -793,6 +1010,22 @@ end
 
 _branch_terminals(tree::GrowthTree) = [i for i in eachindex(tree.vertices) if isempty(tree.children[i])]
 
+"""
+Return leaf vertices that have an incoming segment. Fixed XCAT outlets can be
+excluded when auditing predicted terminal beds.
+"""
+function _eligible_terminal_vertices(tree::GrowthTree; skip_xcat::Bool=false)
+    terminals = Int[]
+    for vertex in eachindex(tree.vertices)
+        isempty(tree.children[vertex]) || continue
+        segment = tree.incoming_segment[vertex]
+        segment == 0 && continue
+        skip_xcat && tree.is_xcat[segment] && continue
+        push!(terminals, vertex)
+    end
+    return terminals
+end
+
 function _validate_murray_params(terminal_diameter_cm::Float64, gamma::Float64,
                                  proximal_gamma::Float64, transition_diameter_cm::Float64)
     terminal_diameter_cm > 0.0 || error("terminal_diameter_cm must be positive")
@@ -809,60 +1042,6 @@ end
 
 function _effective_murray_transition(terminal_diameter_cm::Float64, transition_diameter_cm::Float64)
     return max(terminal_diameter_cm, transition_diameter_cm)
-end
-
-"""
-    murray_symmetric_branch_half_angle(; gamma=3.0)
-
-Return the symmetric bifurcation half-angle implied by the same Murray-law
-minimum-work geometry used for diameters. For equal children with
-`d_parent^gamma = 2d_child^gamma`, and a laminar minimum-power/volume line cost
-proportional to `d^2`, junction force balance gives
-`2d_child^2 cos(theta) = d_parent^2`.
-
-For the classical vascular value `gamma = 3`, this is about 37.5 degrees.
-"""
-function murray_symmetric_branch_half_angle(; gamma::Float64=3.0)
-    gamma >= 2.0 || error("Murray symmetric branch angle requires gamma >= 2; pass branch_half_angle explicitly for this diameter law")
-    cos_theta = clamp(2.0^(2.0 / gamma - 1.0), 0.0, 1.0)
-    return acos(cos_theta)
-end
-
-function _resolve_branch_half_angle(branch_half_angle, gamma::Float64)
-    angle = branch_half_angle === nothing ?
-        murray_symmetric_branch_half_angle(gamma=gamma) :
-        Float64(branch_half_angle)
-    isfinite(angle) && 0.0 <= angle < (π / 2) ||
-        error("branch_half_angle must be finite and in [0, pi/2)")
-    return angle
-end
-
-function _stable_name_seed(name::AbstractString, salt::AbstractString)
-    h = UInt64(0xcbf29ce484222325)
-    for byte in codeunits(string(salt, '\0', name))
-        h = (h ⊻ UInt64(byte)) * UInt64(0x100000001b3)
-    end
-    return Int(h % UInt64(typemax(Int)))
-end
-
-_stable_tree_rng(tree::GrowthTree, salt::AbstractString) =
-    Random.MersenneTwister(_stable_name_seed(tree.name, salt))
-
-"""
-    murray_binary_subdivision_levels(parent_diameter_cm, target_diameter_cm; gamma=3.0)
-
-Return the number of full symmetric binary levels needed so that leaves with
-diameter `target_diameter_cm` have a Murray-equivalent root diameter at least
-as large as `parent_diameter_cm`.
-"""
-function murray_binary_subdivision_levels(parent_diameter_cm::Float64, target_diameter_cm::Float64;
-                                          gamma::Float64=3.0)
-    parent_diameter_cm > 0.0 || return 0
-    target_diameter_cm > 0.0 || error("target_diameter_cm must be positive")
-    gamma > 0.0 || error("gamma must be positive")
-    parent_diameter_cm <= target_diameter_cm && return 0
-    level_float = gamma * log2(parent_diameter_cm / target_diameter_cm)
-    return max(0, ceil(Int, level_float - 1e-12))
 end
 
 """
@@ -1126,6 +1305,7 @@ function _growth_point_inside_xcat_capsule(
         candidate_radius_cm::Float64,
         obstacle_radii_cm::Vector{Float64};
         segment_index=nothing,
+        candidate_segments_override=nothing,
         maximum_xcat_radius_cm::Union{Nothing,Float64}=nothing,
         relative_tolerance::Float64=1.0e-9)
     maximum_radius_cm = if maximum_xcat_radius_cm === nothing
@@ -1142,8 +1322,11 @@ function _growth_point_inside_xcat_capsule(
     maximum_clearance_cm = candidate_radius_cm + maximum_radius_cm
     padding = SVector(
         maximum_clearance_cm, maximum_clearance_cm, maximum_clearance_cm)
-    candidates = segment_index === nothing ? eachindex(tree.segment_start) :
-        _segment_index_aabb_candidates(segment_index, point - padding, point + padding)
+    candidates = candidate_segments_override === nothing ?
+        (segment_index === nothing ? eachindex(tree.segment_start) :
+            _segment_index_aabb_candidates(
+                segment_index, point - padding, point + padding)) :
+        candidate_segments_override
     for segment in candidates
         tree.is_xcat[segment] || continue
         obstacle_a = tree.vertices[tree.segment_start[segment]]
@@ -1185,13 +1368,19 @@ function _growth_segment_capsule_parameter_interval(
         candidate_b::SVector{3, Float64},
         obstacle_a::SVector{3, Float64},
         obstacle_b::SVector{3, Float64},
-        clearance_cm::Float64)
+    clearance_cm::Float64)
     direction = candidate_b - candidate_a
-    intervals = Tuple{Float64,Float64}[]
+    found_interval = false
+    interval_lo = Inf
+    interval_hi = -Inf
     for center in (obstacle_a, obstacle_b)
         interval = _growth_quadratic_sublevel_interval(
             candidate_a - center, direction, clearance_cm)
-        interval === nothing || push!(intervals, interval)
+        if interval !== nothing
+            found_interval = true
+            interval_lo = min(interval_lo, interval[1])
+            interval_hi = max(interval_hi, interval[2])
+        end
     end
 
     obstacle_direction = obstacle_b - obstacle_a
@@ -1219,15 +1408,19 @@ function _growth_segment_capsule_parameter_interval(
             if radial_interval !== nothing
                 lo = max(projection_interval[1], radial_interval[1])
                 hi = min(projection_interval[2], radial_interval[2])
-                lo <= hi + projection_tolerance && push!(intervals, (lo, hi))
+                if lo <= hi + projection_tolerance
+                    found_interval = true
+                    interval_lo = min(interval_lo, lo)
+                    interval_hi = max(interval_hi, hi)
+                end
             end
         end
     end
 
-    isempty(intervals) && return nothing
+    found_interval || return nothing
     # The sphere and cylinder pieces form one convex capsule. Taking the outer
     # endpoints also absorbs roundoff-sized gaps where those pieces meet.
-    return (minimum(first, intervals), maximum(last, intervals))
+    return (interval_lo, interval_hi)
 end
 
 function _growth_direct_junction_is_resolved(
@@ -1310,6 +1503,47 @@ function _growth_direct_junction_is_resolved(
 end
 
 """
+Return whether two finite edges that meet at `junction` have separated beyond
+their intentional connected-lumen neighborhood.
+
+For rays with included angle `theta`, points at equal arclength `s` from the
+junction are `2s*sin(theta/2)` apart. The connected capsule overlap therefore
+ends at `s = clearance_cm / (2sin(theta/2))`. Both finite edges must reach that
+distance, and their remaining distal portions must obey ordinary radius-sum
+clearance. Parallel, retracing rays never resolve.
+"""
+function _growth_direct_connected_edges_are_resolved(
+        first_far::SVector{3, Float64},
+        junction::SVector{3, Float64},
+        second_far::SVector{3, Float64},
+        clearance_cm::Float64;
+        relative_tolerance::Float64=1.0e-9)
+    first_vector = first_far - junction
+    second_vector = second_far - junction
+    first_length_cm = norm(first_vector)
+    second_length_cm = norm(second_vector)
+    first_length_cm > DEGENERATE_SEGMENT_LENGTH_CM || return false
+    second_length_cm > DEGENERATE_SEGMENT_LENGTH_CM || return false
+
+    first_direction = first_vector / first_length_cm
+    second_direction = second_vector / second_length_cm
+    cosine = clamp(dot(first_direction, second_direction), -1.0, 1.0)
+    sine_half_angle = sqrt(max(0.0, 0.5 * (1.0 - cosine)))
+    sine_half_angle > 64.0 * eps(Float64) || return false
+    separation_length_cm = clearance_cm / (2.0 * sine_half_angle)
+    first_length_cm >= separation_length_cm *
+        (1.0 - relative_tolerance) || return false
+    second_length_cm >= separation_length_cm *
+        (1.0 - relative_tolerance) || return false
+
+    first_checked = junction + separation_length_cm * first_direction
+    second_checked = junction + separation_length_cm * second_direction
+    return _distance_segment_segment_cm(
+        first_checked, first_far, second_checked, second_far) >=
+        clearance_cm * (1.0 - relative_tolerance)
+end
+
+"""
     _growth_path_compact_collisions(tree, anchor, points; segment_index=nothing)
 
 Return existing compact-tree segments whose finite-radius capsules overlap a
@@ -1322,10 +1556,12 @@ function _growth_path_compact_collisions(
         tree::GrowthTree,
         anchor::GrowthAnchor,
         points::Vector{SVector{3, Float64}};
+        candidate_radius_cm::Float64=0.5 * tree.terminal_diameter_cm,
         segment_index=nothing,
         obstacle_radii_cm=nothing,
         maximum_obstacle_radius_cm=nothing,
         maximum_xcat_radius_cm=nothing,
+        candidate_segments_override=nothing,
         obstacle_radii_validated::Bool=false,
         relative_tolerance::Float64=1.0e-9)
     isempty(tree.segment_start) && return Int[]
@@ -1334,10 +1570,13 @@ function _growth_path_compact_collisions(
     segment_index !== nothing &&
         length(segment_index.ax) != length(tree.segment_start) &&
         error("growth-clearance segment index is stale")
+    candidate_segments_override !== nothing &&
+        !all(segment -> 1 <= segment <= length(tree.segment_start),
+            candidate_segments_override) &&
+        error("growth-clearance candidate override contains an invalid segment")
 
-    candidate_radius_cm = 0.5 * tree.terminal_diameter_cm
     isfinite(candidate_radius_cm) && candidate_radius_cm > 0.0 ||
-        error("growth terminal radius must be finite and positive")
+        error("growth candidate radius must be finite and positive")
     radii_cm = obstacle_radii_cm === nothing ?
         0.5 .* tree.segment_diameter_cm : obstacle_radii_cm
     length(radii_cm) == length(tree.segment_start) ||
@@ -1363,6 +1602,7 @@ function _growth_path_compact_collisions(
     xcat_exit_prefix_active = _growth_point_inside_xcat_capsule(
         tree, previous, candidate_radius_cm, radii_cm;
         segment_index=segment_index,
+        candidate_segments_override=candidate_segments_override,
         maximum_xcat_radius_cm=maximum_xcat_cm,
         relative_tolerance=relative_tolerance)
 
@@ -1373,8 +1613,10 @@ function _growth_path_compact_collisions(
             maximum_clearance_cm, maximum_clearance_cm, maximum_clearance_cm)
         lo = min.(previous, point) - broadphase_padding
         hi = max.(previous, point) + broadphase_padding
-        candidates = segment_index === nothing ? eachindex(tree.segment_start) :
-            _segment_index_aabb_candidates(segment_index, lo, hi)
+        candidates = candidate_segments_override === nothing ?
+            (segment_index === nothing ? eachindex(tree.segment_start) :
+                _segment_index_aabb_candidates(segment_index, lo, hi)) :
+            candidate_segments_override
         parameter_tolerance = max(relative_tolerance, 128.0 * eps(Float64))
         xcat_intervals = Dict{Int,Tuple{Float64,Float64}}()
         xcat_allowed_until = -Inf
@@ -1463,11 +1705,12 @@ function _growth_path_compact_collisions(
     # This also makes the invariant monotone under later Murray-radius shrinkage.
     endpoint_padding = SVector(
         maximum_clearance_cm, maximum_clearance_cm, maximum_clearance_cm)
-    endpoint_candidates = segment_index === nothing ?
-        eachindex(tree.segment_start) :
-        _segment_index_aabb_candidates(
-            segment_index, previous - endpoint_padding,
-            previous + endpoint_padding)
+    endpoint_candidates = candidate_segments_override === nothing ?
+        (segment_index === nothing ? eachindex(tree.segment_start) :
+            _segment_index_aabb_candidates(
+                segment_index, previous - endpoint_padding,
+                previous + endpoint_padding)) :
+        candidate_segments_override
     for segment in endpoint_candidates
         obstacle_a = tree.vertices[tree.segment_start[segment]]
         obstacle_b = tree.vertices[tree.segment_end[segment]]
@@ -1477,6 +1720,145 @@ function _growth_path_compact_collisions(
         push!(collisions, segment)
     end
     return collect(collisions)
+end
+
+function _growth_path_external_tree_collisions(
+        anchor_point::SVector{3, Float64},
+        points::Vector{SVector{3, Float64}},
+        candidate_radius_cm::Float64,
+        external_obstacles;
+        relative_tolerance::Float64=1.0e-9)
+    collisions = NamedTuple[]
+    previous = anchor_point
+    for point in points
+        norm(point - previous) > DEGENERATE_SEGMENT_LENGTH_CM || continue
+        for obstacle in external_obstacles
+            obstacle_tree = obstacle.tree
+            isempty(obstacle_tree.segment_start) && continue
+            maximum_clearance_cm = candidate_radius_cm +
+                obstacle.maximum_radius_cm
+            padding = SVector(maximum_clearance_cm, maximum_clearance_cm,
+                maximum_clearance_cm)
+            lo = min.(previous, point) - padding
+            hi = max.(previous, point) + padding
+            candidates = _segment_index_aabb_candidates(
+                obstacle.segment_index, lo, hi)
+            for segment in candidates
+                obstacle_a = obstacle_tree.vertices[
+                    obstacle_tree.segment_start[segment]]
+                obstacle_b = obstacle_tree.vertices[
+                    obstacle_tree.segment_end[segment]]
+                clearance_cm = candidate_radius_cm +
+                    obstacle.radii_cm[segment]
+                _growth_segment_aabbs_may_collide(
+                    previous, point, obstacle_a, obstacle_b,
+                    clearance_cm) || continue
+                centerline_distance_cm = _distance_segment_segment_cm(
+                    previous, point, obstacle_a, obstacle_b)
+                centerline_distance_cm < clearance_cm *
+                    (1.0 - relative_tolerance) || continue
+                push!(collisions, (
+                    other_tree=obstacle.name,
+                    other_segment=segment,
+                    centerline_distance_cm=centerline_distance_cm,
+                    radius_sum_cm=clearance_cm,
+                    candidate_start=previous,
+                    candidate_stop=point,
+                    obstacle_start=obstacle_a,
+                    obstacle_stop=obstacle_b,
+                ))
+            end
+        end
+        previous = point
+    end
+    return collisions
+end
+
+function _growth_point_external_tree_collisions(
+        point::SVector{3, Float64}, candidate_radius_cm::Float64,
+        external_obstacles; relative_tolerance::Float64=1.0e-9)
+    collisions = NamedTuple[]
+    for obstacle in external_obstacles
+        obstacle_tree = obstacle.tree
+        isempty(obstacle_tree.segment_start) && continue
+        padding_cm = candidate_radius_cm + obstacle.maximum_radius_cm
+        padding = SVector(padding_cm, padding_cm, padding_cm)
+        candidates = _segment_index_aabb_candidates(
+            obstacle.segment_index, point - padding, point + padding)
+        for segment in candidates
+            obstacle_a = obstacle_tree.vertices[
+                obstacle_tree.segment_start[segment]]
+            obstacle_b = obstacle_tree.vertices[
+                obstacle_tree.segment_end[segment]]
+            clearance_cm = candidate_radius_cm + obstacle.radii_cm[segment]
+            centerline_distance_cm = _distance_point_segment_cm(
+                point, obstacle_a, obstacle_b)
+            centerline_distance_cm < clearance_cm *
+                (1.0 - relative_tolerance) || continue
+            push!(collisions, (
+                other_tree=obstacle.name,
+                other_segment=segment,
+                centerline_distance_cm=centerline_distance_cm,
+                radius_sum_cm=clearance_cm,
+                candidate_point=point,
+                obstacle_start=obstacle_a,
+                obstacle_stop=obstacle_b,
+            ))
+        end
+    end
+    return collisions
+end
+
+function _growth_affected_external_tree_collisions(
+        tree::GrowthTree,
+        affected_segments,
+        external_obstacles;
+        relative_tolerance::Float64=1.0e-9)
+    collisions = NamedTuple[]
+    for affected in affected_segments
+        candidate_a = tree.vertices[tree.segment_start[affected]]
+        candidate_b = tree.vertices[tree.segment_end[affected]]
+        candidate_radius_cm = 0.5 * tree.segment_diameter_cm[affected]
+        for obstacle in external_obstacles
+            obstacle_tree = obstacle.tree
+            isempty(obstacle_tree.segment_start) && continue
+            maximum_clearance_cm = candidate_radius_cm +
+                obstacle.maximum_radius_cm
+            padding = SVector(maximum_clearance_cm, maximum_clearance_cm,
+                maximum_clearance_cm)
+            candidates = _segment_index_aabb_candidates(
+                obstacle.segment_index,
+                min.(candidate_a, candidate_b) - padding,
+                max.(candidate_a, candidate_b) + padding)
+            for segment in candidates
+                obstacle_a = obstacle_tree.vertices[
+                    obstacle_tree.segment_start[segment]]
+                obstacle_b = obstacle_tree.vertices[
+                    obstacle_tree.segment_end[segment]]
+                clearance_cm = candidate_radius_cm +
+                    obstacle.radii_cm[segment]
+                _growth_segment_aabbs_may_collide(
+                    candidate_a, candidate_b, obstacle_a, obstacle_b,
+                    clearance_cm) || continue
+                centerline_distance_cm = _distance_segment_segment_cm(
+                    candidate_a, candidate_b, obstacle_a, obstacle_b)
+                centerline_distance_cm < clearance_cm *
+                    (1.0 - relative_tolerance) || continue
+                push!(collisions, (
+                    affected_segment=affected,
+                    other_tree=obstacle.name,
+                    other_segment=segment,
+                    centerline_distance_cm=centerline_distance_cm,
+                    radius_sum_cm=clearance_cm,
+                    candidate_start=candidate_a,
+                    candidate_stop=candidate_b,
+                    obstacle_start=obstacle_a,
+                    obstacle_stop=obstacle_b,
+                ))
+            end
+        end
+    end
+    return collisions
 end
 
 """
@@ -1540,6 +1922,12 @@ function _growth_path_has_self_clearance(
             second_a = positions[second_edge]
             second_b = positions[second_edge + 1]
             second_length_cm = norm(second_b - second_a)
+            if second_edge == first_edge + 1 &&
+                    _growth_direct_connected_edges_are_resolved(
+                        first_a, first_b, second_b, clearance_cm;
+                        relative_tolerance=relative_tolerance)
+                continue
+            end
             topological_gap_cm = max(
                 depths_cm[second_edge] - depths_cm[first_edge + 1], 0.0)
             local_allowance_cm = max(clearance_cm - topological_gap_cm, 0.0)
@@ -1581,7 +1969,7 @@ function _growth_path_has_self_clearance(
     # allowance above permits neighboring polyline edges to share their
     # junction capsule, but it must not permit a short final edge to fold back
     # and leave its terminal inside an earlier edge from the same proposal.
-    # Such an endpoint cannot be made physical by later subdivision.
+    # Such an endpoint cannot be made physical by later construction.
     terminal_endpoint = positions[end]
     for prior_edge in 1:(edge_count - 1)
         prior_a = positions[prior_edge]
@@ -1720,7 +2108,7 @@ function _growth_committed_xcat_exit_overlap_is_local(
         tree::GrowthTree,
         grown_segment::Int,
         xcat_segment::Int,
-        radii_cm::Vector{Float64};
+        radii_cm::AbstractVector{Float64};
         relative_tolerance::Float64=1.0e-9)
     !tree.is_xcat[grown_segment] && tree.is_xcat[xcat_segment] || return false
 
@@ -1781,7 +2169,7 @@ function _growth_committed_overlap_is_local(
         first_segment::Int,
         second_segment::Int,
         clearance_cm::Float64,
-        radii_cm::Vector{Float64},
+        radii_cm::AbstractVector{Float64},
         depth_cache::Dict{Int, Float64};
         relative_tolerance::Float64=1.0e-9)
     if xor(tree.is_xcat[first_segment], tree.is_xcat[second_segment])
@@ -1860,6 +2248,70 @@ function _growth_committed_overlap_is_local(
         clearance_cm * (1.0 - relative_tolerance)
 end
 
+struct _GrowthRadiusOverlay{V<:AbstractVector{Float64}} <: AbstractVector{Float64}
+    base_radii_cm::V
+    tree::GrowthTree
+    base_segment_count::Int
+    updated_segments::BitSet
+end
+
+Base.IndexStyle(::Type{<:_GrowthRadiusOverlay}) = IndexLinear()
+Base.size(radii::_GrowthRadiusOverlay) = (length(radii.tree.segment_start),)
+Base.length(radii::_GrowthRadiusOverlay) = length(radii.tree.segment_start)
+@inline function Base.getindex(radii::_GrowthRadiusOverlay, segment::Int)
+    @boundscheck checkbounds(radii, segment)
+    if segment > radii.base_segment_count ||
+            segment in radii.updated_segments
+        return 0.5 * radii.tree.segment_diameter_cm[segment]
+    end
+    return radii.base_radii_cm[segment]
+end
+
+function _growth_compact_collision_detail(
+        tree::GrowthTree,
+        affected::Int,
+        obstacle::Int,
+        radii_cm::AbstractVector{Float64},
+        affected_set::BitSet,
+        depth_cache::Dict{Int, Float64};
+        relative_tolerance::Float64)
+    affected_a = tree.vertices[tree.segment_start[affected]]
+    affected_b = tree.vertices[tree.segment_end[affected]]
+    obstacle_a = tree.vertices[tree.segment_start[obstacle]]
+    obstacle_b = tree.vertices[tree.segment_end[obstacle]]
+    clearance_cm = radii_cm[affected] + radii_cm[obstacle]
+    _growth_segment_aabbs_may_collide(
+        affected_a, affected_b, obstacle_a, obstacle_b,
+        clearance_cm) || return nothing
+    centerline_distance_cm = _distance_segment_segment_cm(
+        affected_a, affected_b, obstacle_a, obstacle_b)
+    centerline_distance_cm < clearance_cm *
+        (1.0 - relative_tolerance) || return nothing
+    _growth_committed_overlap_is_local(
+        tree, affected, obstacle, clearance_cm,
+        radii_cm, depth_cache;
+        relative_tolerance=relative_tolerance) && return nothing
+    pair = minmax(affected, obstacle)
+    return (
+        first_segment=pair[1],
+        second_segment=pair[2],
+        first_affected=pair[1] in affected_set,
+        second_affected=pair[2] in affected_set,
+        first_is_xcat=tree.is_xcat[pair[1]],
+        second_is_xcat=tree.is_xcat[pair[2]],
+        first_diameter_um=1.0e4 * tree.segment_diameter_cm[pair[1]],
+        second_diameter_um=1.0e4 * tree.segment_diameter_cm[pair[2]],
+        centerline_distance_um=1.0e4 * centerline_distance_cm,
+        radius_sum_um=1.0e4 * clearance_cm,
+        surface_clearance_um=1.0e4 *
+            (centerline_distance_cm - clearance_cm),
+        first_start=tree.vertices[tree.segment_start[pair[1]]],
+        first_stop=tree.vertices[tree.segment_end[pair[1]]],
+        second_start=tree.vertices[tree.segment_start[pair[2]]],
+        second_stop=tree.vertices[tree.segment_end[pair[2]]],
+    )
+end
+
 """
 Audit every capsule pair that can have changed after a committed insertion and
 Murray update. At least one member of a newly introduced violation must be an
@@ -1871,6 +2323,11 @@ function _growth_affected_compact_collisions(
         affected_segments::Vector{Int};
         segment_index=nothing,
         indexed_segment_count::Int=length(tree.segment_start),
+        radii_cm=nothing,
+        maximum_radius_cm=nothing,
+        radii_validated::Bool=false,
+        gpu_pair_screen=nothing,
+        gpu_obstacle_segment_count::Int=indexed_segment_count,
         relative_tolerance::Float64=1.0e-9)
     isempty(affected_segments) && return NamedTuple[]
     0.0 <= relative_tolerance < 1.0 ||
@@ -1878,16 +2335,35 @@ function _growth_affected_compact_collisions(
     segment_index !== nothing && length(segment_index.ax) != indexed_segment_count &&
         error("post-Murray growth-clearance segment index is stale")
 
-    radii_cm = 0.5 .* tree.segment_diameter_cm
-    all(isfinite(radius) && radius > 0.0 for radius in radii_cm) ||
-        error("post-Murray growth-tree radii must be finite and positive")
-    maximum_radius_cm = maximum(radii_cm)
+    radii_cm = radii_cm === nothing ?
+        0.5 .* tree.segment_diameter_cm : radii_cm
+    length(radii_cm) == length(tree.segment_start) ||
+        error("post-Murray growth radius vector must match the tree")
+    if !radii_validated
+        all(isfinite(radius) && radius > 0.0 for radius in radii_cm) ||
+            error("post-Murray growth-tree radii must be finite and positive")
+    end
+    maximum_radius_cm = maximum_radius_cm === nothing ?
+        maximum(radii_cm) : Float64(maximum_radius_cm)
+    isfinite(maximum_radius_cm) && maximum_radius_cm > 0.0 ||
+        error("post-Murray maximum growth-tree radius must be finite and positive")
     affected_set = BitSet(affected_segments)
     appended_segments = (indexed_segment_count + 1):length(tree.segment_start)
-    checked_pairs = Set{Tuple{Int, Int}}()
+    seen_pairs = Set{Tuple{Int, Int}}()
     depth_cache = Dict{Int, Float64}()
     collisions = NamedTuple[]
+    cpu_pairs = Tuple{Int, Int}[]
+    gpu_pair_segments = Tuple{Int, Int}[]
+    gpu_query_segments = Int[]
+    gpu_query_lookup = Dict{Int, Int32}()
+    gpu_pair_query = Int32[]
+    gpu_pair_obstacle = Int32[]
+    can_screen_gpu = gpu_pair_screen !== nothing &&
+        segment_index !== nothing && gpu_obstacle_segment_count > 0
 
+    # Enumerate the complete conservative candidate set once. Pairs against an
+    # unchanged mirrored obstacle can use a conservative CUDA negative;
+    # changed/appended pairs stay in cpu_pairs.
     for affected in affected_segments
         affected_a = tree.vertices[tree.segment_start[affected]]
         affected_b = tree.vertices[tree.segment_end[affected]]
@@ -1906,40 +2382,59 @@ function _growth_affected_compact_collisions(
         for obstacle in candidates
             obstacle == affected && continue
             pair = minmax(affected, obstacle)
-            pair in checked_pairs && continue
-            push!(checked_pairs, pair)
-            obstacle_a = tree.vertices[tree.segment_start[obstacle]]
-            obstacle_b = tree.vertices[tree.segment_end[obstacle]]
-            clearance_cm = radii_cm[affected] + radii_cm[obstacle]
-            _growth_segment_aabbs_may_collide(
-                affected_a, affected_b, obstacle_a, obstacle_b,
-                clearance_cm) || continue
-            centerline_distance_cm = _distance_segment_segment_cm(
-                affected_a, affected_b, obstacle_a, obstacle_b)
-            centerline_distance_cm < clearance_cm *
-                (1.0 - relative_tolerance) || continue
-            _growth_committed_overlap_is_local(
-                tree, affected, obstacle, clearance_cm, radii_cm, depth_cache;
-                relative_tolerance=relative_tolerance) && continue
-            push!(collisions, (
-                first_segment=pair[1],
-                second_segment=pair[2],
-                first_affected=pair[1] in affected_set,
-                second_affected=pair[2] in affected_set,
-                first_is_xcat=tree.is_xcat[pair[1]],
-                second_is_xcat=tree.is_xcat[pair[2]],
-                first_diameter_um=1.0e4 * tree.segment_diameter_cm[pair[1]],
-                second_diameter_um=1.0e4 * tree.segment_diameter_cm[pair[2]],
-                centerline_distance_um=1.0e4 * centerline_distance_cm,
-                radius_sum_um=1.0e4 * clearance_cm,
-                surface_clearance_um=1.0e4 *
-                    (centerline_distance_cm - clearance_cm),
-                first_start=tree.vertices[tree.segment_start[pair[1]]],
-                first_stop=tree.vertices[tree.segment_end[pair[1]]],
-                second_start=tree.vertices[tree.segment_start[pair[2]]],
-                second_stop=tree.vertices[tree.segment_end[pair[2]]],
-            ))
+            pair in seen_pairs && continue
+            push!(seen_pairs, pair)
+            if can_screen_gpu && obstacle <= gpu_obstacle_segment_count &&
+                    !(obstacle in affected_set)
+                query_index = get!(gpu_query_lookup, affected) do
+                    push!(gpu_query_segments, affected)
+                    Int32(length(gpu_query_segments))
+                end
+                push!(gpu_pair_query, query_index)
+                push!(gpu_pair_obstacle, Int32(obstacle))
+                push!(gpu_pair_segments, (affected, obstacle))
+            else
+                push!(cpu_pairs, (affected, obstacle))
+            end
         end
+    end
+
+    if !isempty(gpu_pair_segments)
+        query_starts = SVector{3, Float64}[
+            tree.vertices[tree.segment_start[segment]]
+            for segment in gpu_query_segments]
+        query_stops = SVector{3, Float64}[
+            tree.vertices[tree.segment_end[segment]]
+            for segment in gpu_query_segments]
+        query_radii = Float64[
+            radii_cm[segment] for segment in gpu_query_segments]
+        maybe_collision = gpu_pair_screen(
+            query_starts, query_stops, query_radii,
+            gpu_pair_query, gpu_pair_obstacle)
+        if maybe_collision === nothing
+            append!(cpu_pairs, gpu_pair_segments)
+        else
+            length(maybe_collision) == length(gpu_pair_segments) || error(
+                "GPU post-Murray collision screen returned the wrong pair count")
+            for pair_index in eachindex(gpu_pair_segments)
+                maybe_collision[pair_index] || continue
+                affected, obstacle = gpu_pair_segments[pair_index]
+                detail = _growth_compact_collision_detail(
+                    tree, affected, obstacle, radii_cm,
+                    affected_set, depth_cache;
+                    relative_tolerance=relative_tolerance)
+                detail === nothing || push!(collisions, detail)
+            end
+            isempty(collisions) || return collisions
+        end
+    end
+
+    for (affected, obstacle) in cpu_pairs
+        detail = _growth_compact_collision_detail(
+            tree, affected, obstacle, radii_cm,
+            affected_set, depth_cache;
+            relative_tolerance=relative_tolerance)
+        detail === nothing || push!(collisions, detail)
     end
     return collisions
 end
@@ -2058,13 +2553,26 @@ function _add_branch_path!(tree::GrowthTree, anchor::GrowthAnchor,
         maximum_xcat_radius_cm=nothing,
         obstacle_radii_validated::Bool=false,
         enforce_compact_clearance::Bool=true,
-        rejection_reason_ref=nothing)
+        external_collision_obstacles=(),
+        gpu_post_murray_pair_screen=nothing,
+        gpu_obstacle_segment_count::Int=length(tree.segment_start),
+        rejection_reason_ref=nothing,
+        commit_info_ref=nothing)
+    commit_info_ref !== nothing && (commit_info_ref[] = nothing)
     isempty(path_points) && return false
     max_segment_length_cm > 0.0 || error("max_segment_length_cm must be positive")
     max_anchor_gap_cm >= 0.0 || error("max_anchor_gap_cm must be nonnegative; pass an explicit finite value for external fixed-vessel entry")
     isfinite(terminal_bifurcation_split_fraction) &&
         0.0 < terminal_bifurcation_split_fraction < 1.0 ||
         error("terminal_bifurcation_split_fraction must be finite and in (0, 1)")
+
+    if !_growth_anchor_matches_tree(tree, anchor)
+        rejection_reason_ref !== nothing && (rejection_reason_ref[] = (
+            reason=:stale_growth_anchor,
+            anchor=anchor,
+        ))
+        return false
+    end
 
     anchor_point = anchor.point
     local_pts = _remove_degenerate_path_edges(anchor_point, path_points)
@@ -2074,7 +2582,36 @@ function _add_branch_path!(tree::GrowthTree, anchor::GrowthAnchor,
     anchor_point = anchor.point
     local_pts = _remove_degenerate_path_edges(anchor_point, local_pts)
     isempty(local_pts) && return false
-    _anchor_accepts_binary_child(tree, anchor) || return false
+    if !_anchor_accepts_binary_child(tree, anchor)
+        rejection_reason_ref !== nothing && (rejection_reason_ref[] = (
+            reason=:binary_topology_capacity,
+            anchor=anchor,
+        ))
+        return false
+    end
+
+    terminal_count_delta = _growth_terminal_count_delta(tree, anchor)
+    if terminal_count_delta != 1
+        rejection_reason_ref !== nothing && (rejection_reason_ref[] = (
+            reason=:would_replace_existing_terminal,
+            anchor=anchor,
+        ))
+        return false
+    end
+    if !_can_add_terminal_at_anchor(tree, anchor;
+            added=terminal_count_delta,
+            gamma=gamma,
+            proximal_gamma=proximal_gamma,
+            transition_diameter_cm=transition_diameter_cm)
+        rejection_reason_ref !== nothing && (rejection_reason_ref[] =
+            _growth_terminal_capacity_rejection(
+                tree, anchor;
+                added=terminal_count_delta,
+                gamma=gamma,
+                proximal_gamma=proximal_gamma,
+                transition_diameter_cm=transition_diameter_cm))
+        return false
+    end
 
     total_len = _path_total_length(vcat([anchor_point], local_pts))
     if isfinite(max_branch_length_cm) && total_len > max_branch_length_cm
@@ -2155,15 +2692,26 @@ function _add_branch_path!(tree::GrowthTree, anchor::GrowthAnchor,
             ))
             return false
         end
+        external_collisions = _growth_path_external_tree_collisions(
+            anchor_point, local_pts, 0.5 * tree.terminal_diameter_cm,
+            external_collision_obstacles)
+        if !isempty(external_collisions)
+            rejection_reason_ref !== nothing && (rejection_reason_ref[] = (
+                reason=:cross_tree_capsule_overlap,
+                collision_count=length(external_collisions),
+                collision_details=first(external_collisions,
+                    min(12, length(external_collisions))),
+                anchor=anchor,
+                first_path_point=first(local_pts),
+                last_path_point=last(local_pts),
+            ))
+            return false
+        end
     end
 
     # No tree mutation is allowed before this point. The commit below is a small
     # transaction because Murray propagation changes ancestor radii; those final
     # radii must also satisfy the exact finite-radius exclusion invariant.
-    _can_add_terminal_at_anchor(tree, anchor;
-        gamma=gamma,
-        proximal_gamma=proximal_gamma,
-        transition_diameter_cm=transition_diameter_cm) || return false
     transaction = _growth_anchor_transaction_snapshot(tree, anchor)
     anchor_vertex = _commit_growth_anchor!(tree, anchor)
     if length(tree.children[anchor_vertex]) >= 2
@@ -2197,22 +2745,50 @@ function _add_branch_path!(tree::GrowthTree, anchor::GrowthAnchor,
     # recompute diameter via strict Murray d = d_term × N^(1/γ).
     _strict_murray_propagate!(tree, anchor_vertex;
         gamma=gamma,
-        added=1,
+        added=terminal_count_delta,
         proximal_gamma=proximal_gamma,
         transition_diameter_cm=transition_diameter_cm)
     if enforce_compact_clearance
         affected = BitSet(transaction.diameter_segments)
+        radius_updates = copy(affected)
         for segment in (transaction.segment_count + 1):length(tree.segment_start)
+            push!(radius_updates, segment)
             # Splitting a fixed XCAT segment only partitions an unchanged
             # supplied capsule. It remains an obstacle to every appended grown
             # segment, but fixed-fixed pairs cannot have been created by this
             # transaction and therefore do not initiate a new scan.
             tree.is_xcat[segment] || push!(affected, segment)
         end
+        post_murray_radii_cm = nothing
+        post_murray_maximum_radius_cm = nothing
+        post_murray_radii_validated = false
+        if obstacle_radii_cm !== nothing && obstacle_radii_validated &&
+                length(obstacle_radii_cm) == transaction.segment_count
+            post_murray_radii_cm = _GrowthRadiusOverlay(
+                obstacle_radii_cm, tree, transaction.segment_count,
+                radius_updates)
+            post_murray_maximum_radius_cm =
+                maximum_obstacle_radius_cm === nothing ?
+                    maximum(obstacle_radii_cm) :
+                    Float64(maximum_obstacle_radius_cm)
+            for segment in radius_updates
+                radius_cm = post_murray_radii_cm[segment]
+                isfinite(radius_cm) && radius_cm > 0.0 ||
+                    error("post-Murray growth-tree radii must be finite and positive")
+                post_murray_maximum_radius_cm =
+                    max(post_murray_maximum_radius_cm, radius_cm)
+            end
+            post_murray_radii_validated = true
+        end
         post_murray_collisions = _growth_affected_compact_collisions(
             tree, collect(affected);
             segment_index=segment_index,
-            indexed_segment_count=transaction.segment_count)
+            indexed_segment_count=transaction.segment_count,
+            radii_cm=post_murray_radii_cm,
+            maximum_radius_cm=post_murray_maximum_radius_cm,
+            radii_validated=post_murray_radii_validated,
+            gpu_pair_screen=gpu_post_murray_pair_screen,
+            gpu_obstacle_segment_count=gpu_obstacle_segment_count)
         if !isempty(post_murray_collisions)
             collision_preview = first(post_murray_collisions,
                 min(12, length(post_murray_collisions)))
@@ -2237,7 +2813,34 @@ function _add_branch_path!(tree::GrowthTree, anchor::GrowthAnchor,
             ))
             return false
         end
+        external_post_murray_collisions =
+            _growth_affected_external_tree_collisions(
+                tree, collect(affected), external_collision_obstacles)
+        if !isempty(external_post_murray_collisions)
+            collision_preview = first(external_post_murray_collisions,
+                min(12, length(external_post_murray_collisions)))
+            _rollback_growth_anchor_transaction!(tree, transaction)
+            rejection_reason_ref !== nothing && (rejection_reason_ref[] = (
+                reason=:cross_tree_murray_radius_expansion_overlap,
+                collision_count=length(external_post_murray_collisions),
+                collision_details=collision_preview,
+                anchor=anchor,
+                first_path_point=first(local_pts),
+                last_path_point=last(local_pts),
+            ))
+            return false
+        end
     end
+    commit_info_ref !== nothing && (commit_info_ref[] = (
+        old_segment_count=transaction.segment_count,
+        new_segment_count=length(tree.segment_start),
+        diameter_changed_segments=copy(transaction.diameter_segments),
+        endpoint_changed_segments=transaction.split_segment == 0 ?
+            Int[] : Int[transaction.split_segment],
+        appended_segments=collect(
+            (transaction.segment_count + 1):length(tree.segment_start)),
+        terminal_count_delta=terminal_count_delta,
+    ))
     return true
 end
 
@@ -2378,341 +2981,6 @@ function growth_tree_from_seed(name::String, seed_point_cm::SVector{3, Float64};
     return GrowthTree(name, vertices, parent_vertex, incoming_segment, children, segment_start, segment_end, segment_diameter_cm, segment_label, is_xcat, subtree_terminal_count, terminal_diameter_cm, 1, 0.0)
 end
 
-# ── Post-growth junction diameter reconciliation ──
-
-"""
-    smooth_junction_taper!(tree; gamma=3.0, proximal_gamma=gamma,
-                           transition_diameter_cm=Inf)
-
-Compatibility entry point for older workflows that requested a post-growth
-XCAT-to-grown "junction smoothing" pass.
-
-The physically grounded reconciliation is to recompute predicted diameters from
-the same Murray terminal-count law used everywhere else in the tree. Fixed XCAT
-diameters remain the supplied anatomy; an incompatible terminal load is rejected
-by the fixed-segment capacity guard. No visual taper multiplier is applied.
-"""
-function smooth_junction_taper!(tree::GrowthTree;
-        gamma::Float64=3.0,
-        proximal_gamma::Float64=gamma,
-        transition_diameter_cm::Float64=Inf)
-    _recompute_all_murray!(tree;
-        target_diameter_cm=tree.terminal_diameter_cm,
-        gamma=gamma,
-        proximal_gamma=proximal_gamma,
-        transition_diameter_cm=transition_diameter_cm)
-    return nothing
-end
-
-# ── Post-growth terminal subdivision ──
-
-"""
-    subdivide_terminals!(tree; target_diameter_cm, gamma=3.0,
-                         branch_half_angle=nothing, ld_ratio=12.0,
-                         clip_orientation_attempts=8)
-
-Recursively bifurcate each terminal of `tree` until segment diameter reaches
-`target_diameter_cm`. Each bifurcation is symmetric (Murray's law: d^γ = 2 d_child^γ),
-producing two children at ±`branch_half_angle` radians from the parent direction.
-When `branch_half_angle === nothing`, the default angle is derived from
-Murray-law minimum-work geometry via `murray_symmetric_branch_half_angle`.
-
-After subdivision, ALL diameters in the tree are recomputed from the new terminal
-counts using `d = target_diameter_cm × N^(1/γ)`, so Murray's law is satisfied
-at every junction in the entire tree. The number of full binary subdivision
-levels is the smallest integer whose Murray-equivalent root diameter is at
-least the pre-subdivision terminal diameter; this avoids silently shrinking the
-capacity of a routed terminal when the diameter ratio is not an exact power of
-two.
-"""
-function subdivide_terminals!(tree::GrowthTree;
-        target_diameter_cm::Float64,
-        gamma::Float64=3.0,
-        proximal_gamma::Float64=gamma,
-        transition_diameter_cm::Float64=Inf,
-        branch_half_angle=nothing,
-        ld_ratio::Float64=12.0,
-        max_ld_ratio::Float64=25.0,
-        clip_below_diameter_cm::Float64=0.0,
-        clip_orientation_attempts::Int=8,
-        skip_xcat::Bool=false,
-        domain::Union{Nothing, VoxelShellDomain}=nothing)
-
-    clip_orientation_attempts >= 1 || error("clip_orientation_attempts must be at least 1")
-    target_diameter_cm >= tree.terminal_diameter_cm && return nothing
-    resolved_half_angle = _resolve_branch_half_angle(branch_half_angle, gamma)
-
-    # Collect current terminals before we start adding new ones. For organ
-    # workflows with fixed XCAT conduit seeds, callers can leave pure XCAT
-    # outlets unsubdivided so final capillary count is controlled by predicted
-    # terminal beds rather than by every anatomical centerline endpoint.
-    terminals_all = _branch_terminals(tree)
-    terminals = Int[]
-    for tip_v in terminals_all
-        seg = tree.incoming_segment[tip_v]
-        seg == 0 && continue
-        skip_xcat && tree.is_xcat[seg] && continue
-        push!(terminals, tip_v)
-    end
-    n_before = length(tree.vertices)
-    rng = _stable_tree_rng(tree, "subdivide-terminals")
-    clipped = Ref(0)  # count of sub-branches that could not be placed
-    shortened = Ref(0)  # domain-constrained branches shorter than nominal L/D
-    steered = Ref(0)  # bifurcations redirected by the route boundary
-
-    for tip_v in terminals
-        seg = tree.incoming_segment[tip_v]
-        seg == 0 && continue
-        d_cm = tree.segment_diameter_cm[seg]
-        d_cm <= target_diameter_cm && continue
-
-        # Direction from parent → tip
-        pv = tree.parent_vertex[tip_v]
-        dir = tree.vertices[tip_v] - tree.vertices[pv]
-        len = norm(dir)
-        len < 1e-12 && continue
-        dir = dir / len
-        levels = murray_binary_subdivision_levels(d_cm, target_diameter_cm; gamma=gamma)
-        levels <= 0 && continue
-
-        _subdivide_recursive!(tree, tip_v, levels, dir, target_diameter_cm, gamma,
-                              resolved_half_angle, ld_ratio, rng, domain, clipped, shortened, steered,
-                              clip_below_diameter_cm, clip_orientation_attempts)
-    end
-
-    # Recompute terminal counts and diameters for the ENTIRE tree
-    _recompute_all_murray!(tree;
-        target_diameter_cm=target_diameter_cm,
-        gamma=gamma,
-        proximal_gamma=proximal_gamma,
-        transition_diameter_cm=transition_diameter_cm)
-
-    n_after = length(tree.vertices)
-    n_new_terminals = length(_branch_terminals(tree))
-    clip_msg = domain === nothing ? "" :
-        " ($(steered[]) boundary-steered, $(shortened[]) boundary-shortened, $(clipped[]) unplaceable sub-branches)"
-    println("[subdivide] $(tree.name): $(length(terminals)) terminals → $(n_new_terminals) sub-terminals, $(n_after - n_before) new vertices$(clip_msg)")
-    flush(stdout)
-
-    # Discretize long, thin logical segments into bounded-aspect-ratio collinear
-    # elements. This changes neither geometry nor total Poiseuille resistance:
-    # serial pieces have the same total length and diameter as the source edge.
-    # It is an export/numerical-mesh condition, not a biological correction.
-    if max_ld_ratio > 0.0
-        n_split, n_new_segs = _relength_thin_segments!(tree; max_ld_ratio=max_ld_ratio)
-        if n_split > 0
-            println("[relength] $(tree.name): split $(n_split) segments → $(n_new_segs) new segments (max L/d = $(round(max_ld_ratio, digits=1)))")
-            flush(stdout)
-        end
-    end
-
-    assert_tree_topology!(tree)
-    assert_fixed_segment_capacity!(tree;
-        gamma=gamma,
-        proximal_gamma=proximal_gamma,
-        transition_diameter_cm=transition_diameter_cm)
-
-    return nothing
-end
-
-"""
-    _relength_thin_segments!(tree; max_ld_ratio)
-
-Iterate over every segment; for each with `length / diameter > max_ld_ratio`,
-split it into `N = ceil((L/d) / max_ld_ratio)` equal-length pieces along its
-straight axis. All pieces inherit the original diameter, so Murray capacity,
-centerline geometry, and total series resistance are unchanged. Iteration uses
-a snapshot of the original segment count; every new piece has
-`L/d <= max_ld_ratio` by construction.
-"""
-function _relength_thin_segments!(tree::GrowthTree; max_ld_ratio::Float64)
-    n_before = length(tree.segment_start)
-    n_split = 0
-    n_new_segs = 0
-    for s in 1:n_before
-        a_idx = tree.segment_start[s]
-        b_idx = tree.segment_end[s]
-        a = tree.vertices[a_idx]
-        b = tree.vertices[b_idx]
-        L = norm(b - a)
-        d = tree.segment_diameter_cm[s]
-        (L <= 0.0 || d <= 0.0) && continue
-        ratio = L / d
-        ratio <= max_ld_ratio && continue
-
-        N = Int(ceil(ratio / max_ld_ratio))   # N pieces, each L/N long
-        N < 2 && continue
-
-        step = (b - a) / N  # SVector{3,Float64}
-        label = tree.segment_label[s]
-        is_xcat = tree.is_xcat[s]
-        subtree_count_end = tree.subtree_terminal_count[b_idx]
-
-        # Remove b_idx from a_idx's children list — we'll chain through new vertices
-        pos_in_children = findfirst(==(b_idx), tree.children[a_idx])
-        pos_in_children !== nothing && deleteat!(tree.children[a_idx], pos_in_children)
-
-        prev_v = a_idx
-        for k in 1:(N - 1)
-            new_pos = a + k * step
-            push!(tree.vertices, new_pos)
-            new_v = length(tree.vertices)
-            push!(tree.parent_vertex, prev_v)
-            push!(tree.children, Int[])
-            push!(tree.incoming_segment, 0)
-            push!(tree.subtree_terminal_count, subtree_count_end)
-
-            if k == 1
-                # First piece: redirect original segment s to end at new_v
-                tree.segment_end[s] = new_v
-                tree.incoming_segment[new_v] = s
-                push!(tree.children[a_idx], new_v)
-            else
-                # Subsequent pieces: new segment prev_v → new_v
-                push!(tree.segment_start, prev_v)
-                push!(tree.segment_end, new_v)
-                push!(tree.segment_diameter_cm, d)
-                push!(tree.segment_label, label)
-                push!(tree.is_xcat, is_xcat)
-                new_seg = length(tree.segment_start)
-                tree.incoming_segment[new_v] = new_seg
-                push!(tree.children[prev_v], new_v)
-                n_new_segs += 1
-            end
-            prev_v = new_v
-        end
-
-        # Final piece: prev_v → b_idx (reuse existing b_idx, just reconnect)
-        push!(tree.segment_start, prev_v)
-        push!(tree.segment_end, b_idx)
-        push!(tree.segment_diameter_cm, d)
-        push!(tree.segment_label, label)
-        push!(tree.is_xcat, is_xcat)
-        new_seg = length(tree.segment_start)
-        tree.incoming_segment[b_idx] = new_seg
-        tree.parent_vertex[b_idx] = prev_v
-        push!(tree.children[prev_v], b_idx)
-        n_new_segs += 1
-
-        n_split += 1
-    end
-    return (n_split, n_new_segs)
-end
-
-function _subdivide_recursive!(tree::GrowthTree, vertex::Int, levels_remaining::Int,
-        direction::SVector{3,Float64}, target_d_cm::Float64, gamma::Float64,
-        half_angle::Float64, ld_ratio::Float64, rng::Random.AbstractRNG,
-        domain::Union{Nothing, VoxelShellDomain}=nothing,
-        clipped::Union{Nothing, Ref{Int}}=nothing,
-        shortened::Union{Nothing, Ref{Int}}=nothing,
-        steered::Union{Nothing, Ref{Int}}=nothing,
-        clip_below_diameter_cm::Float64=0.0,
-        clip_orientation_attempts::Int=8)
-
-    levels_remaining <= 0 && return
-    child_d_cm = target_d_cm * 2.0^((levels_remaining - 1) / gamma)
-
-    # Domain constraints apply below the configured diameter threshold (or to
-    # all subdivision branches when the threshold is nonpositive). Fixed input
-    # vessels are handled separately and are never moved by this routine.
-    apply_clip = domain !== nothing &&
-                 (clip_below_diameter_cm <= 0.0 || child_d_cm < clip_below_diameter_cm)
-
-    t = tan(half_angle)
-    seg_len = child_d_cm * ld_ratio
-    origin = tree.vertices[vertex]
-
-    # Preserve the parent Murray axis when a full pair fits. At a boundary,
-    # additional axes derived from the local legal-mask centroid are ranked by
-    # max-min legal child length; legal prefixes are used only if full length
-    # remains impossible.
-    dir1 = SVector(0.0, 0.0, 0.0)
-    dir2 = SVector(0.0, 0.0, 0.0)
-    length1 = 0.0
-    length2 = 0.0
-    best_min_length = -Inf
-    best_total_length = -Inf
-    selected_axis = direction
-    max_attempts = apply_clip ? clip_orientation_attempts : 1
-    axes = SVector{3, Float64}[direction]
-    axis_index = 1
-    full_length_pair = false
-    while axis_index <= length(axes)
-        axis = axes[axis_index]
-        u, v = _perp_pair(axis)
-        for _ in 1:max_attempts
-            theta = rand(rng) * 2π
-            perp = cos(theta) * u + sin(theta) * v
-            c1 = LinearAlgebra.normalize(axis + t * perp)
-            c2 = LinearAlgebra.normalize(axis - t * perp)
-            candidate_length1 = apply_clip ?
-                _max_legal_segment_prefix_cm(domain, origin, c1, seg_len) : seg_len
-            candidate_length2 = apply_clip ?
-                _max_legal_segment_prefix_cm(domain, origin, c2, seg_len) : seg_len
-            candidate_min = min(candidate_length1, candidate_length2)
-            candidate_total = candidate_length1 + candidate_length2
-            if candidate_min > best_min_length + 1.0e-12 ||
-                    (abs(candidate_min - best_min_length) <= 1.0e-12 &&
-                     candidate_total > best_total_length)
-                best_min_length = candidate_min
-                best_total_length = candidate_total
-                selected_axis = axis
-                dir1, dir2 = c1, c2
-                length1, length2 = candidate_length1, candidate_length2
-            end
-            if candidate_min >= seg_len * (1.0 - 1.0e-12)
-                full_length_pair = true
-                break
-            end
-        end
-        full_length_pair && break
-        if apply_clip && length(axes) == 1
-            append!(axes, Iterators.drop(
-                _subdivision_axis_candidates(domain, origin, direction, seg_len), 1))
-        end
-        axis_index += 1
-    end
-    apply_clip &&
-        dot(LinearAlgebra.normalize(direction), selected_axis) < 1.0 - 1.0e-9 &&
-        steered !== nothing && (steered[] += 1)
-
-    for (child_dir, child_length) in ((dir1, length1), (dir2, length2))
-        if child_length <= DEGENERATE_SEGMENT_LENGTH_CM
-            clipped !== nothing && (clipped[] += 1)
-            continue
-        end
-        apply_clip && child_length < seg_len * (1.0 - 1.0e-9) &&
-            shortened !== nothing && (shortened[] += 1)
-        new_pos = origin + child_length * child_dir
-        apply_clip && !_segment_stays_in_domain(domain, origin, new_pos) &&
-            error("Boundary-constrained subdivision produced an out-of-domain segment")
-
-        push!(tree.vertices, new_pos)
-        vid = length(tree.vertices)
-        push!(tree.parent_vertex, vertex)
-        push!(tree.incoming_segment, length(tree.segment_start) + 1)
-        push!(tree.children, Int[])
-        push!(tree.subtree_terminal_count, 0)  # will be recomputed later
-        push!(tree.segment_start, vertex)
-        push!(tree.segment_end, vid)
-        push!(tree.segment_diameter_cm, child_d_cm)  # temporary, recomputed later
-        push!(tree.segment_label, "subdivided")
-        push!(tree.is_xcat, false)
-        push!(tree.children[vertex], vid)
-
-        _subdivide_recursive!(tree, vid, levels_remaining - 1, child_dir, target_d_cm, gamma,
-                              half_angle, ld_ratio, rng, domain, clipped, shortened, steered,
-                              clip_below_diameter_cm, clip_orientation_attempts)
-    end
-end
-
-function _perp_pair(dir::SVector{3,Float64})
-    ref = abs(dir[1]) < 0.9 ? SVector(1.0, 0.0, 0.0) : SVector(0.0, 1.0, 0.0)
-    u = LinearAlgebra.normalize(cross(dir, ref))
-    v = cross(dir, u)
-    return u, v
-end
-
 """
     _recompute_all_murray!(tree;
         target_diameter_cm=target_diameter_cm,
@@ -2764,7 +3032,7 @@ function _recompute_all_murray!(tree::GrowthTree;
         seg = tree.incoming_segment[v]
         if seg != 0
             # Fixed XCAT diameters are supplied anatomy and are not fitted to the
-            # prediction. Predicted/subdivided segments are Murray-derived from
+            # prediction. Predicted segments are Murray-derived from
             # the recomputed, post-clipping terminal count.
             n = tree.subtree_terminal_count[v]
             murray_d = murray_diameter_from_terminals(n, target_diameter_cm;

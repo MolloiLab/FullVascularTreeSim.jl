@@ -1,15 +1,27 @@
 # VascularTreeSim Equation Documentation
 
 This folder documents the equations and mathematical rules implemented inside
-`VascularTreeSim.jl`. The scope is the vascular tree simulator itself: anatomy
-domain construction, competitive growth, graph routing, diameter assignment,
-subdivision, and simulator-side audit/export calculations.
+`FullVascularTreeSim.jl`. The active heart scope is direct prospective arterial
+and venous construction, graph routing, final-load diameter assignment,
+cross-network exclusion, and simulator-side audit/export calculations.
+Subdivision documents are retained for historical arterial runs and are not
+the active full-coronary method.
 
 It does not document the separate downstream flow or contrast simulator. When a
 file below mentions resistance or hemodynamic export, it is describing the
 formulas that `VascularTreeSim.jl` writes for audits or flow-ready CSVs.
 
 ## System And Equation References
+
+- [construction/coronary-arterial-venous-construction.md](construction/coronary-arterial-venous-construction.md):
+  active direct 8 um artery–vein model, equations, GPU authority boundary,
+  limitations, and fail-closed gates.
+- [construction/concurrent-multigpu-hierarchy.md](construction/concurrent-multigpu-hierarchy.md):
+  active compact hierarchy, deterministic speculative batches, replicated
+  multi-GPU capsule screens, cache validity proof, and incremental checkpoint
+  format.
+- [construction/full-vascular-visual-smoke-2026-07-22.md](construction/full-vascular-visual-smoke-2026-07-22.md):
+  accepted bounded full-coronary visual run and independent export evidence.
 
 - [notation-and-units.md](notation-and-units.md): coordinate system, unit
   conversions, segment/path notation, and voxel volume.

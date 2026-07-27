@@ -70,13 +70,14 @@ mutable struct RouteWorkspace
     heap::Vector{Tuple{Float64, Int}}
     heap_position::Vector{Int32}
     heap_seen::Vector{Int32}
+    operation_lock::ReentrantLock
 end
 
 function RouteWorkspace(n::Int)
     n <= typemax(Int32) || error("RouteWorkspace supports at most $(typemax(Int32)) graph nodes")
     return RouteWorkspace(fill(Inf, n), zeros(Int, n), zeros(Int32, n),
         zeros(Int32, n), Int32(0), Tuple{Float64, Int}[], zeros(Int32, n),
-        zeros(Int32, n))
+        zeros(Int32, n), ReentrantLock())
 end
 
 function _next_route_stamp!(workspace::RouteWorkspace)
@@ -140,6 +141,10 @@ function _route_heap_push_or_decrease!(workspace::RouteWorkspace, node::Int,
     if workspace.heap_seen[node] == stamp
         position = Int(workspace.heap_position[node])
         if position > 0
+            position <= length(workspace.heap) &&
+                workspace.heap[position][2] == node || error(
+                "RouteWorkspace indexed-heap invariant violated; the " *
+                "workspace was concurrently mutated or corrupted")
             priority < workspace.heap[position][1] || return nothing
             workspace.heap[position] = (priority, node)
             _route_heap_sift_up!(workspace, position)
@@ -234,17 +239,7 @@ end
 # ── Graph construction ──
 
 function _edge_stays_in_domain(domain, a::SVector{3, Float64}, b::SVector{3, Float64})
-    _point_in_domain(domain, a) || return false
-    _point_in_domain(domain, b) || return false
-    dist = norm(b - a)
-    step = max(minimum(domain.spacing_cm) / 2, 1e-6)
-    n = max(1, ceil(Int, dist / step))
-    for i in 1:(n - 1)
-        t = i / n
-        p = (1.0 - t) .* a .+ t .* b
-        _point_in_domain(domain, p) || return false
-    end
-    return true
+    return _segment_stays_in_voxel_domain(domain, a, b)
 end
 
 function _path_edges_stay_in_domain(domain, points::Vector{SVector{3, Float64}})
@@ -253,94 +248,6 @@ function _path_edges_stay_in_domain(domain, points::Vector{SVector{3, Float64}})
         _edge_stays_in_domain(domain, points[i - 1], points[i]) || return false
     end
     return true
-end
-
-function _max_legal_segment_prefix_cm(domain,
-                                      origin::SVector{3, Float64},
-                                      direction::SVector{3, Float64},
-                                      requested_length_cm::Float64)
-    requested_length_cm > 0.0 || return 0.0
-    _point_in_domain(domain, origin) || return 0.0
-    direction_norm = norm(direction)
-    direction_norm > 0.0 || return 0.0
-    unit_direction = direction / direction_norm
-    requested_end = origin + requested_length_cm * unit_direction
-    _edge_stays_in_domain(domain, origin, requested_end) && return requested_length_cm
-
-    # Locate the first mask exit along the ray at quarter-voxel resolution,
-    # then bisect that boundary. A prefix is used rather than endpoint
-    # projection so a segment can never leave and re-enter the route domain.
-    step_cm = max(minimum(domain.spacing_cm) / 4.0, DEGENERATE_SEGMENT_LENGTH_CM)
-    samples = max(2, ceil(Int, requested_length_cm / step_cm))
-    last_valid_fraction = 0.0
-    first_invalid_fraction = 1.0
-    found_exit = false
-    for sample in 1:samples
-        fraction = sample / samples
-        point = origin + (fraction * requested_length_cm) * unit_direction
-        if !_point_in_domain(domain, point)
-            first_invalid_fraction = fraction
-            found_exit = true
-            break
-        end
-        last_valid_fraction = fraction
-    end
-    found_exit || return 0.0
-    for _ in 1:32
-        midpoint = 0.5 * (last_valid_fraction + first_invalid_fraction)
-        point = origin + (midpoint * requested_length_cm) * unit_direction
-        if _point_in_domain(domain, point)
-            last_valid_fraction = midpoint
-        else
-            first_invalid_fraction = midpoint
-        end
-    end
-    candidate = requested_length_cm * last_valid_fraction * (1.0 - 1.0e-9)
-    for _ in 1:12
-        candidate <= DEGENERATE_SEGMENT_LENGTH_CM && return 0.0
-        endpoint = origin + candidate * unit_direction
-        _edge_stays_in_domain(domain, origin, endpoint) && return candidate
-        candidate *= 0.9
-    end
-    return 0.0
-end
-
-function _subdivision_axis_candidates(domain,
-                                      origin::SVector{3, Float64},
-                                      parent_direction::SVector{3, Float64},
-                                      segment_length_cm::Float64)
-    parent_axis = LinearAlgebra.normalize(parent_direction)
-    axes = SVector{3, Float64}[parent_axis]
-    spacing = domain.spacing_cm
-    dims = size(domain.mask)
-    i0 = floor(Int, (origin[1] - domain.origin_cm[1]) / spacing[1]) + 1
-    j0 = floor(Int, (origin[2] - domain.origin_cm[2]) / spacing[2]) + 1
-    k0 = floor(Int, (origin[3] - domain.origin_cm[3]) / spacing[3]) + 1
-    radius = max(1, ceil(Int, segment_length_cm / minimum(spacing)) + 1)
-    centroid_sum = SVector(0.0, 0.0, 0.0)
-    voxel_count = 0
-    for k in max(1, k0 - radius):min(dims[3], k0 + radius),
-        j in max(1, j0 - radius):min(dims[2], j0 + radius),
-        i in max(1, i0 - radius):min(dims[1], i0 + radius)
-        domain.mask[i, j, k] || continue
-        centroid_sum += domain.origin_cm +
-            SVector((i - 0.5) * spacing[1],
-                    (j - 0.5) * spacing[2],
-                    (k - 0.5) * spacing[3])
-        voxel_count += 1
-    end
-    voxel_count == 0 && return axes
-    inward = centroid_sum / voxel_count - origin
-    norm(inward) > DEGENERATE_SEGMENT_LENGTH_CM || return axes
-    inward_axis = LinearAlgebra.normalize(inward)
-    blended = parent_axis + inward_axis
-    if norm(blended) > DEGENERATE_SEGMENT_LENGTH_CM
-        blended_axis = LinearAlgebra.normalize(blended)
-        dot(blended_axis, parent_axis) < 1.0 - 1.0e-12 && push!(axes, blended_axis)
-    end
-    all(axis -> dot(axis, inward_axis) < 1.0 - 1.0e-12, axes) &&
-        push!(axes, inward_axis)
-    return axes
 end
 
 """
@@ -561,15 +468,529 @@ function _build_complete_voxel_first_shell_graph(
     return DomainGraph(points, neighbors, costs, point_id, Int32[])
 end
 
+@inline function _route_block_grid_index(bx::Int, by::Int, bz::Int,
+                                         dims::NTuple{3, Int})
+    return bx + (by - 1) * dims[1] +
+        (bz - 1) * dims[1] * dims[2]
+end
+
+@inline function _route_block_local_index(lx::Int, ly::Int, lz::Int,
+                                          block_size::Int)
+    return lx + (ly - 1) * block_size +
+        (lz - 1) * block_size * block_size
+end
+
+@inline function _route_block_local_subscripts(local_index::Int,
+                                               block_size::Int)
+    zero_based = local_index - 1
+    lx = (zero_based % block_size) + 1
+    ly = (div(zero_based, block_size) % block_size) + 1
+    lz = div(zero_based, block_size * block_size) + 1
+    return lx, ly, lz
+end
+
+function _route_union_find_root!(parent::Vector{Int32}, value::Int)
+    root = value
+    while Int(parent[root]) != root
+        root = Int(parent[root])
+    end
+    current = value
+    while Int(parent[current]) != current
+        next = Int(parent[current])
+        parent[current] = Int32(root)
+        current = next
+    end
+    return root
+end
+
+function _route_union_find_union!(parent::Vector{Int32}, sizes::Vector{Int32},
+                                  first::Int, second::Int)
+    first_root = _route_union_find_root!(parent, first)
+    second_root = _route_union_find_root!(parent, second)
+    first_root == second_root && return false
+    if sizes[first_root] < sizes[second_root] ||
+            (sizes[first_root] == sizes[second_root] && first_root > second_root)
+        first_root, second_root = second_root, first_root
+    end
+    parent[second_root] = Int32(first_root)
+    sizes[first_root] += sizes[second_root]
+    return true
+end
+
+function _route_block_component_path(labels::Vector{UInt8}, base::Int,
+                                     block_size::Int, start::Int,
+                                     target::Int)
+    start == target && return UInt16[UInt16(start)]
+    component_label = labels[base + start]
+    component_label != 0 || error("Route connector starts outside the domain")
+    labels[base + target] == component_label || error(
+        "Route connector endpoints are not in the same within-block component")
+    block_volume = block_size^3
+    block_volume <= typemax(UInt16) || error(
+        "Topology-preserving route blocks support at most $(typemax(UInt16)) voxels")
+    predecessor = zeros(UInt16, block_volume)
+    queue = UInt16[UInt16(start)]
+    predecessor[start] = UInt16(start)
+    head = 1
+    while head <= length(queue)
+        local_index = Int(queue[head])
+        head += 1
+        local_index == target && break
+        lx, ly, lz = _route_block_local_subscripts(local_index, block_size)
+        for (dx, dy, dz) in ((-1, 0, 0), (1, 0, 0),
+                             (0, -1, 0), (0, 1, 0),
+                             (0, 0, -1), (0, 0, 1))
+            nx, ny, nz = lx + dx, ly + dy, lz + dz
+            (1 <= nx <= block_size && 1 <= ny <= block_size &&
+                1 <= nz <= block_size) || continue
+            neighbor = _route_block_local_index(nx, ny, nz, block_size)
+            predecessor[neighbor] == 0 || continue
+            labels[base + neighbor] == component_label || continue
+            predecessor[neighbor] = UInt16(local_index)
+            push!(queue, UInt16(neighbor))
+        end
+    end
+    predecessor[target] != 0 || error(
+        "Within-block six-face connector path could not be reconstructed")
+    path = UInt16[]
+    current = target
+    while current != start
+        push!(path, UInt16(current))
+        current = Int(predecessor[current])
+    end
+    push!(path, UInt16(start))
+    reverse!(path)
+    return path
+end
+
+function _add_required_domain_graph_edge!(graph::DomainGraph, first::Int,
+                                          second::Int, domain;
+                                          shell_balance_weight::Float64=0.0)
+    first == second && return false
+    a = graph.points[first]
+    b = graph.points[second]
+    _edge_stays_in_domain(domain, a, b) || error(
+        "A required topology connector edge leaves the route domain")
+    distance = norm(b - a)
+    midpoint = 0.5 .* (a + b)
+    cost = distance * shell_midwall_cost(
+        domain, (midpoint[1], midpoint[2], midpoint[3]),
+        shell_balance_weight)
+    added = false
+    if findfirst(==(second), graph.neighbors[first]) === nothing
+        push!(graph.neighbors[first], second)
+        push!(graph.costs[first], cost)
+        added = true
+    end
+    if findfirst(==(first), graph.neighbors[second]) === nothing
+        push!(graph.neighbors[second], first)
+        push!(graph.costs[second], cost)
+        added = true
+    end
+    return added
+end
+
+"""
+    _augment_blockwise_six_face_connectivity!(graph, domain; block_size, ...)
+
+Constructively make a blockwise route graph connected whenever the voxel
+domain is six-face connected. The input must contain exactly one voxel-center
+representative for every occupied `block_size^3` block, as produced by
+`coverage_target_points_blockwise`.
+
+Each within-block six-face component becomes a quotient node. Existing legal
+graph edges are first unioned. The domain is then scanned only at positive
+block faces; whenever a face-adjacent voxel pair joins two still-disconnected
+quotient groups, the exact within-block six-face paths to that portal are
+inserted as required graph edges. Consequently every added edge joins either
+two centers in the same foreground voxel or two positive-face-adjacent
+foreground voxels. Connectivity is therefore inherited from the tissue graph,
+not inferred from a larger Euclidean neighbor count.
+"""
+function _augment_blockwise_six_face_connectivity!(
+        graph::DomainGraph, domain; block_size::Int,
+        shell_balance_weight::Float64=0.0)
+    block_size > 0 || error("connectivity block_size must be positive")
+    shell_balance_weight >= 0.0 || error(
+        "shell_balance_weight must be nonnegative")
+    original_nodes = length(graph.points)
+    original_nodes > 0 || error(
+        "Cannot enforce topology on an empty route graph")
+    original_nodes <= typemax(Int32) || error(
+        "Topology-preserving route graph exceeds Int32 node indexing")
+    block_volume = block_size^3
+    block_volume <= typemax(UInt8) || error(
+        "Topology-preserving block_size=$(block_size) can contain more than " *
+        "$(typemax(UInt8)) local components")
+    block_volume <= typemax(UInt16) || error(
+        "Topology-preserving block_size=$(block_size) exceeds local indexing")
+
+    dims = size(domain.mask)
+    block_dims = (cld(dims[1], block_size),
+                  cld(dims[2], block_size),
+                  cld(dims[3], block_size))
+    block_slots = zeros(Int32, prod(block_dims))
+    block_bx = Vector{Int32}(undef, original_nodes)
+    block_by = Vector{Int32}(undef, original_nodes)
+    block_bz = Vector{Int32}(undef, original_nodes)
+    existing_local = Vector{UInt16}(undef, original_nodes)
+    tolerance = max(1.0e-10, minimum(domain.spacing_cm) * 1.0e-9)
+
+    for node in 1:original_nodes
+        point = graph.points[node]
+        i = round(Int,
+            (point[1] - domain.origin_cm[1]) / domain.spacing_cm[1] + 0.5)
+        j = round(Int,
+            (point[2] - domain.origin_cm[2]) / domain.spacing_cm[2] + 0.5)
+        k = round(Int,
+            (point[3] - domain.origin_cm[3]) / domain.spacing_cm[3] + 0.5)
+        (1 <= i <= dims[1] && 1 <= j <= dims[2] && 1 <= k <= dims[3] &&
+            domain.mask[i, j, k]) || error(
+            "Blockwise route point $(node) is not a foreground voxel center")
+        expected = voxel_center_cm(domain, i, j, k)
+        maximum(abs.(point - expected)) <= tolerance || error(
+            "Blockwise route point $(node) is not aligned to the voxel lattice")
+        bx, by, bz = div(i - 1, block_size) + 1,
+                     div(j - 1, block_size) + 1,
+                     div(k - 1, block_size) + 1
+        block_linear = _route_block_grid_index(bx, by, bz, block_dims)
+        block_slots[block_linear] == 0 || error(
+            "Topology-preserving routing requires exactly one point per occupied block")
+        block_slots[block_linear] = Int32(node)
+        block_bx[node] = Int32(bx)
+        block_by[node] = Int32(by)
+        block_bz[node] = Int32(bz)
+        lx = i - (bx - 1) * block_size
+        ly = j - (by - 1) * block_size
+        lz = k - (bz - 1) * block_size
+        existing_local[node] = UInt16(
+            _route_block_local_index(lx, ly, lz, block_size))
+    end
+
+    labels = zeros(UInt8, original_nodes * block_volume)
+    component_offsets = Vector{Int32}(undef, original_nodes + 1)
+    component_representative_local = UInt16[]
+    component_block_slot = Int32[]
+    local_queue = Int[]
+    sizehint!(local_queue, block_volume)
+    foreground_visited = 0
+    nx, ny, nz = dims
+
+    for slot in 1:original_nodes
+        component_offsets[slot] = Int32(length(component_representative_local) + 1)
+        bx, by, bz = Int(block_bx[slot]), Int(block_by[slot]), Int(block_bz[slot])
+        i0, j0, k0 = (bx - 1) * block_size + 1,
+                     (by - 1) * block_size + 1,
+                     (bz - 1) * block_size + 1
+        i1, j1, k1 = min(i0 + block_size - 1, nx),
+                     min(j0 + block_size - 1, ny),
+                     min(k0 + block_size - 1, nz)
+        ci, cj, ck = i0 + 0.5 * (i1 - i0),
+                     j0 + 0.5 * (j1 - j0),
+                     k0 + 0.5 * (k1 - k0)
+        base = (slot - 1) * block_volume
+        local_component_count = 0
+        for local_index in 1:block_volume
+            labels[base + local_index] == 0 || continue
+            lx, ly, lz = _route_block_local_subscripts(local_index, block_size)
+            i, j, k = i0 + lx - 1, j0 + ly - 1, k0 + lz - 1
+            (i <= nx && j <= ny && k <= nz && domain.mask[i, j, k]) || continue
+            local_component_count += 1
+            local_component_count <= typemax(UInt8) || error(
+                "Within-block component count exceeds UInt8 representation")
+            component_label = UInt8(local_component_count)
+            empty!(local_queue)
+            push!(local_queue, local_index)
+            labels[base + local_index] = component_label
+            foreground_visited += 1
+            best_local = local_index
+            best_cost = (i - ci)^2 + (j - cj)^2 + (k - ck)^2
+            best_linear = i + (j - 1) * nx + (k - 1) * nx * ny
+            head = 1
+            while head <= length(local_queue)
+                current = local_queue[head]
+                head += 1
+                cx, cy, cz = _route_block_local_subscripts(current, block_size)
+                gi, gj, gk = i0 + cx - 1, j0 + cy - 1, k0 + cz - 1
+                current_cost = (gi - ci)^2 + (gj - cj)^2 + (gk - ck)^2
+                current_linear = gi + (gj - 1) * nx + (gk - 1) * nx * ny
+                if current_cost < best_cost ||
+                        (current_cost == best_cost && current_linear < best_linear)
+                    best_local = current
+                    best_cost = current_cost
+                    best_linear = current_linear
+                end
+                for (dx, dy, dz) in ((-1, 0, 0), (1, 0, 0),
+                                     (0, -1, 0), (0, 1, 0),
+                                     (0, 0, -1), (0, 0, 1))
+                    qx, qy, qz = cx + dx, cy + dy, cz + dz
+                    (1 <= qx <= block_size && 1 <= qy <= block_size &&
+                        1 <= qz <= block_size) || continue
+                    neighbor = _route_block_local_index(
+                        qx, qy, qz, block_size)
+                    labels[base + neighbor] == 0 || continue
+                    ni, nj, nk = i0 + qx - 1, j0 + qy - 1, k0 + qz - 1
+                    (ni <= nx && nj <= ny && nk <= nz &&
+                        domain.mask[ni, nj, nk]) || continue
+                    labels[base + neighbor] = component_label
+                    foreground_visited += 1
+                    push!(local_queue, neighbor)
+                end
+            end
+            push!(component_representative_local, UInt16(best_local))
+            push!(component_block_slot, Int32(slot))
+        end
+        local_component_count > 0 || error(
+            "A supplied blockwise route point belongs to an empty block")
+    end
+    component_offsets[end] = Int32(length(component_representative_local) + 1)
+    foreground_visited == count(domain.mask) || error(
+        "Blockwise route points do not cover every foreground domain block: " *
+        "visited $(foreground_visited) of $(count(domain.mask)) voxels")
+
+    component_count = length(component_representative_local)
+    component_count <= typemax(Int32) || error(
+        "Topology quotient exceeds Int32 component indexing")
+    component_entry_local = copy(component_representative_local)
+    component_graph_node = zeros(Int32, component_count)
+    original_node_component = zeros(Int32, original_nodes)
+
+    for slot in 1:original_nodes
+        base = (slot - 1) * block_volume
+        local_index = Int(existing_local[slot])
+        component_label = Int(labels[base + local_index])
+        component_label > 0 || error(
+            "Existing block representative is not in a local foreground component")
+        component = Int(component_offsets[slot]) + component_label - 1
+        component_entry_local[component] = UInt16(local_index)
+        component_graph_node[component] = Int32(slot)
+        original_node_component[slot] = Int32(component)
+    end
+
+    for component in 1:component_count
+        component_graph_node[component] != 0 && continue
+        slot = Int(component_block_slot[component])
+        bx, by, bz = Int(block_bx[slot]), Int(block_by[slot]), Int(block_bz[slot])
+        lx, ly, lz = _route_block_local_subscripts(
+            Int(component_entry_local[component]), block_size)
+        i, j, k = (bx - 1) * block_size + lx,
+                  (by - 1) * block_size + ly,
+                  (bz - 1) * block_size + lz
+        push!(graph.points, voxel_center_cm(domain, i, j, k))
+        push!(graph.neighbors, Int[])
+        push!(graph.costs, Float64[])
+        component_graph_node[component] = Int32(length(graph.points))
+    end
+    added_component_representatives = length(graph.points) - original_nodes
+
+    base_component_labels, base_component_count = graph_connected_components(
+        DomainGraph(graph.points[1:original_nodes],
+            graph.neighbors[1:original_nodes], graph.costs[1:original_nodes]))
+    # The sliced diagnostic graph can retain neighbor ids only in the original
+    # range because extra representatives have no edges at this point.
+    length(base_component_labels) == original_nodes || error(
+        "Base route-graph diagnostic size mismatch")
+
+    union_parent = Int32.(1:component_count)
+    union_sizes = ones(Int32, component_count)
+    for node in 1:original_nodes
+        first_component = Int(original_node_component[node])
+        for neighbor in graph.neighbors[node]
+            neighbor <= original_nodes || continue
+            second_component = Int(original_node_component[neighbor])
+            _route_union_find_union!(union_parent, union_sizes,
+                first_component, second_component)
+        end
+    end
+    initial_quotient_groups = count(1:component_count) do component
+        _route_union_find_root!(union_parent, component) == component
+    end
+
+    portal_type = NTuple{6, Int32}
+    required_portals = portal_type[]
+    function consider_portal(slot_a::Int, local_a::Int,
+                             slot_b::Int, local_b::Int)
+        slot_a > 0 && slot_b > 0 || return nothing
+        base_a = (slot_a - 1) * block_volume
+        base_b = (slot_b - 1) * block_volume
+        label_a = Int(labels[base_a + local_a])
+        label_b = Int(labels[base_b + local_b])
+        (label_a > 0 && label_b > 0) || return nothing
+        component_a = Int(component_offsets[slot_a]) + label_a - 1
+        component_b = Int(component_offsets[slot_b]) + label_b - 1
+        if _route_union_find_union!(union_parent, union_sizes,
+                                    component_a, component_b)
+            push!(required_portals,
+                (Int32(component_a), Int32(component_b),
+                 Int32(slot_a), Int32(slot_b),
+                 Int32(local_a), Int32(local_b)))
+        end
+        return nothing
+    end
+
+    for slot in 1:original_nodes
+        bx, by, bz = Int(block_bx[slot]), Int(block_by[slot]), Int(block_bz[slot])
+        i0, j0, k0 = (bx - 1) * block_size + 1,
+                     (by - 1) * block_size + 1,
+                     (bz - 1) * block_size + 1
+        lxmax = min(block_size, nx - i0 + 1)
+        lymax = min(block_size, ny - j0 + 1)
+        lzmax = min(block_size, nz - k0 + 1)
+        if bx < block_dims[1]
+            neighbor_slot = Int(block_slots[
+                _route_block_grid_index(bx + 1, by, bz, block_dims)])
+            if neighbor_slot > 0
+                for lz in 1:lzmax, ly in 1:lymax
+                    consider_portal(slot,
+                        _route_block_local_index(lxmax, ly, lz, block_size),
+                        neighbor_slot,
+                        _route_block_local_index(1, ly, lz, block_size))
+                end
+            end
+        end
+        if by < block_dims[2]
+            neighbor_slot = Int(block_slots[
+                _route_block_grid_index(bx, by + 1, bz, block_dims)])
+            if neighbor_slot > 0
+                for lz in 1:lzmax, lx in 1:lxmax
+                    consider_portal(slot,
+                        _route_block_local_index(lx, lymax, lz, block_size),
+                        neighbor_slot,
+                        _route_block_local_index(lx, 1, lz, block_size))
+                end
+            end
+        end
+        if bz < block_dims[3]
+            neighbor_slot = Int(block_slots[
+                _route_block_grid_index(bx, by, bz + 1, block_dims)])
+            if neighbor_slot > 0
+                for ly in 1:lymax, lx in 1:lxmax
+                    consider_portal(slot,
+                        _route_block_local_index(lx, ly, lzmax, block_size),
+                        neighbor_slot,
+                        _route_block_local_index(lx, ly, 1, block_size))
+                end
+            end
+        end
+    end
+
+    quotient_groups = count(1:component_count) do component
+        _route_union_find_root!(union_parent, component) == component
+    end
+    quotient_groups == 1 || error(
+        "Six-face tissue quotient has $(quotient_groups) components; " *
+        "the supplied route domain is not six-face connected")
+
+    waypoint_nodes = Dict{UInt64, Int32}()
+    function graph_node_for_local(slot::Int, local_index::Int)
+        base = (slot - 1) * block_volume
+        component_label = Int(labels[base + local_index])
+        component_label > 0 || error(
+            "Required topology waypoint is outside the route domain")
+        component = Int(component_offsets[slot]) + component_label - 1
+        if Int(component_entry_local[component]) == local_index
+            return Int(component_graph_node[component])
+        end
+        key = (UInt64(slot) << 16) | UInt64(local_index)
+        existing = get(waypoint_nodes, key, Int32(0))
+        existing != 0 && return Int(existing)
+        bx, by, bz = Int(block_bx[slot]), Int(block_by[slot]), Int(block_bz[slot])
+        lx, ly, lz = _route_block_local_subscripts(local_index, block_size)
+        i, j, k = (bx - 1) * block_size + lx,
+                  (by - 1) * block_size + ly,
+                  (bz - 1) * block_size + lz
+        push!(graph.points, voxel_center_cm(domain, i, j, k))
+        push!(graph.neighbors, Int[])
+        push!(graph.costs, Float64[])
+        node = length(graph.points)
+        node <= typemax(Int32) || error(
+            "Topology-preserving route graph exceeds Int32 node indexing")
+        waypoint_nodes[key] = Int32(node)
+        return node
+    end
+
+    required_edges_added = 0
+    for portal in required_portals
+        component_a, component_b = Int(portal[1]), Int(portal[2])
+        slot_a, slot_b = Int(portal[3]), Int(portal[4])
+        local_a, local_b = Int(portal[5]), Int(portal[6])
+        path_a = _route_block_component_path(
+            labels, (slot_a - 1) * block_volume, block_size,
+            Int(component_entry_local[component_a]), local_a)
+        path_b = _route_block_component_path(
+            labels, (slot_b - 1) * block_volume, block_size,
+            Int(component_entry_local[component_b]), local_b)
+        nodes_a = [graph_node_for_local(slot_a, Int(local_index))
+                   for local_index in path_a]
+        nodes_b = [graph_node_for_local(slot_b, Int(local_index))
+                   for local_index in path_b]
+        for index in 2:length(nodes_a)
+            required_edges_added += _add_required_domain_graph_edge!(
+                graph, nodes_a[index - 1], nodes_a[index], domain;
+                shell_balance_weight=shell_balance_weight)
+        end
+        required_edges_added += _add_required_domain_graph_edge!(
+            graph, nodes_a[end], nodes_b[end], domain;
+            shell_balance_weight=shell_balance_weight)
+        for index in length(nodes_b):-1:2
+            required_edges_added += _add_required_domain_graph_edge!(
+                graph, nodes_b[index], nodes_b[index - 1], domain;
+                shell_balance_weight=shell_balance_weight)
+        end
+    end
+
+    empty!(graph.component_labels)
+    final_labels, final_component_count = graph_connected_components(graph)
+    final_component_count == 1 || error(
+        "Constructed topology connectors left $(final_component_count) route-graph components")
+    all(label == 1 for label in final_labels) || error(
+        "Final route-graph component labels are inconsistent")
+    added_waypoint_nodes = length(graph.points) - original_nodes -
+        added_component_representatives
+    println("[graph-topology] six-face quotient connected: " *
+        "base_components=$(base_component_count) " *
+        "block_components=$(component_count) " *
+        "initial_quotient_groups=$(initial_quotient_groups) " *
+        "required_portals=$(length(required_portals)) " *
+        "added_component_representatives=$(added_component_representatives) " *
+        "added_waypoint_nodes=$(added_waypoint_nodes) " *
+        "required_edges_added=$(required_edges_added) " *
+        "final_nodes=$(length(graph.points))")
+    flush(stdout)
+    return (
+        base_components=base_component_count,
+        block_components=component_count,
+        initial_quotient_groups=initial_quotient_groups,
+        required_portals=length(required_portals),
+        added_component_representatives=added_component_representatives,
+        added_waypoint_nodes=added_waypoint_nodes,
+        required_edges_added=required_edges_added,
+        final_nodes=length(graph.points),
+        final_components=final_component_count,
+    )
+end
+
 function build_domain_graph(points_cm::Matrix{Float64}, domain; k::Int=10,
-                            shell_balance_weight::Float64=0.0)
+                            shell_balance_weight::Float64=0.0,
+                            ensure_six_face_connectivity::Bool=false,
+                            connectivity_block_size::Int=0)
     k > 0 || error("graph neighbor count k must be positive")
     shell_balance_weight >= 0.0 || error("shell_balance_weight must be nonnegative")
+    ensure_six_face_connectivity && connectivity_block_size <= 0 && error(
+        "connectivity_block_size must be positive when six-face graph connectivity is required")
     pts = [SVector(points_cm[i, 1], points_cm[i, 2], points_cm[i, 3]) for i in axes(points_cm, 1)]
     if k == 26
         point_id = _complete_voxel_index_map(pts, domain)
-        point_id === nothing || return _build_complete_voxel_first_shell_graph(
-            pts, domain, point_id; shell_balance_weight=shell_balance_weight)
+        if point_id !== nothing
+            graph = _build_complete_voxel_first_shell_graph(
+                pts, domain, point_id; shell_balance_weight=shell_balance_weight)
+            if ensure_six_face_connectivity
+                _, component_count = graph_connected_components(graph)
+                component_count == 1 || error(
+                    "Complete voxel route graph has $(component_count) components")
+            end
+            return graph
+        end
     end
     point_matrix = Matrix{Float64}(undef, length(pts), 3)
     for i in eachindex(pts)
@@ -614,7 +1035,13 @@ function build_domain_graph(points_cm::Matrix{Float64}, domain; k::Int=10,
             end
         end
     end
-    return DomainGraph(pts, neighbors, costs)
+    graph = DomainGraph(pts, neighbors, costs)
+    if ensure_six_face_connectivity
+        _augment_blockwise_six_face_connectivity!(graph, domain;
+            block_size=connectivity_block_size,
+            shell_balance_weight=shell_balance_weight)
+    end
+    return graph
 end
 
 function _build_graph_spatial_grid(graph::DomainGraph)
@@ -802,7 +1229,12 @@ function _shortest_path_astar_candidates!(
         turn_penalty::Float64=0.0,
         forbidden_nodes::Union{Nothing, AbstractSet{Int}}=nothing,
         forbidden_edges::Union{Nothing, Set{UInt64}}=nothing,
-        edge_is_forbidden=nothing)
+        edge_is_forbidden=nothing,
+        closed_nodes_out::Union{Nothing, Vector{Int}}=nothing,
+        maximum_closed_nodes::Int=typemax(Int),
+        search_status_out::Union{Nothing, Base.RefValue{Symbol}}=nothing)
+    lock(workspace.operation_lock)
+    try
     turn_penalty == 0.0 || error(
         "nonzero turn_penalty requires directed-edge path state and is disabled; use 0.0")
     length(sources) == length(source_costs) ||
@@ -820,6 +1252,20 @@ function _shortest_path_astar_candidates!(
         error("source connector costs must be finite and nonnegative")
     all(cost -> isfinite(cost) && cost >= 0.0, goal_costs) ||
         error("goal connector costs must be finite and nonnegative")
+    maximum_closed_nodes >= 1 || error(
+        "maximum closed-node count must be positive")
+    search_status_out !== nothing && (search_status_out[] = :searching)
+    closed_nodes_out !== nothing && empty!(closed_nodes_out)
+
+    # Goal connectors are sparse (at most the local voxel neighborhood), but
+    # the search may close millions of graph nodes. Index them once so goal
+    # detection does not rescan every connector for every closed node.
+    goal_cost_by_node = Dict{Int, Float64}()
+    sizehint!(goal_cost_by_node, length(goals))
+    for (goal, connector_cost) in zip(goals, goal_costs)
+        goal_cost_by_node[goal] = min(
+            get(goal_cost_by_node, goal, Inf), connector_cost)
+    end
 
     stamp = _next_route_stamp!(workspace)
     for (source, connector_cost) in zip(sources, source_costs)
@@ -831,19 +1277,30 @@ function _shortest_path_astar_candidates!(
                 connector_cost + norm(graph.points[source] - target_point), stamp)
         end
     end
-    isempty(workspace.heap) && return Int[]
+    if isempty(workspace.heap)
+        search_status_out !== nothing && (search_status_out[] = :unreachable)
+        return Int[]
+    end
 
     best_goal = 0
     best_total_cost = Inf
+    closed_count = 0
     while !isempty(workspace.heap)
         priority, u = _route_heap_pop!(workspace)
         priority >= best_total_cost && break
         workspace.closed[u] == stamp && continue
+        if closed_count >= maximum_closed_nodes
+            search_status_out !== nothing &&
+                (search_status_out[] = :budget_exhausted)
+            return Int[]
+        end
         workspace.closed[u] = stamp
+        closed_count += 1
+        closed_nodes_out !== nothing && push!(closed_nodes_out, u)
 
-        for goal_position in eachindex(goals)
-            goals[goal_position] == u || continue
-            total_cost = workspace.dist[u] + goal_costs[goal_position]
+        goal_connector_cost = get(goal_cost_by_node, u, Inf)
+        if isfinite(goal_connector_cost)
+            total_cost = workspace.dist[u] + goal_connector_cost
             if total_cost < best_total_cost
                 best_total_cost = total_cost
                 best_goal = u
@@ -867,7 +1324,10 @@ function _shortest_path_astar_candidates!(
         end
     end
 
-    best_goal == 0 && return Int[]
+    if best_goal == 0
+        search_status_out !== nothing && (search_status_out[] = :unreachable)
+        return Int[]
+    end
     path = Int[]
     node = best_goal
     while node != 0
@@ -875,7 +1335,255 @@ function _shortest_path_astar_candidates!(
         node = workspace.prev[node]
     end
     reverse!(path)
+    search_status_out !== nothing && (search_status_out[] = :found)
     return path
+    finally
+        unlock(workspace.operation_lock)
+    end
+end
+
+function _route_bidirectional_connectivity_path!(
+        forward::RouteWorkspace,
+        reverse_workspace::RouteWorkspace,
+        graph::DomainGraph,
+        sources::AbstractVector{Int},
+        source_costs::AbstractVector{Float64},
+        target::Int;
+        forbidden_edges::Union{Nothing, Set{UInt64}}=nothing)
+    forward_stamp = _next_route_stamp!(forward)
+    reverse_stamp = _next_route_stamp!(reverse_workspace)
+    forward_queue = Int[]
+    reverse_queue = Int[target]
+    sizehint!(forward_queue, min(length(graph.points), 65_536))
+    sizehint!(reverse_queue, min(length(graph.points), 65_536))
+    for (source, connector_cost) in zip(sources, source_costs)
+        if forward.seen[source] != forward_stamp
+            forward.seen[source] = forward_stamp
+            forward.prev[source] = 0
+            forward.dist[source] = connector_cost
+            push!(forward_queue, source)
+        elseif connector_cost < forward.dist[source]
+            forward.dist[source] = connector_cost
+        end
+    end
+    reverse_workspace.seen[target] = reverse_stamp
+    reverse_workspace.prev[target] = 0
+    reverse_workspace.dist[target] = 0.0
+
+    meeting = forward.seen[target] == forward_stamp ? target : 0
+    forward_head = 1
+    reverse_head = 1
+    while meeting == 0 &&
+            forward_head <= length(forward_queue) &&
+            reverse_head <= length(reverse_queue)
+        forward_pending = length(forward_queue) - forward_head + 1
+        reverse_pending = length(reverse_queue) - reverse_head + 1
+        if forward_pending <= reverse_pending
+            u = forward_queue[forward_head]
+            forward_head += 1
+            for (v, edge_cost) in zip(graph.neighbors[u], graph.costs[u])
+                forbidden_edges !== nothing &&
+                    _route_undirected_edge_key(u, v) in forbidden_edges &&
+                    continue
+                if forward.seen[v] != forward_stamp
+                    forward.seen[v] = forward_stamp
+                    forward.prev[v] = u
+                    forward.dist[v] = forward.dist[u] + edge_cost
+                    push!(forward_queue, v)
+                end
+                if reverse_workspace.seen[v] == reverse_stamp
+                    meeting = v
+                    break
+                end
+            end
+        else
+            u = reverse_queue[reverse_head]
+            reverse_head += 1
+            for (v, edge_cost) in zip(graph.neighbors[u], graph.costs[u])
+                forbidden_edges !== nothing &&
+                    _route_undirected_edge_key(u, v) in forbidden_edges &&
+                    continue
+                if reverse_workspace.seen[v] != reverse_stamp
+                    reverse_workspace.seen[v] = reverse_stamp
+                    reverse_workspace.prev[v] = u
+                    reverse_workspace.dist[v] =
+                        reverse_workspace.dist[u] + edge_cost
+                    push!(reverse_queue, v)
+                end
+                if forward.seen[v] == forward_stamp
+                    meeting = v
+                    break
+                end
+            end
+        end
+    end
+    meeting == 0 && return (path=Int[], cost=Inf)
+
+    source_to_meeting = Int[]
+    node = meeting
+    while node != 0
+        push!(source_to_meeting, node)
+        node = forward.prev[node]
+    end
+    reverse!(source_to_meeting)
+    meeting_to_target = Int[]
+    node = reverse_workspace.prev[meeting]
+    while node != 0
+        push!(meeting_to_target, node)
+        node = reverse_workspace.prev[node]
+    end
+    append!(source_to_meeting, meeting_to_target)
+    return (
+        path=source_to_meeting,
+        cost=forward.dist[meeting] + reverse_workspace.dist[meeting],
+    )
+end
+
+"""
+Exact bidirectional fallback for an undirected route graph.
+
+A linear-time bidirectional connectivity pass first rejects disconnected
+source/target components without heap work. When connected, its valid path is
+an initial upper bound for bidirectional Dijkstra. Forward weighted labels
+include the off-graph source connector costs; the reverse search starts at the
+tissue target with zero cost. Weighted search stops only when the sum of the
+two minimum unsettled labels cannot improve the best complete path. It is used
+only after both directed A* searches exceed their deterministic expansion
+budgets.
+"""
+function _shortest_path_bidirectional_candidates!(
+        forward::RouteWorkspace,
+        graph::DomainGraph,
+        sources::AbstractVector{Int},
+        source_costs::AbstractVector{Float64},
+        target::Int;
+        forbidden_edges::Union{Nothing, Set{UInt64}}=nothing)
+    length(sources) == length(source_costs) || error(
+        "source connector count does not match source cost count")
+    isempty(sources) && return Int[]
+    node_count = length(graph.points)
+    1 <= target <= node_count || error("route target is outside the graph")
+    all(source -> 1 <= source <= node_count, sources) || error(
+        "candidate source is outside the route graph")
+    all(cost -> isfinite(cost) && cost >= 0.0, source_costs) || error(
+        "source connector costs must be finite and nonnegative")
+
+    reverse_workspace = RouteWorkspace(node_count)
+    connectivity = _route_bidirectional_connectivity_path!(
+        forward, reverse_workspace, graph, sources, source_costs, target;
+        forbidden_edges=forbidden_edges)
+    isempty(connectivity.path) && return Int[]
+
+    forward_stamp = _next_route_stamp!(forward)
+    reverse_stamp = _next_route_stamp!(reverse_workspace)
+    for (source, connector_cost) in zip(sources, source_costs)
+        if forward.seen[source] != forward_stamp ||
+                connector_cost < forward.dist[source]
+            forward.seen[source] = forward_stamp
+            forward.dist[source] = connector_cost
+            forward.prev[source] = 0
+            _route_heap_push_or_decrease!(
+                forward, source, connector_cost, forward_stamp)
+        end
+    end
+    reverse_workspace.seen[target] = reverse_stamp
+    reverse_workspace.dist[target] = 0.0
+    reverse_workspace.prev[target] = 0
+    _route_heap_push_or_decrease!(
+        reverse_workspace, target, 0.0, reverse_stamp)
+
+    meeting = 0
+    best_cost = connectivity.cost
+
+    while !isempty(forward.heap) && !isempty(reverse_workspace.heap)
+        forward_lower = forward.heap[1][1]
+        reverse_lower = reverse_workspace.heap[1][1]
+        forward_lower + reverse_lower >= best_cost && break
+        if forward_lower <= reverse_lower
+            distance, u = _route_heap_pop!(forward)
+            forward.closed[u] == forward_stamp && continue
+            forward.closed[u] = forward_stamp
+            if reverse_workspace.seen[u] == reverse_stamp
+                complete_cost = distance + reverse_workspace.dist[u]
+                if complete_cost < best_cost
+                    best_cost = complete_cost
+                    meeting = u
+                end
+            end
+            for (v, edge_cost) in zip(graph.neighbors[u], graph.costs[u])
+                forbidden_edges !== nothing &&
+                    _route_undirected_edge_key(u, v) in forbidden_edges &&
+                    continue
+                forward.closed[v] == forward_stamp && continue
+                alternate = distance + edge_cost
+                if forward.seen[v] != forward_stamp ||
+                        alternate < forward.dist[v]
+                    forward.seen[v] = forward_stamp
+                    forward.dist[v] = alternate
+                    forward.prev[v] = u
+                    _route_heap_push_or_decrease!(
+                        forward, v, alternate, forward_stamp)
+                end
+                if reverse_workspace.seen[v] == reverse_stamp
+                    complete_cost = alternate + reverse_workspace.dist[v]
+                    if complete_cost < best_cost
+                        best_cost = complete_cost
+                        meeting = v
+                    end
+                end
+            end
+        else
+            distance, u = _route_heap_pop!(reverse_workspace)
+            reverse_workspace.closed[u] == reverse_stamp && continue
+            reverse_workspace.closed[u] = reverse_stamp
+            if forward.seen[u] == forward_stamp
+                complete_cost = distance + forward.dist[u]
+                if complete_cost < best_cost
+                    best_cost = complete_cost
+                    meeting = u
+                end
+            end
+            for (v, edge_cost) in zip(graph.neighbors[u], graph.costs[u])
+                forbidden_edges !== nothing &&
+                    _route_undirected_edge_key(u, v) in forbidden_edges &&
+                    continue
+                reverse_workspace.closed[v] == reverse_stamp && continue
+                alternate = distance + edge_cost
+                if reverse_workspace.seen[v] != reverse_stamp ||
+                        alternate < reverse_workspace.dist[v]
+                    reverse_workspace.seen[v] = reverse_stamp
+                    reverse_workspace.dist[v] = alternate
+                    reverse_workspace.prev[v] = u
+                    _route_heap_push_or_decrease!(
+                        reverse_workspace, v, alternate, reverse_stamp)
+                end
+                if forward.seen[v] == forward_stamp
+                    complete_cost = alternate + forward.dist[v]
+                    if complete_cost < best_cost
+                        best_cost = complete_cost
+                        meeting = v
+                    end
+                end
+            end
+        end
+    end
+
+    meeting == 0 && return connectivity.path
+    source_to_meeting = Int[]
+    node = meeting
+    while node != 0
+        push!(source_to_meeting, node)
+        node = forward.prev[node]
+    end
+    reverse!(source_to_meeting)
+    meeting_to_target = Int[]
+    node = reverse_workspace.prev[meeting]
+    while node != 0
+        push!(meeting_to_target, node)
+        node = reverse_workspace.prev[node]
+    end
+    append!(source_to_meeting, meeting_to_target)
+    return source_to_meeting
 end
 
 function _subsample_path(points::Vector{SVector{3, Float64}}; max_nodes::Int=12)

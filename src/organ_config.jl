@@ -15,6 +15,48 @@ struct VesselTreeSpec
     root_capacity_diameter_cm::Float64  # explicit inlet diameter for Murray growth budget; 0 = derive from fixed centerline geometry
     root_capacity_diameter_mode::Symbol # derivation rule when root_capacity_diameter_cm == 0
     root_diameter_override_cm::Float64  # clinical literature root (ostium) diameter; when > 0, all XCAT segments in this tree are scaled so the max diameter hits this value (preserves intra-tree tapering). 0 = keep NRB-measured diameters verbatim.
+    role::Symbol                       # :arterial or :venous
+    flow_orientation::Symbol           # :away_from_root or :toward_root
+    outlet::String                     # anatomical inlet/outlet named by the model
+end
+
+# Preserve the original public constructor for existing organ files and tests.
+VesselTreeSpec(name::String, surface_names::Vector{String}, color::String,
+               root_anchor_surface::String, target_flow_ml_min::Float64,
+               root_capacity_diameter_cm::Float64,
+               root_capacity_diameter_mode::Symbol,
+               root_diameter_override_cm::Float64) =
+    VesselTreeSpec(name, surface_names, color, root_anchor_surface,
+        target_flow_ml_min, root_capacity_diameter_cm,
+        root_capacity_diameter_mode, root_diameter_override_cm,
+        :arterial, :away_from_root, root_anchor_surface)
+
+"""Declarative controls for direct tree construction and GPU execution."""
+struct ConstructionConfig
+    objective::Symbol
+    anchor_candidate_count::Int
+    comparable_diameter_ratio::Float64
+    comparable_length_ratio::Float64
+    optimize_branchpoint::Bool
+    gpu_mode::Symbol
+    gpu_device_count::Int
+    speculative_batch_size::Int
+    frontier_refinement_rounds::Int
+    minimum_frontier_batch::Int
+    gpu_conflict_screening::Bool
+    gpu_collision_offload::Bool
+    gpu_collision_min_pairs::Int
+    gpu_source_offload_mode::Symbol
+    gpu_source_activation_seconds::Float64
+    use_indexed_anchor::Bool
+    use_astar_routing::Bool
+    snap_terminal_to_target::Bool
+    max_terminal_snap_cm::Float64
+    max_anchor_gap_cm::Float64
+    frontier_candidate_factor::Int
+    precompute_target_graph_indices::Bool
+    min_graph_largest_component_fraction::Float64
+    max_unclaimed_target_fraction::Float64
 end
 
 struct OrganConfig
@@ -44,9 +86,6 @@ struct OrganConfig
     effective_supply_radius_cm::Float64
     capillary_diameter_cm::Float64
     terminal_diameter_cm::Float64   # Murray-strict terminal (leaf) diameter — all grown leaves at this size
-    subdivision_terminal_diameter_cm::Float64  # final terminal diameter after recursive subdivision (0 = no subdivision)
-    subdivision_max_ld_ratio::Float64  # collinear export discretization threshold; does not change logical geometry/resistance (0 = skip)
-    subdivision_clip_below_diameter_cm::Float64  # only domain-clip sub-branches with child diameter < this (0 = clip all, matching pre-A2 behavior)
     max_new_branches_per_tree::Int
     graph_neighbors::Int
     min_frontier_separation_cm::Float64
@@ -82,6 +121,9 @@ struct OrganConfig
     max_initial_territory_points_per_tree::Int
     maintain_initial_territory_floor::Bool
 
+    # Construction policy and execution backend
+    construction::ConstructionConfig
+
     # Seed points (for :seed_point mode)
     seed_points::Dict{String, SVector{3,Float64}}
 end
@@ -107,6 +149,25 @@ function _parse_root_capacity_diameter_mode(value)
     return mode
 end
 
+function _parse_enum(value, allowed::Tuple, name::AbstractString)
+    parsed = Symbol(value)
+    parsed in allowed || error("$name must be one of $(join(string.(allowed), ", "))")
+    return parsed
+end
+
+function _validate_vessel_role(role::Symbol, flow_orientation::Symbol,
+                               tree_name::AbstractString)
+    role in (:arterial, :venous) || error(
+        "vessel tree $(tree_name) role must be arterial or venous")
+    flow_orientation in (:away_from_root, :toward_root) || error(
+        "vessel tree $(tree_name) flow_orientation must be away_from_root or toward_root")
+    expected = role === :arterial ? :away_from_root : :toward_root
+    flow_orientation === expected || error(
+        "vessel tree $(tree_name) has role $(role) but flow_orientation " *
+        "$(flow_orientation); expected $(expected)")
+    return role, flow_orientation
+end
+
 function load_organ_config(path::AbstractString)
     cfg = TOML.parsefile(path)
 
@@ -120,6 +181,14 @@ function load_organ_config(path::AbstractString)
 
     vessel_trees = VesselTreeSpec[]
     for vt in cfg["vessel_trees"]
+        role = _parse_enum(get(vt, "role", "arterial"),
+            (:arterial, :venous), "vessel_trees.role")
+        default_flow = role === :arterial ? "away_from_root" : "toward_root"
+        flow_orientation = _parse_enum(
+            get(vt, "flow_orientation", default_flow),
+            (:away_from_root, :toward_root),
+            "vessel_trees.flow_orientation")
+        _validate_vessel_role(role, flow_orientation, vt["name"])
         push!(vessel_trees, VesselTreeSpec(
             vt["name"],
             Vector{String}(vt["surface_names"]),
@@ -129,6 +198,9 @@ function load_organ_config(path::AbstractString)
             Float64(get(vt, "root_capacity_diameter_cm", 0.0)),
             _parse_root_capacity_diameter_mode(get(vt, "root_capacity_diameter_mode", "proximal_root_segment")),
             Float64(get(vt, "root_diameter_override_cm", 0.0)),
+            role,
+            flow_orientation,
+            String(get(vt, "outlet", get(vt, "root_anchor_surface", ""))),
         ))
     end
 
@@ -155,9 +227,6 @@ function load_organ_config(path::AbstractString)
     capillary_diameter_cm = get(gr, "capillary_diameter_cm", 8e-4)
     # Default terminal_diameter_cm to capillary_diameter_cm if not specified — backwards compat
     terminal_diameter_cm = get(gr, "terminal_diameter_cm", capillary_diameter_cm)
-    subdivision_terminal_diameter_cm = get(gr, "subdivision_terminal_diameter_cm", 0.0)
-    subdivision_max_ld_ratio = get(gr, "subdivision_max_ld_ratio", 25.0)
-    subdivision_clip_below_diameter_cm = get(gr, "subdivision_clip_below_diameter_cm", 0.0)
     max_new_branches_per_tree = get(gr, "max_new_branches_per_tree", 220)
     graph_neighbors = get(gr, "graph_neighbors", 12)
     min_frontier_separation_cm = get(gr, "min_frontier_separation_cm", 0.18)
@@ -172,7 +241,8 @@ function load_organ_config(path::AbstractString)
     coverage_stride = get(gr, "coverage_stride", 2)
     graph_stride = get(gr, "graph_stride", 0)
     coverage_stride > 0 || error("growth.coverage_stride must be positive")
-    graph_stride >= 0 || error("growth.graph_stride must be nonnegative; use 0 to match coverage_stride")
+    graph_stride >= 0 || error(
+        "growth.graph_stride must be nonnegative; use 0 for the full legal-voxel route graph")
     graph_jitter_cm = get(gr, "graph_jitter_cm", 0.0)
     graph_jitter_seed = get(gr, "graph_jitter_seed", 0)
     graph_jitter_seed >= 0 || error("growth.graph_jitter_seed must be nonnegative")
@@ -196,6 +266,43 @@ function load_organ_config(path::AbstractString)
     max_initial_territory_points_per_tree = get(gr, "max_initial_territory_points_per_tree", 1024)
     maintain_initial_territory_floor = get(gr, "maintain_initial_territory_floor", false)
 
+    build = get(cfg, "construction", Dict())
+    construction = ConstructionConfig(
+        _parse_enum(get(build, "objective", "minimum_work"),
+            (:minimum_work, :incremental_vascular_volume),
+            "construction.objective"),
+        Int(get(build, "anchor_candidate_count", 1)),
+        Float64(get(build, "comparable_diameter_ratio", 2.0)),
+        Float64(get(build, "comparable_length_ratio", 4.0)),
+        Bool(get(build, "optimize_branchpoint", true)),
+        _parse_enum(get(build, "gpu_mode", "auto"),
+            (:auto, :cpu, :required), "construction.gpu_mode"),
+        Int(get(build, "gpu_device_count", 1)),
+        Int(get(build, "speculative_batch_size", 1)),
+        Int(get(build, "frontier_refinement_rounds", 0)),
+        Int(get(build, "minimum_frontier_batch", 1)),
+        Bool(get(build, "gpu_conflict_screening", false)),
+        Bool(get(build, "gpu_collision_offload", false)),
+        Int(get(build, "gpu_collision_min_pairs", 512)),
+        _parse_enum(get(build, "gpu_source_offload_mode", "adaptive"),
+            (:never, :adaptive, :always),
+            "construction.gpu_source_offload_mode"),
+        Float64(get(build, "gpu_source_activation_seconds", 0.01)),
+        Bool(get(build, "use_indexed_anchor", true)),
+        Bool(get(build, "use_astar_routing", true)),
+        Bool(get(build, "snap_terminal_to_target", false)),
+        Float64(get(build, "max_terminal_snap_cm", Inf)),
+        Float64(get(build, "max_anchor_gap_cm", 0.0)),
+        Int(get(build, "frontier_candidate_factor", 0)),
+        Bool(get(build, "precompute_target_graph_indices", true)),
+        Float64(get(build, "min_graph_largest_component_fraction", 0.0)),
+        Float64(get(build, "max_unclaimed_target_fraction", 1.0)),
+    )
+    construction.gpu_device_count >= 1 || error(
+        "construction.gpu_device_count must be positive")
+    construction.speculative_batch_size >= 1 || error(
+        "construction.speculative_batch_size must be positive")
+
     seed_points = Dict{String, SVector{3,Float64}}()
     if haskey(cfg, "seed_points")
         for (k, v) in cfg["seed_points"]
@@ -208,8 +315,7 @@ function load_organ_config(path::AbstractString)
         outer_surface, cavity_surfaces,
         vessel_trees, reference_surface,
         voxel_spacing_cm, outer_samples, cavity_samples, dilation_radius, tube_cavity_max_distance_cm, coarse_seed_cm,
-        growth_mode, effective_supply_radius_cm, capillary_diameter_cm, terminal_diameter_cm, subdivision_terminal_diameter_cm,
-        subdivision_max_ld_ratio, subdivision_clip_below_diameter_cm,
+        growth_mode, effective_supply_radius_cm, capillary_diameter_cm, terminal_diameter_cm,
         max_new_branches_per_tree, graph_neighbors, min_frontier_separation_cm,
         max_path_nodes, frontier_batch, murray_gamma, proximal_murray_gamma, murray_transition_diameter_cm, max_segment_length_cm,
         smooth_passes, spline_density, coverage_stride, graph_stride, graph_jitter_cm, graph_jitter_seed, turn_penalty,
@@ -219,6 +325,7 @@ function load_organ_config(path::AbstractString)
         min_hydraulic_score_cm, max_new_branch_resistance_rel, max_terminal_path_resistance_rel,
         blood_viscosity_poise, min_initial_territory_fraction, max_initial_territory_points_per_tree,
         maintain_initial_territory_floor,
+        construction,
         seed_points,
     )
 end

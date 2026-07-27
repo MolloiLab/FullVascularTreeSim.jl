@@ -1,0 +1,148 @@
+# Runtime/accuracy benchmark for the concurrent four-GPU direct constructor.
+# This is not the 2,545,000-bed production acceptance run.
+
+[organ]
+name = "coronary_full_vascular_benchmark_512"
+nrb_path = "/media/molloi-lab/2TB4/Artin/full_vascular_heart_8um/input/vmale50_heart.nrb"
+coordinate_scale = 0.1
+
+[surfaces]
+outer = "dias_pericardium"
+reference = "dias_aorta"
+cavities = [
+    "dias_lv_0", "dias_lv_1", "dias_lv_2", "dias_lv_3", "dias_lv_4",
+    "dias_la", "dias_ra", "dias_rv", "dias_pul_art", "dias_aorta",
+    "dias_sup_vc", "dias_inf_vc",
+]
+
+[[vessel_trees]]
+name = "LAD"
+surface_names = ["dias_lad1", "dias_lad2", "dias_lad3"]
+color = "#d62728"
+root_anchor_surface = "dias_aorta"
+root_capacity_diameter_cm = 0.37
+role = "arterial"
+flow_orientation = "away_from_root"
+outlet = "aorta"
+
+[[vessel_trees]]
+name = "LCX"
+surface_names = ["dias_lcx"]
+color = "#ff7f0e"
+root_anchor_surface = "dias_aorta"
+root_capacity_diameter_cm = 0.34
+role = "arterial"
+flow_orientation = "away_from_root"
+outlet = "aorta"
+
+[[vessel_trees]]
+name = "RCA"
+surface_names = ["dias_rca1", "dias_rca2"]
+color = "#bcbd22"
+root_anchor_surface = "dias_aorta"
+root_capacity_diameter_cm = 0.39
+role = "arterial"
+flow_orientation = "away_from_root"
+outlet = "aorta"
+
+[[vessel_trees]]
+name = "CoronaryVenousSystem"
+surface_names = ["dias_cor_vein1", "dias_cor_vein2"]
+color = "#1f77b4"
+root_anchor_surface = "dias_ra"
+root_capacity_diameter_mode = "proximal_root_segment"
+role = "venous"
+flow_orientation = "toward_root"
+outlet = "right_atrium_via_cor_vein1_junction"
+
+[domain]
+# The production route graph is also 1.6 mm: 0.02 cm voxels times stride 8.
+# This benchmark uses 0.04 cm audit voxels times stride 4 to bound setup cost.
+voxel_spacing_cm = 0.04
+outer_samples = [72, 56]
+cavity_samples = [44, 32]
+dilation_radius = 1
+tube_cavity_max_distance_cm = 2.0
+coarse_seed_cm = [14.085, 21.628, 26.966]
+
+[growth]
+mode = "continue_from_xcat"
+effective_supply_radius_cm = 0.00125
+capillary_diameter_cm = 0.0008
+terminal_diameter_cm = 0.0008
+max_new_branches_per_tree = 4096
+graph_neighbors = 26
+min_frontier_separation_cm = 0.0
+max_path_nodes = 64
+frontier_batch = 4096
+murray_gamma = 3.0
+proximal_murray_gamma = 3.0
+murray_transition_diameter_cm = 1.0e9
+max_segment_length_cm = 0.05
+smooth_passes = 0
+spline_density = 1
+coverage_stride = 1
+graph_stride = 4
+graph_jitter_cm = 0.0
+graph_jitter_seed = 0
+turn_penalty = 0.0
+route_shell_balance_weight = 0.0
+# For the predeclared 640-candidate pool, h scales from the materialized
+# 40-candidate spacing 23.66 mm as h = 23.66*(40/640)^(1/3) = 9.39 mm.
+# The diagnostic gates are ceil(1.25h)=12 mm and ceil(2h)=19 mm.
+target_p95_distance_cm = 1.2
+target_max_distance_cm = 1.9
+
+[construction]
+objective = "minimum_work"
+anchor_candidate_count = 8
+comparable_diameter_ratio = 2.0
+comparable_length_ratio = 4.0
+optimize_branchpoint = true
+gpu_mode = "required"
+gpu_device_count = 4
+speculative_batch_size = 4096
+frontier_refinement_rounds = 4
+minimum_frontier_batch = 256
+gpu_conflict_screening = true
+gpu_collision_offload = true
+gpu_collision_min_pairs = 512
+gpu_source_offload_mode = "always"
+gpu_source_activation_seconds = 0.0
+use_indexed_anchor = true
+use_astar_routing = true
+snap_terminal_to_target = true
+max_terminal_snap_cm = 0.15
+max_anchor_gap_cm = 0.0
+frontier_candidate_factor = 32
+precompute_target_graph_indices = true
+min_graph_largest_component_fraction = 1.0
+max_unclaimed_target_fraction = 0.0
+
+[full_vascular]
+bed_count = 512
+bed_candidate_multiplier = 1.25
+demand_quadrature_count = 100000
+demand_sampling_method = "bcc"
+arterial_terminal_diameter_cm = 0.0008
+venous_terminal_diameter_cm = 0.0008
+minimum_exchange_gap_cm = 0.0008
+bed_orientation_candidates = 32
+bifurcation_search_hops = 8
+bifurcation_candidate_count = 64
+construction_order = "arteries_then_veins_decreasing_demand"
+equal_terminal_flow_required = true
+venous_xcat_identifier_mapping_validated = true
+require_provisional_venous_mapping_acknowledgement = false
+venous_outlet_max_distance_cm = 0.05
+venous_validation_evidence = "venous_validation_20260722_1300/venous_validation_evidence.toml"
+route_graph_require_six_face_connectivity = true
+checkpoint_interval_seconds = 300.0
+checkpoint_keep = 4
+write_viewer = false
+
+[provenance]
+expected_nrb_sha256 = "6a082f348528320e6151f65384acf0fe66b48e7095ebd510e342c8a1aa07de75"
+cardiac_phase = "diastolic"
+venous_anatomical_status = "validated_connected_coronary_venous_input_without_subtype_names"
+model_status = "four_gpu_runtime_accuracy_benchmark_not_production_acceptance"

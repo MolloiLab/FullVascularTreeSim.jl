@@ -12,176 +12,50 @@ function _right_leg_test_domain(mask::BitArray{3}, origin::SVector{3, Float64}; 
         dummy_grid, VascularTreeSim.PointCloudGrid[])
 end
 
-@testset "right-leg final terminal supply radius" begin
+@testset "right-leg construction-only contract" begin
     example_source = read(joinpath(
         @__DIR__, "..", "examples", "right_leg_xcat_50um_gpu.jl"), String)
-    @test !occursin("final_geometry_supply_radius_cm", example_source)
-    launcher_source = read(joinpath(
-        @__DIR__, "..", "scripts", "launch_right_leg_original_style_8um_full.sh"), String)
-    @test occursin("VTS_CONSTRUCTION_QUOTA", launcher_source)
-    @test RIGHT_LEG_50UM_CONSTRUCTION_QUOTA == 66
-    @test RIGHT_LEG_50UM_EXPLICIT_TERMINAL_UM ==
-        8.0 * cbrt(RIGHT_LEG_50UM_CONSTRUCTION_QUOTA)
-    @test demand_conditioned_subdivision_capacity(
-        RIGHT_LEG_50UM_EXPLICIT_TERMINAL_UM / 1.0e4,
-        8.0 / 1.0e4;
-        gamma=3.0,
-        proximal_gamma=2.0,
-        transition_diameter_cm=0.02) == 66
-    @test isnothing(enforce_construction_quota(66, 66))
-    @test isnothing(enforce_construction_quota(64, 66; active=false))
-    @test_throws ErrorException enforce_construction_quota(64, 66)
-    binary16_growth_cm = (8.0 * cbrt(16.0)) / 1.0e4
-    final8_cm = 8.0 / 1.0e4
-    binary16_factor = subdivision_leaf_factor(
-        binary16_growth_cm, final8_cm; gamma=3.0)
-    @test binary16_factor == 16
-    capacity17_growth_cm = final8_cm * cbrt(17.0)
-    @test demand_conditioned_subdivision_capacity(
-        capacity17_growth_cm, final8_cm;
-        gamma=3.0,
-        proximal_gamma=2.0,
-        transition_diameter_cm=0.02) == 17
-    @test subdivision_leaf_factor(
-        capacity17_growth_cm, final8_cm; gamma=3.0) == 32
-    binary16_growth_count, _ = resolve_growth_target_branches(
-        "20000000", "final_subdivision", binary16_factor, [0.7847],
-        binary16_growth_cm, 3.0, 2.0, 0.02)
-    @test binary16_growth_count == 1_250_000
-    @test projected_final_terminal_count(
-        binary16_growth_count, binary16_factor, 20_000_000,
-        "final_subdivision", "demand_conditioned") == 20_000_000
-    @test projected_final_terminal_count(
-        binary16_growth_count, binary16_factor, 20_000_000,
-        "final_subdivision", "symmetric_murray") == 20_000_000
-    capacity17_growth_count, _ = resolve_growth_target_branches(
-        "20000000", "final_subdivision", 17, [0.7847],
-        capacity17_growth_cm, 3.0, 2.0, 0.02)
-    @test capacity17_growth_count == 1_176_471
-    capacity64_growth_count, _ = resolve_growth_target_branches(
-        "20000000", "final_subdivision", 64, [0.7847],
-        final8_cm * cbrt(64.0), 3.0, 2.0, 0.02;
-        minimum_routed_branches=1_176_471)
-    @test capacity64_growth_count == 1_176_471
-    bounded_capacity64_growth_count, _ = resolve_growth_target_branches(
-        "131712", "final_subdivision", 64, [0.7847],
-        final8_cm * cbrt(64.0), 3.0, 2.0, 0.02;
-        minimum_routed_branches=7_748)
-    @test bounded_capacity64_growth_count == 7_748
-    @test_throws ErrorException resolve_growth_target_branches(
-        "131712", "final_subdivision", 64, [0.7847],
-        final8_cm * cbrt(64.0), 3.0, 2.0, 0.02;
-        minimum_routed_branches=-1)
-    @test !requires_exact_routed_branch_count(
-        "final_subdivision", "demand_conditioned", true)
-    @test requires_exact_routed_branch_count(
-        "final_subdivision", "symmetric_murray", true)
-    @test requires_exact_routed_branch_count(
-        "final_subdivision", "demand_conditioned", false)
-    @test !requires_exact_routed_branch_count(
-        "explicit", "demand_conditioned", true)
+    engine_source = read(joinpath(
+        @__DIR__, "..", "src", "growth_engine.jl"), String)
+    flow_source = read(joinpath(
+        @__DIR__, "..", "src", "flow_export.jl"), String)
 
-    full_capacity_contract = validate_routed_capacity_contract(
-        1_176_471, 364_457, 20_000_000, 66;
-        allow_capacity_limited_target=true)
-    @test full_capacity_contract.routed_branch_cap == 364_457
-    @test full_capacity_contract.capacity_limited
-    @test full_capacity_contract.aggregate_final_capacity == 24_054_162
-    ordinary_capacity_contract = validate_routed_capacity_contract(
-        100, 200, 6_600, 66)
-    @test ordinary_capacity_contract.routed_branch_cap == 100
-    @test !ordinary_capacity_contract.capacity_limited
-    @test_throws ErrorException validate_routed_capacity_contract(
-        1_176_471, 364_457, 20_000_000, 66)
-    @test_throws ErrorException validate_routed_capacity_contract(
-        1_176_471, 300_000, 20_000_000, 66;
-        allow_capacity_limited_target=true)
-    @test_throws ErrorException validate_routed_capacity_contract(
-        100, 200, 20_000, 66)
+    @test RIGHT_LEG_50UM_CONSTRUCTION_QUOTA == 1
+    @test RIGHT_LEG_50UM_EXPLICIT_TERMINAL_UM == 8.0
+    @test target_branch_count_mode_from_env(false) == "explicit"
+    @test occursin("Post-growth geometry modification: disabled", example_source)
+    @test !occursin("prepare_demand_plan_with_growth_closure!", flow_source)
+    @test !occursin("_capacity_repair_frontiers", engine_source)
+    @test !occursin("_growth_terminal_capacity_closure", engine_source)
+    @test !occursin("prescribed_anchor_vertex", engine_source)
+    @test !isfile(joinpath(
+        @__DIR__, "..", "scripts", "replay_streamed_subdivision_checkpoint.jl"))
 
-    local_plan = (
-        capacity_reassigned_targets=0,
-        max_territory_projection_cm=0.001,
-        max_demand_endpoint_offset_cm=0.002,
-    )
-    @test assert_demand_plan_locality(local_plan, 0.01) == local_plan
-    @test_throws ErrorException assert_demand_plan_locality((
-        capacity_reassigned_targets=1,
-        max_territory_projection_cm=0.0,
-        max_demand_endpoint_offset_cm=0.0,
-    ), 0.01)
-    @test_throws ErrorException assert_demand_plan_locality((
-        capacity_reassigned_targets=0,
-        max_territory_projection_cm=0.0101,
-        max_demand_endpoint_offset_cm=0.0,
-    ), 0.01)
-    @test_throws ErrorException assert_demand_plan_locality((
-        capacity_reassigned_targets=0,
-        max_territory_projection_cm=0.0,
-        max_demand_endpoint_offset_cm=0.0101,
-    ), 0.01)
-    @test_throws ErrorException assert_demand_plan_locality(local_plan, -0.01)
+    root_diameters = [0.08]
+    @test resolve_growth_target_branches(
+        "12", "explicit", root_diameters, 0.01, 3.0, 3.0, Inf) ==
+        (12, 12)
 
-    growth_terminal_cm = 200.0 / 1.0e4
-    final_terminal_cm = 8.0 / 1.0e4
-    factor = subdivision_leaf_factor(growth_terminal_cm, final_terminal_cm; gamma=3.0)
-    @test factor == 16384
-
-    target_branches, requested = resolve_growth_target_branches(
-        "20000000",
-        "final_subdivision",
-        factor,
-        [0.7847],
-        growth_terminal_cm,
-        3.0,
-        2.0,
-        growth_terminal_cm)
-    @test requested == 20_000_000
-    @test target_branches == 1221
-
-    projected_final_terminals = projected_final_terminal_count(
-        target_branches, factor, requested, "final_subdivision",
-        "demand_conditioned")
-    final_radius_cm, final_basis = resolve_effective_supply_radius(
-        "auto",
-        12_909.839,
-        projected_final_terminals;
-        count_basis="projected final terminal count")
-    routed_radius_cm, _ = resolve_effective_supply_radius(
-        "auto",
-        12_909.839,
-        target_branches;
-        count_basis="routed growth terminal count")
-
-    @test projected_final_terminals == 20_000_000
-    @test final_radius_cm * 10.0 ≈ 0.536 atol=0.001
-    @test routed_radius_cm * 10.0 ≈ 13.616 atol=0.001
-    @test occursin("projected final terminal count", final_basis)
-
-    chain_sum_cm = subdivision_chain_diameter_sum_cm(growth_terminal_cm, final_terminal_cm; gamma=3.0)
-    ld_auto, ld_basis = resolve_subdivision_ld_ratio(
-        "auto_equal_volume",
-        growth_terminal_cm,
-        final_terminal_cm,
-        3.0,
-        final_radius_cm,
-        factor)
-    @test chain_sum_cm > 0.0
-    @test ld_auto ≈ (final_radius_cm * cbrt(Float64(factor))) / chain_sum_cm
-    @test 17.0 < ld_auto < 20.0
-    @test occursin("equal-volume", ld_basis)
-
-    ld_explicit, ld_explicit_basis = resolve_subdivision_ld_ratio(
-        "12.5",
-        growth_terminal_cm,
-        final_terminal_cm,
-        3.0,
-        final_radius_cm,
-        factor)
-    @test ld_explicit == 12.5
-    @test occursin("explicit", ld_explicit_basis)
+    coverage = [
+        0.0 0.0 0.0
+        2.0 0.0 0.0
+    ]
+    outlets = reshape([0.0, 0.0, 0.0], 1, 3)
+    outlet_audit = planned_outlet_coverage_audit(
+        coverage, outlets, 2.0; use_gpu=false)
+    @test outlet_audit.p50_cm == 1.0
+    @test outlet_audit.p95_cm ≈ 1.9
+    @test outlet_audit.maximum_cm == 2.0
+    @test outlet_audit.passed
+    @test outlet_audit.minimum_audit_load == 2
+    @test outlet_audit.minimum_site_separation_cm == Inf
+    failed_separation_audit = planned_outlet_coverage_audit(
+        coverage, [0.0 0.0 0.0; 0.1 0.0 0.0], 2.0;
+        use_gpu=false, required_minimum_separation_cm=0.2)
+    @test failed_separation_audit.coverage_passed
+    @test !failed_separation_audit.separation_passed
+    @test !failed_separation_audit.passed
 end
-
 @testset "right-leg aligned target quadrature" begin
     target = _right_leg_test_domain(trues(4, 1, 1), SVector(0.0, 0.0, 0.0))
     muscle_mask = trues(6, 1, 1)
@@ -221,6 +95,81 @@ end
     resting = parse_target_demand_weights(default_target_demand_weights_spec("resting_metabolic_proxy"))
     @test resting["muscle"] == 1.0
     @test resting["nonmuscle_soft"] ≈ 12 / 13
+end
+
+@testset "right-leg root-reachable route normalization" begin
+    route_mask = falses(6, 3, 1)
+    route_mask[1:4, 2, 1] .= true
+    route_mask[6, 3, 1] = true
+    target = _right_leg_test_domain(copy(route_mask),
+        SVector(0.0, 0.0, 0.0))
+    root_path = XCATSeedPath(
+        "root_artery", [1, 2],
+        SVector{3, Float64}[
+            SVector(0.05, 0.15, 0.05),
+            SVector(0.25, 0.15, 0.05)],
+        [0.1, 0.1])
+    connected_path = XCATSeedPath(
+        "connected_artery", [1, 2],
+        SVector{3, Float64}[
+            SVector(0.25, 0.15, 0.05),
+            SVector(0.35, 0.15, 0.05)],
+        [0.05, 0.05])
+
+    retained_target, retained_route, audit =
+        normalize_root_reachable_route_domain(
+            target, route_mask,
+            SVector(0.0, 0.0, 0.0), SVector(0.1, 0.1, 0.1),
+            root_path, [root_path, connected_path];
+            max_removed_fraction=0.25)
+    @test count(retained_route) == 4
+    @test count(retained_target.mask) == 4
+    @test !retained_route[6, 3, 1]
+    @test audit.connectivity == "face_6"
+    @test audit.route_voxels_removed == 1
+    @test audit.target_voxels_removed == 1
+    @test audit.route_removed_fraction == 0.2
+    crossing_path = XCATSeedPath(
+        "crossing_artery", [1, 2],
+        SVector{3, Float64}[
+            SVector(-0.05, 0.15, 0.05),
+            SVector(0.45, 0.15, 0.05)],
+        [0.05, 0.05])
+    @test _path_touches_mask_component(
+        crossing_path, retained_route,
+        SVector(0.0, 0.0, 0.0), SVector(0.1, 0.1, 0.1))
+    mktempdir() do directory
+        audit_path = write_route_component_audit_csv(
+            joinpath(directory, "route_component.csv"), audit)
+        rows = readlines(audit_path)
+        @test length(rows) == 2
+        @test occursin("route_voxels_removed", rows[1])
+        @test occursin("root_artery", rows[2])
+    end
+
+    @test_throws ErrorException normalize_root_reachable_route_domain(
+        target, route_mask,
+        SVector(0.0, 0.0, 0.0), SVector(0.1, 0.1, 0.1),
+        root_path, [root_path]; max_removed_fraction=0.1)
+
+    disconnected_path = XCATSeedPath(
+        "disconnected_artery", [1, 2],
+        SVector{3, Float64}[
+            SVector(0.55, 0.25, 0.05),
+            SVector(0.55, 0.25, 0.05)],
+        [0.05, 0.05])
+    @test_throws ErrorException normalize_root_reachable_route_domain(
+        target, route_mask,
+        SVector(0.0, 0.0, 0.0), SVector(0.1, 0.1, 0.1),
+        root_path, [root_path, disconnected_path];
+        max_removed_fraction=0.25)
+
+    example_source = read(joinpath(
+        @__DIR__, "..", "examples", "right_leg_xcat_50um_gpu.jl"), String)
+    @test occursin(
+        "mark_paths_in_mask!(route_mask, fixed_artery_paths", example_source)
+    @test !occursin(
+        "mark_paths_in_mask!(route_mask, selected_fixed_paths", example_source)
 end
 
 @testset "right-leg validation target ROI" begin

@@ -3,6 +3,38 @@
 This register separates facts supplied to the simulator from equations,
 numerical approximations, empirical hypotheses, and unsupported claims.
 
+## Active full-coronary construction boundary
+
+The active heart workflow is
+`examples/run_coronary_full_vascular.jl`. It constructs predicted arteries and
+veins directly at the requested terminal diameter. The older compact-growth,
+demand-conditioned subdivision, streamed subdivision, post-split, and repair
+entries below are retained as historical evidence for prior arterial runs; they
+are not active mechanisms in the full-coronary reference.
+
+| Item | Class | Active treatment | Consequence |
+|---|---|---|---|
+| Fixed coronary arteries and veins | Supplied input | XCAT centerlines and radii are immutable | Fixed geometry is not optimized or rescaled |
+| `dias_cor_vein1/2` identity | Validated input role; unresolved subtype names | Exact-hash audit accepts one connected fixed coronary venous system: `cor_vein1` reaches the sampled RA surface within 0.214 mm and `cor_vein2` reaches `cor_vein1` within 0.315 mm | Flow is rooted at the interior `cor_vein1`/RA junction; numbering still cannot support great/middle/small cardiac-vein claims |
+| Arterial/venous role | Explicit model state | Arteries flow away from geometric root; veins are constructed outward but flow toward root | Storage direction cannot be interpreted as physiological flow |
+| Direct terminal construction | Reference numerical method | Final subtree load and Murray radius are known before routing | No subdivision, relocation, pruning, repair, or post-construction geometry mutation |
+| Murray exponent and equal terminal flow | Mechanistic hypothesis and boundary condition | Declared exponent; equal-flow discrete bed quadrature required | Nonuniform measured perfusion is not represented until weighted Murray propagation is validated |
+| Perfusion-bed center | Numerical quadrature | Prescribed before growth | Not an observed capillary or anatomical terminal |
+| Infeasible bed candidates | Deterministic preconstruction exclusion | A bounded oversized BCC pool is traversed by a full-cycle coprime stride; centers intersecting fixed capsules or lacking a legal tangent pair are rejected unchanged until the exact declared count is reached | Avoids BCC scan-prefix truncation but does not prove uniformity; the independent coverage quadrature remains mandatory |
+| Artery–vein bed endpoints | Geometric boundary condition | Tangent-plane symmetric pair with separation \(r_a+r_v+g\) | The unresolved gap is not a direct vascular edge or calibrated capillary plexus |
+| Arterial/venous territories | Deterministic prior | Independent weighted nearest-fixed-centerline partitions | Supply and drainage owners may differ; this is not measured perfusion or drainage |
+| Coverage acceptance | Numerical audit | Independent volume quadrature, separate from outlet sites | Planning sites cannot certify their own p95 coverage |
+| Cross-network exclusion | Hard geometric constraint | Exact radius-sum capsule distance; fixed–fixed input overlaps reported separately | Any overlap involving predicted geometry fails the run |
+| Unserved outlet access | Prospective construction constraint | Every pending role-specific terminal across all arterial and venous networks reserves its own final-radius lumen; every prospective edge must remain at least the sum of its radius and the reserved outlet radius away | Earlier branches cannot make later prescribed sites infeasible by occupying their endpoints, including an artery blocking a future venous outlet or vice versa |
+| Bifurcation feasible-set radius | Declared numerical bound | Minimum-work graph candidates are ranked within a finite hop neighborhood and capped before exact prospective parent/daughter clearance tests | A wider bound searches more legal constructions but does not relax physics; exhaustion fails closed and does not prove continuum infeasibility |
+| Stored-segment domain identity | Numerical representation invariant | Every prospective path is densified to the configured stored segment length and each exact subsegment must pass the final voxel traversal before commit; simultaneous face crossings use a fixed spatial roundoff bound in voxel coordinates | Prevents segment-length-dependent boundary classification or a legal unsplit chord from hiding a stored-subsegment failure; candidates are rejected, never repaired |
+| Coupled construction order | Deterministic numerical choice | Arteries, then veins, each by decreasing assigned demand | Collision-safe and reproducible but not a simultaneous global optimum |
+| GPU execution | Exactness-preserving acceleration | The current tree and every immutable external artery/vein obstacle are mirrored on each configured CUDA device. A route edge bypasses CPU collision work only when conservative local and external screens are both negative; CPU confirms ambiguous/positive results and repeats every exact precommit predicate | GPU-first does not mean every graph transaction is device-resident; a negative is valid only for a complete, synchronized obstacle epoch |
+| Concurrent hierarchy batches | Declared numerical construction policy | Up to the configured batch size is prepared from one frozen accepted-tree snapshot; an exact variable-radius proposal conflict graph and deterministic maximal independent set precede serial exact commits | Batch size can change legal morphology and runtime but cannot relax topology, Murray, domain, outlet, or capsule invariants; it is checkpoint-contract state |
+| Incremental hierarchy checkpoint | Exact numerical representation | Immutable contract and root-tree bases, SHA-256 site-permutation shards, append-only tree deltas, and compact dynamic range records; load reconstructs topology and audits the chain | Total tree bytes are approximately linear in accepted geometry, and a missing, altered, or discontinuous shard fails closed |
+| 0.5 mm p95 target | User/model acceptance input | Independent spatial coverage gate | Not a measured diffusion radius or physiological length scale |
+| Lumped exchange resistance/compliance | Not implemented | Bed geometry and ownership only | Geometry CSV cannot support quantitative pressure, flow, or contrast timing without a downstream calibrated model |
+
 ## Classification
 
 | Item | Class | Current treatment | Consequence |
@@ -33,15 +65,18 @@ numerical approximations, empirical hypotheses, and unsupported claims.
 | Symmetric subdivision | Optional sensitivity approximation | Binary Murray angle, diameter, and configured L/D | Not used by the 8um reference model |
 | Boundary-constrained subdivision | Deterministic geometric constraint | Keep the original Murray axis when legal; otherwise max-min steer toward local route-mask interior | Boundary steering is not a measured remodeling law and is reported separately |
 | Uniform soft-tissue demand | Neutral prior | Equal demand per target voxel | Not a measured tissue perfusion map |
+| Coronary ideal refinement sites | Deterministic numerical proposals | Farthest-demand-site centers request useful compact growth, but carry no independent flow or tissue weight. Any nonempty subset that passes exact fixed-XCAT, domain, topology, finite-radius collision, and Murray gates may be retained; the complete hashed demand is repartitioned and nearest-terminal capacity and p95/maximum gates are recomputed after each round | The 2,545,000 BCC demand sites are conserved, while proposal cardinality is not. Nearest ownership may change nonmonotonically, so improvement is never assumed; zero admitted branches or a failed final gate stops the run |
+| Compact coronary coverage observable | Mathematical necessity plus numerical construction rule | Weighted nearest complete centerline selects the LAD/LCX/RCA owner, but distance to that owner's predicted compact terminal tips selects growth frontiers and supplies the compact p95/maximum stop rule. A tree with no predicted tip may use centerline distance only to rank a deterministic seed and has infinite terminal coverage. Terminal-coverage transactions must add exactly one predicted tip | Since terminal tips are a subset of the centerline, centerline distance is only a lower bound and cannot certify that a distal bed can reach the tissue. The exact BCC nearest-terminal audit remains the acceptance gate, so the sparse growth quadrature is not promoted to biological demand |
 | Weighted demand profiles | Empirical user prior | Off in reference model | Requires external calibration and provenance |
 | Constant blood viscosity | Simplified physics | Optional audit only; no reference geometry weight | Inadequate for small-vessel quantitative flow |
 | Poiseuille resistance | Idealized physics | Straight rigid circular segment audit | Omits pulsatility, compliance, entrance, network rheology |
-| Route graph | Numerical approximation | 1mm voxel-center graph, local 26-neighbor first shell; growth uses lazy exact edge removal and demand routing removes edges that fail exact finite-radius capsule clearance | Lazy validation changes search cost, not admissibility: each proposed shortest path is audited exactly and every failed iteration removes at least one proved-illegal edge; route location cannot claim 8um spatial resolution |
+| Route graph | Numerical approximation | 1mm block graph plus one representative for every within-block six-face tissue component. Legal Euclidean edges are unioned, and remaining quotient groups are connected only by deterministic positive-face-adjacent voxel-center portal paths. Initial coronary construction and refinement use multi-source lazy A* and remove graph edges that fail exact finite-radius capsule clearance | Every six-face tissue path projects to the represented block-component quotient; the constructor fails unless the final graph has one component and zero targets are unreachable. Lazy obstacle rerouting terminates because every retry removes at least one proved-illegal edge from a finite graph. Whole-path self-clearance, connected-parent exit, Murray expansion, and topology remain transactional post-search gates; route location cannot claim 8um spatial resolution |
+| Accepted compact-scaffold checkpoint | Reproducibility/evidence contract | Written only after coverage, topology, immutable-XCAT geometry, Murray capacity, and domain-capsule audits pass; refuses overwrite of completed or partial artifacts and records its class, acceptance basis, round, branch counts, tree payload, and SHA-256 | A later refinement falsification preserves the last accepted scientific stage without promoting the failed final model or deleting diagnostic evidence |
 | Persistent routing and radius caches | Exact numerical optimization | One-live-label indexed A* heap; retain only graph edges already proved blocked under the monotone accepted obstacle union; reuse exact radii and maxima only until the next accepted branch, then refresh | Adds no biological assumption and changes no clearance threshold. Equal-cost A* ties may select a different minimum-cost route, so acceptance is based on invariant and metric equivalence rather than byte identity |
 | NURBS sampling 48x48 | Numerical approximation | Explicit launch parameter | Surface/centerline error depends on source and sampling |
-| Full-edge domain sampling | Numerical containment test | Step no larger than half minimum voxel spacing | Containment is with respect to voxel mask, not continuous tissue truth |
-| Frontier target quadrature | Numerical approximation | Deterministic, up to 20M points | Convergence must be checked when reduced |
-| Same-batch spacing | Numerical stabilization | Routed supply radius | Prevents redundant stale-distance choices |
+| Exact centerline voxel traversal | Numerical containment theorem for the declared mask | The mask geometry is the union of closed foreground voxel cubes. Deterministic 3-D grid traversal checks both endpoints, every grid-plane event, and every open parameter interval, including all adjacent closed cubes for a coordinate on a shared plane; growth, splitting, graph routing, and audit share the predicate, and affected split transactions roll back on failure | Proves centerline containment and collinear-subdivision invariance without an orientation-dependent half-open face/edge/corner choice. It does not prove positive-radius containment or remove XCAT surface/voxelization error |
+| Frontier target quadrature | Numerical approximation | Deterministic, up to 20M points; the coronary reference exhaustively orders every eligible owned construction site before a no-progress stop is permitted | Exhaustion certifies only the finite declared sites and route graph. Continuum feasibility and convergence still require resolution sensitivity |
+| Same-batch spacing | Numerical stabilization | Routed supply radius, applied only between already accepted target sites | Prevents redundant stale-distance choices without allowing a rejected proposal to hide a nearby feasible proposal; a zero-acceptance exhaustive round has no spacing skips |
 | Post-hoc route repair | Unsupported for reference | Disabled; fail-closed audit | Opt-in outputs are experimental only |
 | Hydraulic composite ranking | Uncalibrated objective | All weights zero in reference | May be used only as labeled sensitivity experiment |
 | Turn penalty | Invalid with node-only state | Required zero | Directed-edge state needed before use |
@@ -67,5 +102,6 @@ Even after all gates pass, the output must not be described as:
 - evidence of clinical safety or diagnostic performance.
 
 The defensible claim is narrower: the result is a reproducible, physically and
-mathematically constrained arterial-tree hypothesis conditioned on supplied
-XCAT anatomy, declared parameters, and a voxelized target domain.
+mathematically constrained coronary arterial–venous geometry hypothesis
+conditioned on supplied XCAT anatomy, declared parameters, and a voxelized
+target domain. Quantitative coupled hemodynamics are not yet implemented.

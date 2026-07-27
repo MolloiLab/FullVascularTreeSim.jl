@@ -1,0 +1,177 @@
+# Production coronary arterial prediction from the vmale50 XCAT heart.
+#
+# This configuration produces three rooted arterial trees (LAD, LCX, RCA) for
+# FlowContrastSim. It does not yet predict coronary veins or claim a closed
+# artery-capillary-vein circulation. Supplied XCAT centerlines and diameters are
+# immutable inputs; clinical inlet diameters below are capacity priors only.
+
+[organ]
+name = "coronary_8um_flow"
+nrb_path = "/Volumes/Molloilab/XCAT Phantom/vmale50_heart.nrb"
+coordinate_scale = 0.1
+embed_phantom_raw = false
+
+[surfaces]
+outer = "dias_pericardium"
+reference = "dias_aorta"
+cavities = [
+    "dias_lv_0",
+    "dias_lv_1",
+    "dias_lv_2",
+    "dias_lv_3",
+    "dias_lv_4",
+    "dias_la",
+    "dias_ra",
+    "dias_rv",
+    "dias_pul_art",
+    "dias_aorta",
+    "dias_sup_vc",
+    "dias_inf_vc",
+]
+
+[[vessel_trees]]
+name = "LAD"
+surface_names = ["dias_lad1", "dias_lad2", "dias_lad3"]
+color = "#1f77ff"
+root_anchor_surface = "dias_aorta"
+root_capacity_diameter_cm = 0.37
+root_diameter_override_cm = 0.0
+
+[[vessel_trees]]
+name = "LCX"
+surface_names = ["dias_lcx"]
+color = "#e3342f"
+root_anchor_surface = "dias_aorta"
+root_capacity_diameter_cm = 0.34
+root_diameter_override_cm = 0.0
+
+[[vessel_trees]]
+name = "RCA"
+surface_names = ["dias_rca1", "dias_rca2"]
+color = "#22aa44"
+root_anchor_surface = "dias_aorta"
+root_capacity_diameter_cm = 0.39
+root_diameter_override_cm = 0.0
+
+[domain]
+voxel_spacing_cm = 0.02
+outer_samples = [96, 72]
+cavity_samples = [56, 40]
+dilation_radius = 1
+tube_cavity_max_distance_cm = 2.0
+coarse_seed_cm = [14.085, 21.628, 26.966]
+
+[growth]
+mode = "continue_from_xcat"
+effective_supply_radius_cm = 0.00125
+capillary_diameter_cm = 0.0008
+# Exact Murray reserve for at most 2^14 terminal leaves at 8 um under gamma=3.
+# This is a hard local capacity bound, not a request to fill every terminal to
+# capacity. The demand quadrature below determines the actual outlet count.
+terminal_diameter_cm = 0.02031873346519295
+subdivision_terminal_diameter_cm = 0.0008
+# Every predicted post-growth daughter is constrained to myocardium. The
+# inherited 50 um threshold could let a larger daughter leave the domain and
+# make its later small daughter begin outside, which fails the exact audit.
+subdivision_clip_below_diameter_cm = 0.0
+subdivision_max_ld_ratio = 25.0
+max_new_branches_per_tree = 200000
+graph_neighbors = 16
+min_frontier_separation_cm = 0.015
+max_path_nodes = 20
+frontier_batch = 28
+murray_gamma = 3.0
+max_segment_length_cm = 0.1
+smooth_passes = 20
+spline_density = 5
+coverage_stride = 4
+# 5 * 0.02 cm = 1 mm graph spacing, matching the validated finite-radius
+# routing scale used by the serious reference workflow.
+graph_stride = 5
+# Deterministic voxel-selected graph nodes. The inherited 0.08 cm random
+# perturbation was removed after the registered convergence experiment showed
+# worse connectivity and no physical or biological interpretation.
+graph_jitter_cm = 0.0
+graph_jitter_seed = 0
+turn_penalty = 0.0
+# The compact 203.187 um scaffold is not itself the 8 um terminal bed. The sum
+# of fourteen hypothetical L/D=12 Murray levels is 0.9011382559 cm. We retain
+# that as a conservative Euclidean construction envelope, not as the geometry
+# generator: the actual distal hierarchy is routed to deterministic myocardial
+# demand points and audited independently.
+target_p95_distance_cm = 0.901138255932135
+target_max_distance_cm = 1.80227651186427
+max_stall_rounds = 0
+stall_warmup_rounds = 0
+blood_viscosity_poise = 0.035
+
+[coronary_flow_run]
+domain_component_policy = "largest_six_face_component"
+minimum_largest_domain_component_fraction = 0.99
+expected_nrb_sha256 = "6a082f348528320e6151f65384acf0fe66b48e7095ebd510e342c8a1aa07de75"
+required_tree_names = ["LAD", "LCX", "RCA"]
+required_final_terminal_diameter_um = 8.0
+subdivision_mode = "demand_conditioned"
+coverage_basis = "demand_conditioned_construction_envelope"
+subdivision_length_to_diameter = 12.0
+# This legacy orientation count is accepted by the shared streaming API but is
+# not used to place demand-conditioned branches.
+subdivision_clip_orientation_attempts = 64
+# Mittal et al. (Ann Biomed Eng 2005, doi:10.1007/s10439-005-5758-z)
+# reconstructed porcine RCA/LAD/LCX trees with the following reported segment
+# counts. Until a validated human whole-tree count is supplied, production uses
+# their sum converted to a binary-equivalent outlet count, floor((S+1)/2), as a
+# declared morphometric prior. It is not labelled human ground truth.
+morphometric_reference_segments_by_tree = { LAD = 2040000, LCX = 1150000, RCA = 1900000 }
+demand_target_count = 2545000
+require_morphometric_target_count = true
+demand_sampling_method = "bcc"
+# A point may not be moved to a non-nearest compact terminal to cure capacity
+# overload. If this fails, the scaffold must be refined and growth rerun.
+maximum_nearest_demand_reassignments = 0
+# Boundary/collision projection of an outlet is limited to one equal-volume
+# spherical supply radius, derived from XCAT myocardium volume / target count.
+maximum_endpoint_offset_supply_radius_multiplier = 1.0
+# Before distal construction, audit the exact nearest-terminal Voronoi cells.
+# If a cell exceeds its hard Murray quota or the declared distance envelope,
+# grow deterministic new compact terminals at farthest violating demand sites
+# and repeat. The round/site limits are resource guards, not relaxed biology.
+demand_guided_compact_refinement = true
+# Complete centerlines define weighted coronary territories, but only predicted
+# compact terminal tips can originate distal demand-conditioned beds.
+compact_coverage_distance_mode = "terminal_tips"
+maximum_demand_refinement_rounds = 4
+maximum_demand_refinement_sites_per_round = 5000
+# Refinement proposals are obstacle-free covering sites, not conserved
+# outlets. Route to the nearest legal coarse-graph voxel with lazy capsule-aware
+# A*, then recompute the exact demand/Voronoi gates. Do not append a straight
+# snap segment that can retrace the final graph edge.
+refinement_use_astar_routing = true
+refinement_snap_terminal_to_proposal = false
+require_coverage_goal = true
+require_zero_unplaceable_subdivision_branches = true
+require_gpu = true
+max_projected_csv_gib = 100.0
+estimated_bytes_per_csv_row = 220
+flow_explicit_min_diameter_um = 8.0
+terminal_path_audit_max_rows = 100000
+# FlowContrastSim creates a separate root for every parent_segment_id=0 row.
+# If growth branches directly at an ostium, prepend a negligible, explicitly
+# numerical 0.1 um inlet so the CSV remains one connected rooted tree.
+virtual_flow_inlet_length_cm = 0.00001
+max_anchor_gap_cm = 0.5
+max_target_graph_snap_cm = 0.5
+min_graph_largest_component_fraction = 0.95
+max_unclaimed_target_fraction = 0.0
+# A connected tissue mask must induce a connected coarse routing graph. The
+# implementation represents every within-block six-face component and inserts
+# only explicit face-adjacent voxel paths needed to connect the quotient.
+require_six_face_connected_route_graph = true
+# Multi-source lazy A* begins only after an exact connected-parent lumen exit
+# and rejects every traversed edge that intersects an existing finite-radius
+# capsule. The same bounded rule is used for initial growth and refinement.
+use_astar_routing = true
+# Exhaust the finite, distance-ordered set of owned coverage sites before
+# declaring a tree physically saturated. Separation is enforced only among
+# accepted sites; rejected farthest sites cannot hide nearby feasible sites.
+exhaustive_frontier_search = true

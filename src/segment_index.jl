@@ -6,6 +6,16 @@ whose bounding box overlaps that cell. Turns O(N_segments) brute-force scans int
 O(~k) lookups where k is the number of segments in nearby cells.
 """
 
+mutable struct SegmentCandidateWorkspace
+    marks::Vector{UInt32}
+    epoch::UInt32
+    candidates::Vector{Int}
+    lock::ReentrantLock
+end
+
+SegmentCandidateWorkspace(segment_count::Int) = SegmentCandidateWorkspace(
+    zeros(UInt32, segment_count), UInt32(0), Int[], ReentrantLock())
+
 struct SegmentSpatialIndex
     cell_size::Float64
     origin::NTuple{3, Float64}
@@ -19,6 +29,7 @@ struct SegmentSpatialIndex
     by::Vector{Float64}
     bz::Vector{Float64}
     padding_cm::Vector{Float64}  # optional per-segment broad-phase padding
+    query_workspaces::Vector{SegmentCandidateWorkspace}
 end
 
 function _seg_cell_idx(idx::SegmentSpatialIndex, x::Float64, y::Float64, z::Float64)
@@ -69,15 +80,20 @@ end
 
 """
     build_segment_index(tree::GrowthTree; cell_size=0.0,
-                        segment_padding_cm=nothing) -> SegmentSpatialIndex
+                        segment_padding_cm=nothing,
+                        spatial_bounds_cm=nothing) -> SegmentSpatialIndex
 
 Build a spatial index over all segments in the tree. If `cell_size` is 0,
 auto-computes a reasonable cell size based on mean segment length. Optional
 per-segment padding expands each indexed bounding box without changing exact
 centerline distances; this supports complete finite-radius capsule broad phases.
+`spatial_bounds_cm=(lo=..., hi=...)` reserves a finite grid envelope for known
+future construction so incremental insertion does not repeatedly rebuild the
+index as the tree expands within that envelope.
 """
 function build_segment_index(tree::GrowthTree; cell_size::Float64=0.0,
-                             segment_padding_cm=nothing)
+                             segment_padding_cm=nothing,
+                             spatial_bounds_cm=nothing)
     nseg = length(tree.segment_start)
     nseg == 0 && return _empty_segment_index()
     padding_cm = segment_padding_cm === nothing ? zeros(Float64, nseg) :
@@ -86,6 +102,18 @@ function build_segment_index(tree::GrowthTree; cell_size::Float64=0.0,
         error("segment_padding_cm must have one value per tree segment")
     all(isfinite(value) && value >= 0.0 for value in padding_cm) ||
         error("segment_padding_cm values must be finite and nonnegative")
+    reserved_lo = nothing
+    reserved_hi = nothing
+    if spatial_bounds_cm !== nothing
+        hasproperty(spatial_bounds_cm, :lo) &&
+            hasproperty(spatial_bounds_cm, :hi) || error(
+            "spatial_bounds_cm must provide `lo` and `hi`")
+        reserved_lo = SVector{3, Float64}(spatial_bounds_cm.lo)
+        reserved_hi = SVector{3, Float64}(spatial_bounds_cm.hi)
+        all(isfinite, reserved_lo) && all(isfinite, reserved_hi) &&
+            all(reserved_lo .< reserved_hi) || error(
+            "segment-index spatial bounds must be finite with lo < hi")
+    end
 
     # Extract endpoints into SoA arrays
     ax = Vector{Float64}(undef, nseg)
@@ -113,6 +141,14 @@ function build_segment_index(tree::GrowthTree; cell_size::Float64=0.0,
         z_max = max(z_max, a[3] + padding, b[3] + padding)
         total_len += sqrt((b[1]-a[1])^2 + (b[2]-a[2])^2 + (b[3]-a[3])^2)
     end
+    if reserved_lo !== nothing
+        x_min = min(x_min, reserved_lo[1])
+        y_min = min(y_min, reserved_lo[2])
+        z_min = min(z_min, reserved_lo[3])
+        x_max = max(x_max, reserved_hi[1])
+        y_max = max(y_max, reserved_hi[2])
+        z_max = max(z_max, reserved_hi[3])
+    end
 
     mean_len = total_len / nseg
     cs = cell_size > 0 ? cell_size : max(mean_len * 3.0, 0.01)
@@ -128,8 +164,11 @@ function build_segment_index(tree::GrowthTree; cell_size::Float64=0.0,
     n_cells = dims[1] * dims[2] * dims[3]
     cells = [Int[] for _ in 1:n_cells]
 
+    query_workspaces = [SegmentCandidateWorkspace(nseg)
+        for _ in 1:max(Threads.nthreads(), 1)]
     idx = SegmentSpatialIndex(
-        cs, origin, dims, cells, ax, ay, az, bx, by, bz, padding_cm)
+        cs, origin, dims, cells, ax, ay, az, bx, by, bz, padding_cm,
+        query_workspaces)
 
     # Insert each segment into all cells its bounding box overlaps
     for s in 1:nseg
@@ -155,7 +194,8 @@ end
 function _empty_segment_index()
     return SegmentSpatialIndex(1.0, (0.0, 0.0, 0.0), (1, 1, 1),
         [Int[]], Float64[], Float64[], Float64[], Float64[], Float64[], Float64[],
-        Float64[])
+        Float64[], [SegmentCandidateWorkspace(0)
+            for _ in 1:max(Threads.nthreads(), 1)])
 end
 
 """
@@ -181,11 +221,37 @@ function _segment_index_aabb_candidates(
     clipped_hi = min.(hi, grid_hi)
     ix0, iy0, iz0 = _seg_cell_idx(idx, clipped_lo...)
     ix1, iy1, iz1 = _seg_cell_idx(idx, clipped_hi...)
-    candidates = BitSet()
-    for iz in iz0:iz1, iy in iy0:iy1, ix in ix0:ix1
-        union!(candidates, idx.cells[_seg_linear_idx(idx, ix, iy, iz)])
+    workspace = idx.query_workspaces[
+        min(Threads.threadid(), length(idx.query_workspaces))]
+    lock(workspace.lock)
+    try
+        segment_count = length(idx.ax)
+        old_mark_count = length(workspace.marks)
+        if old_mark_count < segment_count
+            resize!(workspace.marks, segment_count)
+            fill!(@view(workspace.marks[(old_mark_count + 1):segment_count]),
+                UInt32(0))
+        end
+        if workspace.epoch == typemax(UInt32)
+            fill!(workspace.marks, UInt32(0))
+            workspace.epoch = UInt32(1)
+        else
+            workspace.epoch += UInt32(1)
+        end
+        empty!(workspace.candidates)
+        epoch = workspace.epoch
+        for iz in iz0:iz1, iy in iy0:iy1, ix in ix0:ix1
+            for segment in idx.cells[_seg_linear_idx(idx, ix, iy, iz)]
+                workspace.marks[segment] == epoch && continue
+                workspace.marks[segment] = epoch
+                push!(workspace.candidates, segment)
+            end
+        end
+        sort!(workspace.candidates)
+        return copy(workspace.candidates)
+    finally
+        unlock(workspace.lock)
     end
-    return collect(candidates)
 end
 
 """
@@ -321,6 +387,84 @@ function _indexed_nearest_segment_projection(idx::SegmentSpatialIndex,
 
     best_seg == 0 && return 0, 0.0, point, Inf
     return best_seg, best_t, best_q, sqrt(best_d2)
+end
+
+"""
+Return the exact nearest `maximum_candidates` segment projections satisfying
+`accept_segment(segment, connector_length_cm)`. Grid cells may contain the same
+segment more than once, so segment ids are deduplicated before ranking. The
+expanding search stops only when the grid-distance lower bound proves that no
+unvisited cell can improve the retained set. `maximum_accepted_distance_cm`
+may provide a proven upper bound for the acceptance predicate; fewer than
+`maximum_candidates` are returned when no unseen segment can satisfy it.
+"""
+function _indexed_nearest_segment_projection_candidates(
+        idx::SegmentSpatialIndex, point::SVector{3, Float64};
+        maximum_candidates::Int,
+        maximum_accepted_distance_cm::Float64=Inf,
+        excluded_segments=nothing,
+        accept_segment=(segment, connector_length_cm) -> true)
+    maximum_candidates >= 1 || error(
+        "maximum segment projection candidates must be positive")
+    (isfinite(maximum_accepted_distance_cm) &&
+        maximum_accepted_distance_cm >= 0.0) ||
+        maximum_accepted_distance_cm == Inf || error(
+            "maximum accepted projection distance must be nonnegative or Inf")
+    isempty(idx.ax) && return NamedTuple[]
+    px, py, pz = point
+    cix, ciy, ciz = _seg_cell_idx(idx, px, py, pz)
+    max_ring = _segment_index_max_ring(idx, cix, ciy, ciz)
+    seen = BitSet()
+    candidates = NamedTuple[]
+
+    for ring in 0:max_ring
+        for dz in -ring:ring
+            iz = ciz + dz
+            (iz < 1 || iz > idx.dims[3]) && continue
+            for dy in -ring:ring
+                iy = ciy + dy
+                (iy < 1 || iy > idx.dims[2]) && continue
+                for dx in -ring:ring
+                    max(abs(dx), abs(dy), abs(dz)) == ring || continue
+                    ix = cix + dx
+                    (ix < 1 || ix > idx.dims[1]) && continue
+                    cell = idx.cells[_seg_linear_idx(idx, ix, iy, iz)]
+                    for segment in cell
+                        segment in seen && continue
+                        push!(seen, segment)
+                        excluded_segments !== nothing &&
+                            segment in excluded_segments && continue
+                        d2, t, qx, qy, qz = _point_seg_projection_info(
+                            idx, segment, px, py, pz)
+                        connector_length_cm = sqrt(d2)
+                        accept_segment(segment, connector_length_cm) || continue
+                        push!(candidates, (
+                            segment=segment,
+                            fraction=t,
+                            projection=SVector(qx, qy, qz),
+                            distance_cm=connector_length_cm,
+                            distance2_cm2=d2,
+                        ))
+                    end
+                end
+            end
+        end
+        sort!(candidates; by=item ->
+            (item.distance2_cm2, item.segment))
+        length(candidates) > maximum_candidates &&
+            resize!(candidates, maximum_candidates)
+        unvisited_lower2 = _segment_index_unvisited_distance2(
+            idx, cix, ciy, ciz, ring, px, py, pz)
+        if length(candidates) == maximum_candidates
+            candidates[end].distance2_cm2 < unvisited_lower2 && break
+        end
+        if isfinite(maximum_accepted_distance_cm)
+            distance_guard = maximum_accepted_distance_cm *
+                (1.0 + 64.0 * eps(Float64))
+            unvisited_lower2 > distance_guard^2 && break
+        end
+    end
+    return candidates
 end
 
 function _refresh_segment_index_segment!(idx::SegmentSpatialIndex, tree::GrowthTree, seg_id::Int)

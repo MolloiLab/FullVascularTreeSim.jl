@@ -28,6 +28,7 @@ using LinearAlgebra
 using StaticArrays
 using Statistics
 using Serialization
+using SHA
 using TOML
 import Base.Threads
 
@@ -38,9 +39,14 @@ include("spatial_grid.jl")
 include("domain_builder.jl")
 include("growth_tree.jl")
 include("segment_index.jl")
+include("demand_partition.jl")
+include("construction_policy.jl")
 include("gpu_interface.jl")
+include("growth_batch.jl")
 include("graph_routing.jl")
 include("growth_engine.jl")
+include("planned_hierarchical_growth.jl")
+include("vascular_network.jl")
 include("phantom_extraction.jl")
 include("csv_io.jl")
 include("flow_export.jl")
@@ -49,6 +55,7 @@ include("voxelizer.jl")
 
 # ── Types ──
 export OrganConfig,
+       ConstructionConfig,
        VesselTreeSpec,
        XCATNurbsSurface,
        XCATCenterline,
@@ -57,6 +64,8 @@ export OrganConfig,
        PointCloudGrid,
        VoxelShellDomain,
        GrowthTree,
+       VascularNetwork,
+       PerfusionBed,
        DomainGraph,
        GraphSpatialGrid
 
@@ -86,11 +95,16 @@ export build_voxel_shell_domain_floodfill,
        sample_domain_points,
        shell_distance_components,
        shell_midwall_cost,
-       point_in_domain
+       point_in_domain,
+       restrict_domain_to_seeded_components,
+       retain_seeded_or_fixed_access_components,
+       restrict_domain_to_largest_component
 
 # ── Tree construction ──
 export growth_tree_from_xcat,
        growth_tree_from_seed,
+       reroot_fixed_tree!,
+       ConstructionPolicy,
        murray_diameter_from_terminals,
        murray_terminal_capacity,
        fixed_segment_capacity_audit,
@@ -99,11 +113,7 @@ export growth_tree_from_xcat,
        fixed_segment_geometry_audit,
        assert_fixed_segment_geometry_preserved!,
        tree_topology_audit,
-       assert_tree_topology!,
-       murray_binary_subdivision_levels,
-       murray_symmetric_branch_half_angle,
-       smooth_junction_taper!,
-       subdivide_terminals!
+       assert_tree_topology!
 
 # ── Acceleration ──
 export SegmentSpatialIndex,
@@ -114,6 +124,14 @@ export SegmentSpatialIndex,
 export build_domain_graph,
        growth_domain_audit,
        assert_growth_domain!,
+       constrain_planned_outlets_to_fixed_clearance,
+       grow_planned_hierarchy!,
+       partition_demand_points_by_tree,
+       plan_perfusion_beds,
+       assign_perfusion_bed_networks,
+       growth_collision_obstacle,
+       cross_network_clearance_audit,
+       grow_coupled_vascular_networks!,
        grow_trees_mcp!
 
 # ── Phantom extraction ──
@@ -136,14 +154,14 @@ export voxelize_trees,
 # ── I/O & Visualization ──
 export write_growth_csv,
        write_arterial_growth_csv,
-       prepare_streamed_terminal_subdivision!,
-       write_streamed_subdivided_arterial_csv,
        write_flow_topology_audit_csv,
        write_terminal_path_audit_csv,
        write_root_territory_audit_csv,
        write_diameter_order_audit_csv,
        write_hemodynamic_tree_csv,
        write_terminal_bed_audit_csv,
+       write_full_vascular_csv,
+       write_perfusion_bed_csv,
        growth_viewer_html,
        domain_check_html
 

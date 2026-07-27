@@ -9,6 +9,19 @@ struct PointCloudGrid
     cells::Dict{Int, Vector{Int}}
 end
 
+"""
+Dense-offset representation of `PointCloudGrid` for device kernels. Offsets are
+zero-based so a cell's points occupy
+`(cell_offsets[cell] + 1):cell_offsets[cell + 1]` in `point_indices`.
+"""
+struct FlatPointCloudGrid
+    cell_size::Float64
+    origin::NTuple{3, Float64}
+    dims::NTuple{3, Int32}
+    cell_offsets::Vector{Int32}
+    point_indices::Vector{Int32}
+end
+
 function _point_grid_index(grid::PointCloudGrid, x::Float64, y::Float64, z::Float64)
     ix, iy, iz = _point_grid_coords(grid, x, y, z)
     return ix + (iy - 1) * grid.dims[1] + (iz - 1) * grid.dims[1] * grid.dims[2]
@@ -275,6 +288,142 @@ function _build_point_grid(points::Matrix{Float64}, lo::NTuple{3, Float64}, hi::
         push!(get!(cells, idx, Int[]), i)
     end
     return grid
+end
+
+function _flatten_point_grid(grid::PointCloudGrid, point_count::Int)
+    point_count >= 0 || error("point-grid point count must be nonnegative")
+    point_count <= typemax(Int32) || error(
+        "GPU point-grid indexing supports at most $(typemax(Int32)) sites")
+    all(dimension -> dimension <= typemax(Int32), grid.dims) || error(
+        "GPU point-grid dimensions exceed Int32")
+    cell_count = Base.checked_mul(
+        Base.checked_mul(grid.dims[1], grid.dims[2]), grid.dims[3])
+    cell_count <= typemax(Int32) || error(
+        "GPU point-grid contains $(cell_count) cells, exceeding Int32 indexing")
+
+    offsets = Vector{Int32}(undef, cell_count + 1)
+    indices = Vector{Int32}(undef, point_count)
+    cursor = 1
+    for cell_index in 1:cell_count
+        offsets[cell_index] = Int32(cursor - 1)
+        cell = get(grid.cells, cell_index, nothing)
+        cell === nothing && continue
+        for point_index in cell
+            1 <= point_index <= point_count || error(
+                "point-grid cell contains invalid site index $(point_index)")
+            cursor <= point_count || error(
+                "point-grid contains duplicate site entries")
+            indices[cursor] = Int32(point_index)
+            cursor += 1
+        end
+    end
+    offsets[end] = Int32(cursor - 1)
+    cursor == point_count + 1 || error(
+        "point-grid contains $(cursor - 1) entries for $(point_count) sites")
+    return FlatPointCloudGrid(
+        grid.cell_size,
+        grid.origin,
+        Int32.(grid.dims),
+        offsets,
+        indices)
+end
+
+function _exact_site_grid(site_points_cm::Matrix{Float64})
+    size(site_points_cm, 2) == 3 || error(
+        "site_points_cm must have exactly three coordinate columns")
+    size(site_points_cm, 1) > 0 || error(
+        "nearest-site partition requires at least one site")
+    all(isfinite, site_points_cm) || error(
+        "nearest-site coordinates must be finite")
+    coordinate_scale = maximum(abs, site_points_cm; init=1.0)
+    pad = max(1.0e-9, 64eps(Float64) * coordinate_scale)
+    lo = ntuple(axis -> minimum(@view site_points_cm[:, axis]) - pad, 3)
+    hi = ntuple(axis -> maximum(@view site_points_cm[:, axis]) + pad, 3)
+    return _build_point_grid(
+        site_points_cm, lo, hi; max_extent_divisor=0.0)
+end
+
+"""
+Return the exact closest pair among a set of three-dimensional sites. The
+point-grid query is exact, so this is an audit of the supplied coordinates,
+not an estimate based on grid-cell occupancy.
+"""
+function _minimum_site_separation(site_points_cm::Matrix{Float64})
+    size(site_points_cm, 2) == 3 || error(
+        "site_points_cm must have exactly three coordinate columns")
+    all(isfinite, site_points_cm) || error(
+        "site-separation coordinates must be finite")
+    site_count = size(site_points_cm, 1)
+    site_count == 0 && error("site-separation audit requires at least one site")
+    site_count == 1 && return (
+        distance_cm=Inf, first_site=1, second_site=0)
+
+    grid = _exact_site_grid(site_points_cm)
+    nearest_distance2 = Vector{Float64}(undef, site_count)
+    nearest_site = Vector{Int}(undef, site_count)
+    Threads.@threads for site in axes(site_points_cm, 1)
+        point = SVector(
+            site_points_cm[site, 1],
+            site_points_cm[site, 2],
+            site_points_cm[site, 3])
+        candidates = _exact_k_nearest_point_indices(
+            site_points_cm, grid, point, 2)
+        neighbor = candidates[1] == site ? candidates[2] : candidates[1]
+        nearest_site[site] = neighbor
+        dx = point[1] - site_points_cm[neighbor, 1]
+        dy = point[2] - site_points_cm[neighbor, 2]
+        dz = point[3] - site_points_cm[neighbor, 3]
+        nearest_distance2[site] = muladd(dx, dx, muladd(dy, dy, dz * dz))
+    end
+    minimum_distance2, first_site = findmin(nearest_distance2)
+    return (
+        distance_cm=sqrt(minimum_distance2),
+        first_site=first_site,
+        second_site=nearest_site[first_site])
+end
+
+"""
+Partition query points by exact Euclidean nearest site. Distance ties are broken
+by the smaller site index, matching `_exact_nearest_point_index`.
+"""
+function _exact_nearest_site_partition_cpu(
+        query_points_cm::Matrix{Float64},
+        site_points_cm::Matrix{Float64};
+        site_grid::Union{Nothing, PointCloudGrid}=nothing)
+    size(query_points_cm, 2) == 3 || error(
+        "query_points_cm must have exactly three coordinate columns")
+    all(isfinite, query_points_cm) || error(
+        "nearest-site query coordinates must be finite")
+    size(site_points_cm, 1) <= typemax(Int32) || error(
+        "nearest-site ownership supports at most $(typemax(Int32)) sites")
+    grid = site_grid === nothing ? _exact_site_grid(site_points_cm) : site_grid
+    query_count = size(query_points_cm, 1)
+    owners = Vector{Int32}(undef, query_count)
+    distances2 = Vector{Float64}(undef, query_count)
+    Threads.@threads for query in axes(query_points_cm, 1)
+        point = SVector(
+            query_points_cm[query, 1],
+            query_points_cm[query, 2],
+            query_points_cm[query, 3])
+        owner, _ = _exact_nearest_point_index(site_points_cm, grid, point)
+        owner > 0 || error("nearest-site search returned no owner")
+        owners[query] = Int32(owner)
+        dx = point[1] - site_points_cm[owner, 1]
+        dy = point[2] - site_points_cm[owner, 2]
+        dz = point[3] - site_points_cm[owner, 3]
+        distances2[query] = dx * dx + dy * dy + dz * dz
+    end
+    counts = zeros(Int, size(site_points_cm, 1))
+    @inbounds for owner in owners
+        counts[Int(owner)] += 1
+    end
+    return (
+        owners=owners,
+        counts=counts,
+        distances2=distances2,
+        backend=:cpu,
+        ambiguous_queries=0,
+    )
 end
 
 function _point_grid_radius_candidates(points, grid::PointCloudGrid, point,

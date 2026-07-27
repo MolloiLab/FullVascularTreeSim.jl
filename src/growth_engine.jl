@@ -140,21 +140,37 @@ function _choose_competitive_frontiers_by_tree(global_min_dist::Vector{Float64},
                                                min_separation_cm::Float64,
                                                effective_supply_radius_cm::Float64,
                                                weights::Vector{Float64},
-                                               candidate_factor::Int=0)
+                                               candidate_factor::Int=0,
+                                               exhaustive_by_tree=nothing,
+                                               eligible_mask=nothing,
+                                               require_uncovered::Bool=true,
+                                               priority::Symbol=:farthest)
+    priority in (:farthest, :nearest) || error(
+        "frontier priority must be :farthest or :nearest")
     n_trees = length(max_targets_by_tree)
+    exhaustive = exhaustive_by_tree === nothing ? falses(n_trees) :
+        Bool[value for value in exhaustive_by_tree]
+    length(exhaustive) == n_trees ||
+        error("exhaustive frontier flags must match the tree count")
+    eligible_mask === nothing || length(eligible_mask) == length(global_min_dist) ||
+        error("eligible frontier mask must match the distance-field length")
     scored_by_tree = [Tuple{Float64, Int}[] for _ in 1:n_trees]
     candidate_limits = [
-        candidate_factor > 0 ? max(max_targets_by_tree[ti] * candidate_factor, max_targets_by_tree[ti]) : 0
+        exhaustive[ti] || priority === :nearest ? 0 :
+            candidate_factor > 0 ?
+                max(max_targets_by_tree[ti] * candidate_factor,
+                    max_targets_by_tree[ti]) : 0
         for ti in 1:n_trees
     ]
 
     @inbounds for i in eachindex(global_min_dist)
+        eligible_mask !== nothing && !eligible_mask[i] && continue
         ti = owner[i]
         (ti <= 0 || ti > n_trees) && continue
         max_targets = max_targets_by_tree[ti]
         max_targets <= 0 && continue
         d_raw = global_min_dist[i] * weights[ti]
-        d_raw <= effective_supply_radius_cm && continue
+        require_uncovered && d_raw <= effective_supply_radius_cm && continue
         scored = scored_by_tree[ti]
         candidate_limit = candidate_limits[ti]
         if candidate_limit == 0
@@ -173,14 +189,15 @@ function _choose_competitive_frontiers_by_tree(global_min_dist::Vector{Float64},
         max_targets = max_targets_by_tree[ti]
         max_targets <= 0 && continue
         scored = scored_by_tree[ti]
-        sort!(scored, by=first, rev=true)
+        sort!(scored, by=first, rev=priority === :farthest)
         chosen = chosen_by_tree[ti]
-        return_limit = candidate_limits[ti] > 0 ? candidate_limits[ti] : max_targets
+        return_limit = exhaustive[ti] ? length(scored) :
+            candidate_limits[ti] > 0 ? candidate_limits[ti] : max_targets
         chosen_grid = Dict{NTuple{3, Int}, Vector{SVector{3, Float64}}}()
         for (_, idx) in scored
             p = SVector(points_cm[idx, 1], points_cm[idx, 2], points_cm[idx, 3])
             ok = true
-            if min_separation_cm > 0
+            if min_separation_cm > 0 && !exhaustive[ti]
                 key = (floor(Int, p[1] * inv_sep), floor(Int, p[2] * inv_sep), floor(Int, p[3] * inv_sep))
                 for dz in -1:1, dy in -1:1, dx in -1:1
                     cell = get(chosen_grid, (key[1] + dx, key[2] + dy, key[3] + dz), nothing)
@@ -204,6 +221,25 @@ function _choose_competitive_frontiers_by_tree(global_min_dist::Vector{Float64},
         end
     end
     return chosen_by_tree
+end
+
+"""
+Choose the number of terminals constructed from one frozen tissue-distance
+field. A positive `refinement_rounds` reserves several progressively smaller
+distance refreshes near the terminal budget, reducing the approximation error
+of batched farthest-point sampling without serializing the whole run.
+"""
+function _refined_frontier_batch(base_batch::Int, remaining::Int,
+                                 refinement_rounds::Int,
+                                 minimum_batch::Int)
+    base_batch > 0 || error("base frontier batch must be positive")
+    remaining >= 0 || error("remaining frontier budget must be nonnegative")
+    refinement_rounds >= 0 || error("frontier refinement rounds must be nonnegative")
+    minimum_batch > 0 || error("minimum frontier batch must be positive")
+    remaining == 0 && return 0
+    refinement_rounds == 0 && return min(base_batch, remaining)
+    tapered_batch = max(minimum_batch, cld(remaining, refinement_rounds))
+    return min(base_batch, remaining, tapered_batch)
 end
 
 function _coverage_graph_components(points_cm::Matrix{Float64}, sgrid::GraphSpatialGrid,
@@ -254,20 +290,47 @@ function _graph_component_diagnostics(graph::DomainGraph, component::Vector{Int}
 end
 
 function _tree_graph_components(tree::GrowthTree, sgrid::GraphSpatialGrid,
-                                graph_component::Vector{Int}, max_seed_gap_cm::Float64)
+                                graph_component::Vector{Int},
+                                max_seed_gap_cm::Float64;
+                                graph=nothing,
+                                domain=nothing)
     comps = Set{Int}()
-    best_idx = 1
+    best_legal_idx = 0
     best_dist = Inf
     for p in tree.vertices
         graph_idx, dist = _nearest_graph_index(sgrid, p)
-        if dist < best_dist
-            best_dist = dist
-            best_idx = graph_idx
+        legal_idx = graph_idx
+        legal_dist = dist
+        if graph !== nothing && domain !== nothing &&
+                _point_in_domain(domain, p) &&
+                !_edge_stays_in_domain(domain, p, graph.points[graph_idx])
+            legal_idx = 0
+            candidate_count = min(length(graph.points), 64)
+            while candidate_count > 0
+                candidates = _exact_k_nearest_point_indices(
+                    sgrid.points, sgrid.grid, p, candidate_count)
+                candidate = findfirst(index ->
+                    _edge_stays_in_domain(domain, p, graph.points[index]),
+                    candidates)
+                if candidate !== nothing
+                    legal_idx = candidates[candidate]
+                    legal_dist = norm(graph.points[legal_idx] - p)
+                    break
+                end
+                candidate_count == length(graph.points) && break
+                candidate_count = min(length(graph.points), 2 * candidate_count)
+            end
         end
-        dist <= max_seed_gap_cm && push!(comps, graph_component[graph_idx])
+        legal_idx == 0 && continue
+        if legal_dist < best_dist
+            best_dist = legal_dist
+            best_legal_idx = legal_idx
+        end
+        legal_dist <= max_seed_gap_cm &&
+            push!(comps, graph_component[legal_idx])
     end
-    if isempty(comps)
-        push!(comps, graph_component[best_idx])
+    if isempty(comps) && best_legal_idx != 0
+        push!(comps, graph_component[best_legal_idx])
     end
     return comps
 end
@@ -317,7 +380,7 @@ function _enforce_component_reachability!(global_min_dist::Vector{Float64}, owne
 end
 
 function _tree_can_reach_point(ti::Int, idx::Int,
-                               point_components::Vector{Int},
+                               point_components::AbstractVector{Int},
                                tree_components::Vector{Set{Int}})
     isempty(point_components) && return true
     1 <= ti <= length(tree_components) || return false
@@ -436,10 +499,10 @@ function _push_closest_candidate!(candidates::Vector{Tuple{Float64, Int, Float64
     return nothing
 end
 
-function _enforce_initial_territory_floor!(global_min_dist::Vector{Float64},
+function _enforce_initial_territory_floor!(global_min_dist::AbstractVector{Float64},
                                            owner::AbstractVector{<:Integer},
-                                           points_cm::Matrix{Float64},
-                                           point_components::Vector{Int},
+                                           points_cm::AbstractMatrix{Float64},
+                                           point_components::AbstractVector{Int},
                                            tree_components::Vector{Set{Int}},
                                            seg_indices::Dict{String, SegmentSpatialIndex},
                                            trees::Dict{String, GrowthTree},
@@ -512,7 +575,12 @@ function _round_distance_stats!(raw_dists::Vector{Float64},
                                 per_tree_dists::Vector{Vector{Float64}},
                                                global_min_dist::Vector{Float64},
                                                owner::AbstractVector{<:Integer},
-                                               territory_weights::Vector{Float64})
+                                               territory_weights::Vector{Float64};
+                                               point_count::Int=length(global_min_dist))
+    0 <= point_count <= length(global_min_dist) || error(
+        "distance-stat point count is out of bounds")
+    length(raw_dists) >= point_count || error(
+        "distance-stat workspace is smaller than point count")
     fill!(owner_counts, 0)
     for buf in per_tree_dists
         empty!(buf)
@@ -522,7 +590,7 @@ function _round_distance_stats!(raw_dists::Vector{Float64},
     current_max = -Inf
     valid_count = 0
     unclaimed = 0
-    @inbounds for i in eachindex(global_min_dist)
+    @inbounds for i in 1:point_count
         ti = owner[i]
         if !(1 <= ti <= n_trees)
             unclaimed += 1
@@ -536,7 +604,11 @@ function _round_distance_stats!(raw_dists::Vector{Float64},
         push!(per_tree_dists[ti], d_raw)
     end
 
-    if valid_count == 0
+    if unclaimed > 0
+        raw_dists[(valid_count + 1):(valid_count + unclaimed)] .= Inf
+        global_q = Statistics.quantile!(raw_dists, [0.50, 0.95])
+        current_max = Inf
+    elseif valid_count == 0
         global_q = [NaN, Inf]
         current_max = NaN
     else
@@ -573,17 +645,47 @@ end
 function _segment_stays_in_domain(domain::VoxelShellDomain,
                                   a::SVector{3, Float64},
                                   b::SVector{3, Float64})
-    point_in_domain(domain, a) || return false
-    point_in_domain(domain, b) || return false
-    dist = norm(b - a)
-    step = max(minimum(domain.spacing_cm) / 3, 1e-6)
-    n = max(1, ceil(Int, dist / step))
-    for i in 1:(n - 1)
-        t = i / n
-        p = (1.0 - t) .* a .+ t .* b
-        point_in_domain(domain, p) || return false
+    return _segment_stays_in_voxel_domain(domain, a, b)
+end
+
+function _snap_growth_path_terminal!(
+        path_points::Vector{SVector{3, Float64}},
+        anchor_point::SVector{3, Float64},
+        target::SVector{3, Float64},
+        domain::VoxelShellDomain,
+        max_terminal_snap_cm::Float64)
+    isempty(path_points) && return :rejected
+    snap_distance_cm = norm(target - path_points[end])
+    snap_distance_cm <= DEGENERATE_SEGMENT_LENGTH_CM && return :already_exact
+    snap_distance_cm <= max_terminal_snap_cm || return :rejected
+
+    # A nearest graph center can lie just beyond the physical target. Appending
+    # the target would then double back along the final route edge and create a
+    # self-overlap. If the target lies on that edge, shorten the edge exactly.
+    previous = length(path_points) == 1 ? anchor_point : path_points[end - 1]
+    endpoint = path_points[end]
+    edge = endpoint - previous
+    edge_length2_cm = sum(abs2, edge)
+    if edge_length2_cm > DEGENERATE_SEGMENT_LENGTH2_CM
+        fraction = dot(target - previous, edge) / edge_length2_cm
+        tolerance = 64eps(Float64)
+        if -tolerance <= fraction <= 1.0 + tolerance
+            projection = previous + clamp(fraction, 0.0, 1.0) * edge
+            if norm(target - projection) <= DEGENERATE_SEGMENT_LENGTH_CM &&
+                    _segment_stays_in_domain(domain, previous, target)
+                if norm(target - previous) <= DEGENERATE_SEGMENT_LENGTH_CM
+                    pop!(path_points)
+                else
+                    path_points[end] = target
+                end
+                return :trimmed_to_target
+            end
+        end
     end
-    return true
+
+    _segment_stays_in_domain(domain, endpoint, target) || return :rejected
+    push!(path_points, target)
+    return :appended_target
 end
 
 # ── Main growth loop ──
@@ -604,6 +706,94 @@ function _growth_poiseuille_resistance(length_cm::Float64, diameter_cm::Float64;
     (length_cm <= 0.0 || diameter_cm <= 0.0) && return 0.0
     radius_cm = 0.5 * diameter_cm
     return 8.0 * viscosity_poise * length_cm / (pi * radius_cm^4)
+end
+
+function _growth_hydraulic_guard_evaluation(
+        tree::GrowthTree,
+        anchor::GrowthAnchor,
+        path_points::Vector{SVector{3, Float64}};
+        enabled::Bool,
+        hydraulic_reference_resistance::Float64,
+        hydraulic_existing_path_weight::Float64,
+        path_length_cost_weight::Float64,
+        branchpoint_depth_cost_weight::Float64,
+        max_terminal_path_resistance_rel::Float64,
+        max_terminal_path_length_cm::Float64,
+        max_branchpoint_generation::Int,
+        blood_viscosity_poise::Float64,
+        hydraulic_cost_weight::Float64,
+        hydraulic_reference_length_cm::Float64,
+        max_new_branch_resistance_rel::Float64,
+        min_hydraulic_score_cm::Float64,
+        effective_supply_radius_cm::Float64,
+        global_effective_distance_cm::Float64,
+        territory_weight::Float64)
+    if !enabled || hydraulic_reference_resistance <= 0.0
+        return (accepted=true, new_branch_resistance_rel=NaN,
+            terminal_path_resistance_rel=NaN,
+            terminal_path_length_cm=NaN, branchpoint_generation=0,
+            hydraulic_score_cm=NaN)
+    end
+    _growth_anchor_matches_tree(tree, anchor) || return (
+        accepted=false, new_branch_resistance_rel=NaN,
+        terminal_path_resistance_rel=NaN,
+        terminal_path_length_cm=NaN, branchpoint_generation=typemax(Int),
+        hydraulic_score_cm=-Inf)
+    current_anchor, current_path, _ = _canonicalize_growth_path_prefix(
+        tree, anchor,
+        _remove_degenerate_path_edges(anchor.point, path_points))
+    current_path = _remove_degenerate_path_edges(
+        current_anchor.point, current_path)
+    isempty(current_path) && return (
+        accepted=false, new_branch_resistance_rel=NaN,
+        terminal_path_resistance_rel=NaN,
+        terminal_path_length_cm=NaN, branchpoint_generation=typemax(Int),
+        hydraulic_score_cm=-Inf)
+
+    route_length = _path_length_from_anchor(
+        current_anchor.point, current_path)
+    new_branch_resistance = _growth_poiseuille_resistance(
+        route_length, max(tree.terminal_diameter_cm, eps(Float64));
+        viscosity_poise=blood_viscosity_poise)
+    new_branch_rel = new_branch_resistance / hydraulic_reference_resistance
+    need_anchor_resistance = hydraulic_existing_path_weight > 0.0 ||
+        isfinite(max_terminal_path_resistance_rel)
+    anchor_path_length_cm = (path_length_cost_weight > 0.0 ||
+        isfinite(max_terminal_path_length_cm)) ?
+        _growth_path_length_to_anchor(tree, current_anchor) : 0.0
+    terminal_path_length_cm = anchor_path_length_cm + route_length
+    branchpoint_generation = (branchpoint_depth_cost_weight > 0.0 ||
+        max_branchpoint_generation < typemax(Int)) ?
+        _growth_branchpoint_generation_to_anchor(tree, current_anchor) + 1 : 1
+    anchor_rel = need_anchor_resistance ?
+        _growth_path_resistance_to_anchor(tree, current_anchor;
+            viscosity_poise=blood_viscosity_poise) /
+            hydraulic_reference_resistance : 0.0
+    terminal_path_rel = anchor_rel + new_branch_rel
+    weighted_cost_rel = new_branch_rel +
+        hydraulic_existing_path_weight * anchor_rel
+    coverage_gain_cm = max(
+        global_effective_distance_cm * territory_weight -
+            effective_supply_radius_cm, 0.0)
+    hydraulic_score_cm = coverage_gain_cm / (
+        1.0 +
+        hydraulic_cost_weight * log1p(max(weighted_cost_rel, 0.0)) +
+        path_length_cost_weight * terminal_path_length_cm /
+            max(hydraulic_reference_length_cm, eps(Float64)) +
+        branchpoint_depth_cost_weight * branchpoint_generation)
+    accepted = new_branch_rel <= max_new_branch_resistance_rel &&
+        terminal_path_rel <= max_terminal_path_resistance_rel &&
+        terminal_path_length_cm <= max_terminal_path_length_cm &&
+        branchpoint_generation <= max_branchpoint_generation &&
+        hydraulic_score_cm >= min_hydraulic_score_cm
+    return (
+        accepted=accepted,
+        new_branch_resistance_rel=new_branch_rel,
+        terminal_path_resistance_rel=terminal_path_rel,
+        terminal_path_length_cm=terminal_path_length_cm,
+        branchpoint_generation=branchpoint_generation,
+        hydraulic_score_cm=hydraulic_score_cm,
+    )
 end
 
 function _growth_path_resistance_to_vertex(tree::GrowthTree, vertex::Int;
@@ -878,14 +1068,17 @@ function _write_growth_checkpoint!(checkpoint_dir::AbstractString,
                                    tree_stall::Dict{String, Int},
                                    tree_saturated::Dict{String, Bool},
                                    stall_rounds::Int,
-                                   keep_last::Int)
+                                   keep_last::Int,
+                                   diagnostics::NamedTuple=(;))
     mkpath(checkpoint_dir)
     stamp = Dates.format(Dates.now(), "yyyymmdd_HHMMSS")
     base = "growth_checkpoint_round$(lpad(string(round_num), 6, '0'))_$(stamp).jls"
     tmp_path = joinpath(checkpoint_dir, base * ".tmp")
     final_path = joinpath(checkpoint_dir, base)
     payload = Dict{String, Any}(
-        "schema_version" => 1,
+        "schema_version" => 2,
+        "checkpoint_scope" =>
+            "diagnostic_tree_snapshot_not_exact_resume",
         "created_at" => string(Dates.now()),
         "round" => round_num,
         "total_added" => copy(total_added),
@@ -899,6 +1092,8 @@ function _write_growth_checkpoint!(checkpoint_dir::AbstractString,
         "tree_names" => sort(collect(keys(trees))),
         "total_segments" => sum(length(tree.segment_start) for tree in values(trees)),
         "total_vertices" => sum(length(tree.vertices) for tree in values(trees)),
+        "diagnostics" => Dict(
+            String(key) => value for (key, value) in pairs(diagnostics)),
         "trees" => trees,
     )
     open(tmp_path, "w") do io
@@ -912,6 +1107,148 @@ function _write_growth_checkpoint!(checkpoint_dir::AbstractString,
     return final_path
 end
 
+function _nearest_site_partition_for_growth(
+        query_points_cm::Matrix{Float64},
+        site_points_cm::Matrix{Float64};
+        use_gpu::Bool=false,
+        gpu_state=nothing)
+    site_grid = _exact_site_grid(site_points_cm)
+    if use_gpu && gpu_state !== nothing
+        started_at = time()
+        try
+            device = _gpu_nearest_site_partition(
+                gpu_state, site_points_cm, site_grid)
+            query_count = size(query_points_cm, 1)
+            length(device.owners) == query_count || error(
+                "nearest-site CUDA owner count does not match coverage points")
+            length(device.distances2) == query_count || error(
+                "nearest-site CUDA distance count does not match coverage points")
+            owners = copy(device.owners)
+            distances2 = copy(device.distances2)
+            for query in device.ambiguous_queries
+                1 <= query <= query_count || error(
+                    "nearest-site CUDA ambiguity index is invalid")
+                point = SVector(
+                    query_points_cm[query, 1],
+                    query_points_cm[query, 2],
+                    query_points_cm[query, 3])
+                owner, _ = _exact_nearest_point_index(
+                    site_points_cm, site_grid, point)
+                owners[query] = Int32(owner)
+                dx = point[1] - site_points_cm[owner, 1]
+                dy = point[2] - site_points_cm[owner, 2]
+                dz = point[3] - site_points_cm[owner, 3]
+                distances2[query] = dx * dx + dy * dy + dz * dz
+            end
+            counts = zeros(Int, size(site_points_cm, 1))
+            @inbounds for owner in owners
+                1 <= owner <= length(counts) || error(
+                    "nearest-site CUDA kernel returned an invalid owner")
+                counts[Int(owner)] += 1
+            end
+            return (
+                owners=owners,
+                counts=counts,
+                distances2=distances2,
+                backend=:gpu_guarded,
+                ambiguous_queries=length(device.ambiguous_queries),
+                seconds=time() - started_at,
+            )
+        catch exception
+            @warn "CUDA nearest-terminal partition failed; using exact CPU partition" exception
+        end
+    end
+    started_at = time()
+    result = _exact_nearest_site_partition_cpu(
+        query_points_cm, site_points_cm; site_grid=site_grid)
+    return merge(result, (seconds=time() - started_at,))
+end
+
+"""
+Audit the final nearest-terminal demand partition without changing the tree.
+
+CUDA may provide a diagnostic partition, but acceptance is always recomputed by
+the exact CPU implementation. A failed audit is a construction failure; it does
+not schedule relocation, subdivision, or additional repair frontiers.
+"""
+function _growth_terminal_capacity_audit(
+        trees::Dict{String, GrowthTree}, branch_names::Vector{String},
+        points_cm::Matrix{Float64}, maximum_load::Int;
+        use_gpu::Bool=false,
+        gpu_state=nothing)
+    maximum_load > 0 || error(
+        "nearest-terminal capacity audit requires a positive maximum load")
+    length(branch_names) == 1 || error(
+        "nearest-terminal capacity audit requires one connected growth tree")
+    tree = trees[only(branch_names)]
+    terminals = _eligible_terminal_vertices(tree; skip_xcat=true)
+    predicted_terminal_count =
+        tree.subtree_terminal_count[tree.root_vertex]
+    length(terminals) == predicted_terminal_count || error(
+        "predicted terminal count $(predicted_terminal_count) does not match " *
+        "the $(length(terminals)) non-XCAT terminal outlets")
+    isempty(terminals) && return (
+        ready=false,
+        minimum_load=0,
+        maximum_load=0,
+        empty_terminals=0,
+        overloaded_terminals=0,
+        overload_excess_targets=size(points_cm, 1),
+        backend=:none,
+        ambiguous_queries=0,
+        cpu_confirmed=false,
+        gpu_cpu_owner_mismatches=0,
+        seconds=0.0,
+    )
+
+    terminal_points_cm = Matrix{Float64}(undef, length(terminals), 3)
+    for (position, terminal) in enumerate(terminals)
+        point = tree.vertices[terminal]
+        terminal_points_cm[position, 1] = point[1]
+        terminal_points_cm[position, 2] = point[2]
+        terminal_points_cm[position, 3] = point[3]
+    end
+    tentative = _nearest_site_partition_for_growth(
+        points_cm, terminal_points_cm;
+        use_gpu=use_gpu, gpu_state=gpu_state)
+    total_seconds = tentative.seconds
+    gpu_cpu_owner_mismatches = 0
+    partition = tentative
+    if tentative.backend !== :cpu
+        started_at = time()
+        authority = _exact_nearest_site_partition_cpu(
+            points_cm, terminal_points_cm)
+        total_seconds += time() - started_at
+        gpu_cpu_owner_mismatches = count(
+            position -> tentative.owners[position] !=
+                authority.owners[position],
+            eachindex(tentative.owners))
+        partition = merge(authority, (
+            backend=:gpu_then_cpu_authority,
+            ambiguous_queries=tentative.ambiguous_queries,
+            seconds=total_seconds,
+        ))
+    end
+    counts = partition.counts
+    empty_count = count(==(0), counts)
+    overloaded_count = count(>(maximum_load), counts)
+    excess_targets = sum(max(load - maximum_load, 0) for load in counts;
+        init=0)
+    return (
+        ready=empty_count == 0 && overloaded_count == 0,
+        minimum_load=minimum(counts),
+        maximum_load=maximum(counts),
+        empty_terminals=empty_count,
+        overloaded_terminals=overloaded_count,
+        overload_excess_targets=excess_targets,
+        backend=partition.backend,
+        ambiguous_queries=partition.ambiguous_queries,
+        cpu_confirmed=true,
+        gpu_cpu_owner_mismatches=gpu_cpu_owner_mismatches,
+        seconds=partition.seconds,
+    )
+end
+
 function _register_growth_murray_saturation!(
         tree::GrowthTree,
         rejection,
@@ -919,7 +1256,10 @@ function _register_growth_murray_saturation!(
         excluded_anchor_segments::BitSet)
     rejection === nothing && return 0
     hasproperty(rejection, :reason) &&
-        rejection.reason === :murray_radius_expansion_overlap || return 0
+        rejection.reason in (
+            :murray_radius_expansion_overlap,
+            :murray_terminal_capacity_exhausted,
+        ) || return 0
     hasproperty(rejection, :saturated_segments) || return 0
     before = length(saturated_segments)
     for segment in rejection.saturated_segments
@@ -928,6 +1268,121 @@ function _register_growth_murray_saturation!(
             _growth_downstream_attachment_segments(tree, segment))
     end
     return length(saturated_segments) - before
+end
+
+function _register_growth_fixed_capacity_saturation!(
+        tree::GrowthTree,
+        saturated_segments::BitSet,
+        excluded_anchor_segments::BitSet;
+        gamma::Float64,
+        proximal_gamma::Float64,
+        transition_diameter_cm::Float64)
+    root_capacity_saturated = false
+    if tree.root_diameter_cm > 0.0
+        root_capacity = _terminal_capacity_limit(
+            tree.root_diameter_cm, tree.terminal_diameter_cm;
+            gamma=gamma,
+            proximal_gamma=proximal_gamma,
+            transition_diameter_cm=transition_diameter_cm)
+        root_capacity_saturated =
+            tree.subtree_terminal_count[tree.root_vertex] + 1 > root_capacity
+    end
+
+    before_saturated = length(saturated_segments)
+    before_excluded = length(excluded_anchor_segments)
+    for segment in eachindex(tree.segment_start)
+        tree.is_xcat[segment] || continue
+        segment in excluded_anchor_segments && continue
+        downstream = tree.segment_end[segment]
+        _fixed_segment_accepts_terminal(
+            tree, segment, tree.subtree_terminal_count[downstream];
+            added=1,
+            gamma=gamma,
+            proximal_gamma=proximal_gamma,
+            transition_diameter_cm=transition_diameter_cm) && continue
+        push!(saturated_segments, segment)
+        union!(excluded_anchor_segments,
+            _growth_downstream_attachment_segments(tree, segment))
+    end
+    return (
+        root_capacity_saturated=root_capacity_saturated,
+        new_saturated_segments=
+            length(saturated_segments) - before_saturated,
+        new_excluded_attachments=
+            length(excluded_anchor_segments) - before_excluded,
+    )
+end
+
+function _growth_anchor_local_collision_segments(
+        tree::GrowthTree,
+        anchor::GrowthAnchor,
+        candidate_radius_cm::Float64,
+        obstacle_radii_cm::Vector{Float64},
+        maximum_obstacle_radius_cm::Float64)
+    isempty(tree.segment_start) && return Int[]
+    length(obstacle_radii_cm) == length(tree.segment_start) ||
+        error("local growth-collision radii do not match tree segments")
+    search_limit_cm = candidate_radius_cm + maximum_obstacle_radius_cm
+    isfinite(search_limit_cm) && search_limit_cm >= 0.0 ||
+        error("local growth-collision search limit must be finite and nonnegative")
+
+    local_segments = Set{Int}()
+    vertex_best_cm = Dict{Int, Float64}()
+    queue_vertices = Int[]
+    queue_distances_cm = Float64[]
+    function seed_vertex!(vertex::Int, distance_cm::Float64)
+        previous = get(vertex_best_cm, vertex, Inf)
+        distance_cm >= previous && return
+        vertex_best_cm[vertex] = distance_cm
+        push!(queue_vertices, vertex)
+        push!(queue_distances_cm, distance_cm)
+        return
+    end
+
+    if anchor.segment == 0
+        seed_vertex!(anchor.vertex, 0.0)
+    else
+        segment = anchor.segment
+        1 <= segment <= length(tree.segment_start) ||
+            error("growth anchor contains an invalid segment")
+        push!(local_segments, segment)
+        start_vertex = tree.segment_start[segment]
+        end_vertex = tree.segment_end[segment]
+        seed_vertex!(start_vertex,
+            norm(anchor.point - tree.vertices[start_vertex]))
+        seed_vertex!(end_vertex,
+            norm(anchor.point - tree.vertices[end_vertex]))
+    end
+
+    cursor = 1
+    tolerance_cm = 128.0 * eps(Float64) * max(search_limit_cm, 1.0)
+    while cursor <= length(queue_vertices)
+        vertex = queue_vertices[cursor]
+        distance_cm = queue_distances_cm[cursor]
+        cursor += 1
+        distance_cm > get(vertex_best_cm, vertex, Inf) + tolerance_cm && continue
+        distance_cm > search_limit_cm + tolerance_cm && continue
+
+        incident_segments = Int[]
+        incoming = tree.incoming_segment[vertex]
+        incoming != 0 && push!(incident_segments, incoming)
+        for child in tree.children[vertex]
+            child_segment = tree.incoming_segment[child]
+            child_segment != 0 && push!(incident_segments, child_segment)
+        end
+        for segment in incident_segments
+            segment == anchor.segment && continue
+            push!(local_segments, segment)
+            start_vertex = tree.segment_start[segment]
+            end_vertex = tree.segment_end[segment]
+            other_vertex = start_vertex == vertex ? end_vertex : start_vertex
+            next_distance_cm = distance_cm + norm(
+                tree.vertices[end_vertex] - tree.vertices[start_vertex])
+            next_distance_cm <= search_limit_cm + tolerance_cm &&
+                seed_vertex!(other_vertex, next_distance_cm)
+        end
+    end
+    return sort!(collect(local_segments))
 end
 
 function _growth_free_graph_sources(
@@ -941,68 +1396,224 @@ function _growth_free_graph_sources(
         maximum_obstacle_radius_cm::Float64,
         maximum_xcat_radius_cm::Float64;
         max_anchor_gap_cm::Float64=Inf,
-        source_limit::Int=16)
+        source_limit::Int=16,
+        sgrid=nothing,
+        collision_state=nothing,
+        routing_cache=nothing,
+        gpu_source_batch_size::Int=64,
+        external_collision_obstacles=())
+    gpu_source_batch_size > 0 || error("gpu source batch size must be positive")
+    source_started_at = time_ns()
     point_ids = graph.voxel_index_map
-    point_ids === nothing && return Int[]
-    size(point_ids) == size(domain.mask) ||
-        error("Growth route graph and route domain dimensions differ")
-    ci, cj, ck = _point_to_voxel_index(
-        domain.origin_cm, domain.spacing_cm, size(domain.mask), anchor.point)
     maximum_clearance_cm = candidate_radius_cm + maximum_obstacle_radius_cm
     anchor_external_xcat = _anchor_touches_xcat(tree, anchor) &&
         !_point_in_domain(domain, anchor.point)
-    search_extent_cm = maximum_clearance_cm +
-        (anchor_external_xcat && isfinite(max_anchor_gap_cm) ?
-            max_anchor_gap_cm : 0.0)
-    search_ring = max(2, ceil(Int,
-        search_extent_cm / minimum(domain.spacing_cm)) + 2)
-    candidates = Tuple{Float64, Int}[]
-    for dk in -search_ring:search_ring,
-            dj in -search_ring:search_ring,
-            di in -search_ring:search_ring
-        i, j, k = ci + di, cj + dj, ck + dk
-        (1 <= i <= size(point_ids, 1) &&
-         1 <= j <= size(point_ids, 2) &&
-         1 <= k <= size(point_ids, 3)) || continue
-        graph_index = Int(point_ids[i, j, k])
-        graph_index > 0 || continue
-        graph_point = graph.points[graph_index]
-        distance_cm = norm(graph_point - anchor.point)
-        if anchor_external_xcat && isfinite(max_anchor_gap_cm)
-            external_gap_cm = _growth_xcat_exit_excess_length_cm(
-                tree, anchor, graph_point, candidate_radius_cm;
-                segment_index=segment_index,
-                obstacle_radii_cm=obstacle_radii_cm,
-                maximum_xcat_radius_cm=maximum_xcat_radius_cm)
-            external_gap_cm <= max_anchor_gap_cm * (1.0 + 1.0e-9) || continue
-        end
-        !anchor_external_xcat &&
-            !_segment_stays_in_domain(domain, anchor.point, graph_point) &&
-            continue
-        push!(candidates, (distance_cm, graph_index))
-    end
-    sort!(candidates; by=value -> (value[1], value[2]))
-
-    sources = Int[]
-    seen = BitSet()
-    for (_, graph_index) in candidates
-        graph_index in seen && continue
-        push!(seen, graph_index)
-        graph_point = graph.points[graph_index]
+    function full_cpu_clear(graph_point)
         _growth_graph_edge_has_compact_clearance(
             tree, graph_point, graph_point, candidate_radius_cm,
             obstacle_radii_cm, maximum_obstacle_radius_cm;
-            segment_index=segment_index) || continue
+            segment_index=segment_index) || return false
         isempty(_growth_path_compact_collisions(
             tree, anchor, SVector{3, Float64}[graph_point];
+            candidate_radius_cm=candidate_radius_cm,
             segment_index=segment_index,
             obstacle_radii_cm=obstacle_radii_cm,
             maximum_obstacle_radius_cm=maximum_obstacle_radius_cm,
             maximum_xcat_radius_cm=maximum_xcat_radius_cm,
-            obstacle_radii_validated=true)) || continue
-        push!(sources, graph_index)
-        length(sources) >= source_limit && break
+            obstacle_radii_validated=true)) || return false
+        return isempty(_growth_path_external_tree_collisions(
+            anchor.point, SVector{3, Float64}[graph_point],
+            candidate_radius_cm, external_collision_obstacles))
     end
+    generic_cpu_clear = Dict{Int, Bool}()
+    # Generic route-graph paging revisits earlier exact nearest nodes as the
+    # page doubles. The tree, anchor, daughter radius, and fixed-XCAT geometry
+    # are invariant for this source-discovery call, so cache the exact exit
+    # excess by graph-node identity. NaN is an uncomputed sentinel; the
+    # physical result is always finite and nonnegative.
+    external_gap_cache = anchor_external_xcat && isfinite(max_anchor_gap_cm) ?
+        fill(NaN, length(graph.points)) : Float64[]
+    candidates = Tuple{Float64, Int}[]
+    if point_ids === nothing
+        sgrid === nothing && error(
+            "A* source discovery on a generic route graph requires its spatial grid")
+        candidate_count = min(length(graph.points), max(64, 8 * source_limit))
+        while candidate_count > 0
+            empty!(candidates)
+            nearest = _exact_k_nearest_point_indices(
+                sgrid.points, sgrid.grid, anchor.point, candidate_count)
+            append!(candidates,
+                (norm(graph.points[index] - anchor.point), index)
+                for index in nearest)
+            candidate_count == length(graph.points) && break
+            # Page outward only when the current exact neighborhood does not
+            # contain enough legal connectors. Most anchors resolve in the
+            # first page; blocked or boundary anchors retain a complete path.
+            clear_candidates = 0
+            for (_, graph_index) in candidates
+                graph_point = graph.points[graph_index]
+                if anchor_external_xcat && isfinite(max_anchor_gap_cm)
+                    external_gap_cm = external_gap_cache[graph_index]
+                    if isnan(external_gap_cm)
+                        external_gap_cm =
+                            _growth_xcat_exit_excess_length_cm(
+                                tree, anchor, graph_point,
+                                candidate_radius_cm;
+                                segment_index=segment_index,
+                                obstacle_radii_cm=obstacle_radii_cm,
+                                maximum_xcat_radius_cm=
+                                    maximum_xcat_radius_cm)
+                        external_gap_cache[graph_index] = external_gap_cm
+                    end
+                    external_gap_cm <= max_anchor_gap_cm * (1.0 + 1.0e-9) ||
+                        continue
+                elseif !anchor_external_xcat &&
+                        !_segment_stays_in_domain(
+                            domain, anchor.point, graph_point)
+                    continue
+                end
+                clear = get!(generic_cpu_clear, graph_index) do
+                    full_cpu_clear(graph_point)
+                end
+                clear && (clear_candidates += 1)
+            end
+            clear_candidates >= source_limit && break
+            candidate_count = min(length(graph.points), 2 * candidate_count)
+        end
+    else
+        size(point_ids) == size(domain.mask) ||
+            error("Growth route graph and route domain dimensions differ")
+        ci, cj, ck = _point_to_voxel_index(
+            domain.origin_cm, domain.spacing_cm, size(domain.mask), anchor.point)
+        search_extent_cm = maximum_clearance_cm +
+            (anchor_external_xcat && isfinite(max_anchor_gap_cm) ?
+                max_anchor_gap_cm : 0.0)
+        search_ring = max(2, ceil(Int,
+            search_extent_cm / minimum(domain.spacing_cm)) + 2)
+        i_lo = max(1, ci - search_ring)
+        i_hi = min(size(point_ids, 1), ci + search_ring)
+        j_lo = max(1, cj - search_ring)
+        j_hi = min(size(point_ids, 2), cj + search_ring)
+        k_lo = max(1, ck - search_ring)
+        k_hi = min(size(point_ids, 3), ck + search_ring)
+        for k in k_lo:k_hi, j in j_lo:j_hi, i in i_lo:i_hi
+            graph_index = Int(point_ids[i, j, k])
+            graph_index > 0 || continue
+            push!(candidates, (
+                norm(graph.points[graph_index] - anchor.point), graph_index))
+        end
+    end
+    sort!(candidates; by=value -> (value[1], value[2]))
+
+    eligible_indices = Int[]
+    seen = Set{Int}()
+    for (_, graph_index) in candidates
+        graph_index in seen && continue
+        push!(seen, graph_index)
+        graph_point = graph.points[graph_index]
+        if anchor_external_xcat && isfinite(max_anchor_gap_cm)
+            external_gap_cm = external_gap_cache[graph_index]
+            if isnan(external_gap_cm)
+                external_gap_cm = _growth_xcat_exit_excess_length_cm(
+                    tree, anchor, graph_point, candidate_radius_cm;
+                    segment_index=segment_index,
+                    obstacle_radii_cm=obstacle_radii_cm,
+                    maximum_xcat_radius_cm=maximum_xcat_radius_cm)
+                external_gap_cache[graph_index] = external_gap_cm
+            end
+            external_gap_cm <= max_anchor_gap_cm * (1.0 + 1.0e-9) || continue
+        elseif !anchor_external_xcat &&
+                !_segment_stays_in_domain(domain, anchor.point, graph_point)
+            continue
+        end
+        push!(eligible_indices, graph_index)
+    end
+
+    gpu_ready = collision_state !== nothing &&
+        collision_state.gpu_enabled && !isempty(tree.segment_start) &&
+        !_anchor_touches_xcat(tree, anchor) && point_ids !== nothing
+    gpu_screen_enabled = gpu_ready &&
+        (collision_state.gpu_source_mode === :always ||
+         (collision_state.gpu_source_mode === :adaptive &&
+          collision_state.gpu_source_preferred))
+    if !gpu_screen_enabled
+        sources = Int[]
+        for graph_index in eligible_indices
+            clear = get(generic_cpu_clear, graph_index, false)
+            if point_ids !== nothing || !haskey(generic_cpu_clear, graph_index)
+                clear = full_cpu_clear(graph.points[graph_index])
+            end
+            clear || continue
+            push!(sources, graph_index)
+            length(sources) >= source_limit && break
+        end
+        if collision_state !== nothing
+            elapsed = time_ns() - source_started_at
+            _record_growth_source_cpu!(
+                collision_state, elapsed; gpu_ready=gpu_ready)
+        end
+        return sources
+    end
+
+    local_segments = _growth_anchor_local_collision_segments(
+        tree, anchor, candidate_radius_cm,
+        obstacle_radii_cm, maximum_obstacle_radius_cm)
+    function local_cpu_clear(graph_point)
+        isempty(_growth_path_compact_collisions(
+            tree, anchor, SVector{3, Float64}[graph_point];
+            candidate_radius_cm=candidate_radius_cm,
+            segment_index=segment_index,
+            obstacle_radii_cm=obstacle_radii_cm,
+            maximum_obstacle_radius_cm=maximum_obstacle_radius_cm,
+            maximum_xcat_radius_cm=maximum_xcat_radius_cm,
+            candidate_segments_override=local_segments,
+            obstacle_radii_validated=true)) || return false
+        return isempty(_growth_path_external_tree_collisions(
+            anchor.point, SVector{3, Float64}[graph_point],
+            candidate_radius_cm, external_collision_obstacles))
+    end
+
+    function finish_gpu_source_call!()
+        elapsed = time_ns() - source_started_at
+        return _record_growth_source_gpu!(collision_state, elapsed)
+    end
+
+    sources = Int[]
+    for chunk_start in 1:gpu_source_batch_size:length(eligible_indices)
+        chunk_stop = min(
+            chunk_start + gpu_source_batch_size - 1, length(eligible_indices))
+        chunk = @view eligible_indices[chunk_start:chunk_stop]
+        query_starts = fill(anchor.point, length(chunk))
+        query_stops = SVector{3, Float64}[
+            graph.points[index] for index in chunk]
+        query_radii_cm = fill(candidate_radius_cm, length(chunk))
+        gpu_maybe = _growth_gpu_queries_maybe_collide_nonlocal!(
+            collision_state,
+            query_starts, query_stops, query_radii_cm,
+            local_segments)
+        if gpu_maybe === nothing
+            collision_state.source_gpu_cpu_fallback_queries += length(chunk)
+        else
+            collision_state.source_gpu_certified_queries += count(!, gpu_maybe)
+            collision_state.source_gpu_cpu_fallback_queries += count(identity, gpu_maybe)
+        end
+        for position in eachindex(chunk)
+            graph_index = chunk[position]
+            graph_point = graph.points[graph_index]
+            clear = if gpu_maybe === nothing || gpu_maybe[position]
+                full_cpu_clear(graph_point)
+            else
+                local_cpu_clear(graph_point)
+            end
+            clear || continue
+            push!(sources, graph_index)
+            if length(sources) >= source_limit
+                finish_gpu_source_call!()
+                return sources
+            end
+        end
+    end
+    finish_gpu_source_call!()
     return sources
 end
 
@@ -1010,6 +1621,49 @@ mutable struct GrowthCollisionState
     obstacle_radii_cm::Vector{Float64}
     maximum_obstacle_radius_cm::Float64
     maximum_xcat_radius_cm::Float64
+    gpu_state::Any
+    gpu_state_owner::Bool
+    gpu_enabled::Bool
+    gpu_failed::Bool
+    gpu_min_pairs::Int
+    gpu_query_count::Int64
+    gpu_pair_count::Int64
+    gpu_negative_pair_count::Int64
+    gpu_positive_pair_count::Int64
+    gpu_nanoseconds::Int64
+    gpu_fallback_count::Int64
+    gpu_source_mode::Symbol
+    gpu_source_activation_nanoseconds::Int64
+    gpu_source_preferred::Bool
+    source_cpu_gpu_ready_samples::Vector{Int64}
+    source_gpu_trial_samples::Vector{Int64}
+    source_gpu_trial_active::Bool
+    source_gpu_trial_rejected::Bool
+    source_cpu_calls::Int64
+    source_cpu_nanoseconds::Int64
+    source_gpu_calls::Int64
+    source_gpu_nanoseconds::Int64
+    source_gpu_certified_queries::Int64
+    source_gpu_cpu_fallback_queries::Int64
+end
+
+const GPU_SOURCE_ADAPTIVE_MIN_CPU_SAMPLES = 8
+const GPU_SOURCE_ADAPTIVE_MIN_GPU_SAMPLES = 8
+const GPU_SOURCE_ADAPTIVE_SAMPLE_WINDOW = 16
+const GPU_SOURCE_ADAPTIVE_REQUIRED_SPEEDUP = 1.05
+
+function _push_growth_source_sample!(samples::Vector{Int64}, elapsed::Int64)
+    push!(samples, elapsed)
+    length(samples) > GPU_SOURCE_ADAPTIVE_SAMPLE_WINDOW && popfirst!(samples)
+    return samples
+end
+
+function _growth_source_median_nanoseconds(samples::Vector{Int64})
+    isempty(samples) && return typemax(Int64)
+    ordered = sort(copy(samples))
+    # The lower median is intentionally conservative for GPU activation: at
+    # least half of recent eligible CPU calls must exceed the threshold.
+    return ordered[cld(length(ordered), 2)]
 end
 
 function _refresh_growth_collision_state!(state::GrowthCollisionState,
@@ -1032,31 +1686,425 @@ function _refresh_growth_collision_state!(state::GrowthCollisionState,
     return state
 end
 
-function GrowthCollisionState(tree::GrowthTree)
-    state = GrowthCollisionState(Float64[], 0.0, -Inf)
-    return _refresh_growth_collision_state!(state, tree)
+function _disable_growth_collision_gpu!(state::GrowthCollisionState, exception;
+                                        operation::AbstractString)
+    if state.gpu_state !== nothing && state.gpu_state_owner
+        try
+            _gpu_free_growth_collision_state!(state.gpu_state)
+        catch cleanup_exception
+            @warn "CUDA growth-collision cleanup also failed" exception=cleanup_exception
+        end
+    end
+    state.gpu_state = nothing
+    state.gpu_enabled = false
+    state.gpu_failed = true
+    state.gpu_fallback_count += 1
+    @warn "CUDA growth-collision screening failed; retaining authoritative CPU path" operation=operation exception=exception
+    return state
+end
+
+function GrowthCollisionState(tree::GrowthTree;
+                              use_gpu::Bool=false,
+                              segment_index=nothing,
+                              gpu_device_count::Int=1,
+                              gpu_min_pairs::Int=512,
+                              gpu_source_mode::Symbol=:adaptive,
+                              gpu_source_activation_seconds::Float64=0.01)
+    gpu_min_pairs >= 1 || error("gpu_min_pairs must be positive")
+    gpu_device_count >= 1 || error("gpu_device_count must be positive")
+    !use_gpu && gpu_device_count != 1 && error(
+        "gpu_device_count > 1 requires use_gpu=true")
+    gpu_source_mode in (:never, :adaptive, :always) || error(
+        "gpu_source_mode must be :never, :adaptive, or :always")
+    isfinite(gpu_source_activation_seconds) &&
+        gpu_source_activation_seconds >= 0.0 || error(
+        "gpu_source_activation_seconds must be finite and nonnegative")
+    source_activation_nanoseconds = round(
+        Int64, gpu_source_activation_seconds * 1.0e9)
+    state = GrowthCollisionState(
+        Float64[], 0.0, -Inf, nothing, true, use_gpu, false, gpu_min_pairs,
+        0, 0, 0, 0, 0, 0,
+        gpu_source_mode, source_activation_nanoseconds,
+        gpu_source_mode === :always, Int64[], Int64[], false, false,
+        0, 0, 0, 0, 0, 0)
+    _refresh_growth_collision_state!(state, tree)
+    if use_gpu
+        segment_index === nothing && error(
+            "GPU growth-collision state requires a segment index")
+        length(segment_index.ax) == length(tree.segment_start) || error(
+            "GPU growth-collision segment index is stale at initialization")
+        try
+            state.gpu_state = if gpu_device_count == 1
+                _gpu_init_growth_collision_state(
+                    segment_index.ax, segment_index.ay, segment_index.az,
+                    segment_index.bx, segment_index.by, segment_index.bz,
+                    state.obstacle_radii_cm)
+            else
+                _gpu_init_growth_collision_state_pool(
+                    segment_index.ax, segment_index.ay, segment_index.az,
+                    segment_index.bx, segment_index.by, segment_index.bz,
+                    state.obstacle_radii_cm, gpu_device_count)
+            end
+        catch exception
+            _disable_growth_collision_gpu!(state, exception;
+                operation="initialization")
+        end
+    end
+    return state
+end
+
+"""Create a counter-local, non-owning view of one immutable GPU snapshot."""
+function _growth_collision_screening_clone(state::GrowthCollisionState)
+    return GrowthCollisionState(
+        state.obstacle_radii_cm,
+        state.maximum_obstacle_radius_cm,
+        state.maximum_xcat_radius_cm,
+        state.gpu_state,
+        false,
+        state.gpu_enabled,
+        state.gpu_failed,
+        state.gpu_min_pairs,
+        0, 0, 0, 0, 0, 0,
+        state.gpu_source_mode,
+        state.gpu_source_activation_nanoseconds,
+        state.gpu_source_preferred,
+        Int64[], Int64[], false, state.source_gpu_trial_rejected,
+        0, 0, 0, 0, 0, 0)
+end
+
+"""Merge instrumentation from a non-owning screening clone."""
+function _merge_growth_collision_screening_counters!(
+        destination::GrowthCollisionState,
+        source::GrowthCollisionState)
+    for field in (
+            :gpu_query_count, :gpu_pair_count,
+            :gpu_negative_pair_count, :gpu_positive_pair_count,
+            :gpu_nanoseconds, :gpu_fallback_count,
+            :source_cpu_calls, :source_cpu_nanoseconds,
+            :source_gpu_calls, :source_gpu_nanoseconds,
+            :source_gpu_certified_queries,
+            :source_gpu_cpu_fallback_queries)
+        setproperty!(destination, field,
+            getproperty(destination, field) + getproperty(source, field))
+    end
+    destination.source_gpu_trial_rejected |=
+        source.source_gpu_trial_rejected
+    return destination
+end
+
+function _record_growth_source_cpu!(
+        state::GrowthCollisionState, elapsed_nanoseconds::Integer;
+        gpu_ready::Bool)
+    elapsed_nanoseconds >= 0 || error(
+        "growth source CPU timing must be nonnegative")
+    elapsed_nanoseconds <= typemax(Int64) || error(
+        "growth source CPU timing exceeds Int64")
+    elapsed = Int64(elapsed_nanoseconds)
+    state.source_cpu_calls += 1
+    state.source_cpu_nanoseconds += elapsed
+    if gpu_ready && state.gpu_source_mode === :adaptive &&
+            !state.gpu_source_preferred
+        _push_growth_source_sample!(
+            state.source_cpu_gpu_ready_samples, elapsed)
+        if length(state.source_cpu_gpu_ready_samples) >=
+                GPU_SOURCE_ADAPTIVE_MIN_CPU_SAMPLES &&
+                _growth_source_median_nanoseconds(
+                    state.source_cpu_gpu_ready_samples) >=
+                    state.gpu_source_activation_nanoseconds
+            state.gpu_source_preferred = true
+            state.source_gpu_trial_active = true
+            state.source_gpu_trial_rejected = false
+            empty!(state.source_gpu_trial_samples)
+        end
+    end
+    return state
+end
+
+function _record_growth_source_gpu!(
+        state::GrowthCollisionState, elapsed_nanoseconds::Integer)
+    elapsed_nanoseconds >= 0 || error(
+        "growth source GPU timing must be nonnegative")
+    elapsed_nanoseconds <= typemax(Int64) || error(
+        "growth source GPU timing exceeds Int64")
+    elapsed = Int64(elapsed_nanoseconds)
+    state.source_gpu_calls += 1
+    state.source_gpu_nanoseconds += elapsed
+    if state.gpu_source_mode === :adaptive &&
+            state.source_gpu_trial_active
+        _push_growth_source_sample!(state.source_gpu_trial_samples, elapsed)
+        if length(state.source_gpu_trial_samples) >=
+                GPU_SOURCE_ADAPTIVE_MIN_GPU_SAMPLES
+            cpu_median = _growth_source_median_nanoseconds(
+                state.source_cpu_gpu_ready_samples)
+            gpu_median = _growth_source_median_nanoseconds(
+                state.source_gpu_trial_samples)
+            state.source_gpu_trial_active = false
+            empty!(state.source_gpu_trial_samples)
+            if gpu_median * GPU_SOURCE_ADAPTIVE_REQUIRED_SPEEDUP >= cpu_median
+                state.gpu_source_preferred = false
+                state.source_gpu_trial_rejected = true
+                # Relearn the CPU workload after a rejected trial. Growing
+                # trees become progressively more expensive, so a later GPU
+                # trial may become worthwhile without requiring a restart.
+                empty!(state.source_cpu_gpu_ready_samples)
+            end
+        end
+    end
+    return state
+end
+
+function _growth_gpu_pair_maybe_collisions!(
+        state::GrowthCollisionState,
+        query_starts::Vector{SVector{3, Float64}},
+        query_stops::Vector{SVector{3, Float64}},
+        query_radii_cm::Vector{Float64},
+        pair_query_indices::Vector{Int32},
+        obstacle_segment_indices::Vector{Int32};
+        relative_tolerance::Float64=1.0e-9)
+    state.gpu_enabled && state.gpu_state !== nothing || return nothing
+    length(pair_query_indices) >= state.gpu_min_pairs || return nothing
+    started_at = time_ns()
+    try
+        result = _gpu_growth_pair_maybe_collisions(
+            state.gpu_state,
+            query_starts, query_stops, query_radii_cm,
+            pair_query_indices, obstacle_segment_indices;
+            relative_tolerance=relative_tolerance)
+        state.gpu_query_count += length(query_starts)
+        state.gpu_pair_count += length(pair_query_indices)
+        state.gpu_negative_pair_count += count(!, result)
+        state.gpu_positive_pair_count += count(identity, result)
+        state.gpu_nanoseconds += time_ns() - started_at
+        return result
+    catch exception
+        state.gpu_nanoseconds += time_ns() - started_at
+        _disable_growth_collision_gpu!(state, exception;
+            operation="pair screening")
+        return nothing
+    end
+end
+
+function _growth_gpu_queries_maybe_collide_nonlocal!(
+        state::GrowthCollisionState,
+        query_starts::Vector{SVector{3, Float64}},
+        query_stops::Vector{SVector{3, Float64}},
+        query_radii_cm::Vector{Float64},
+        excluded_segments::Vector{Int};
+        relative_tolerance::Float64=1.0e-9)
+    state.gpu_enabled && state.gpu_state !== nothing || return nothing
+    obstacle_count = length(state.obstacle_radii_cm)
+    obstacle_tests = Base.checked_mul(length(query_starts), obstacle_count)
+    obstacle_tests >= state.gpu_min_pairs || return nothing
+    started_at = time_ns()
+    try
+        result = _gpu_growth_queries_maybe_collide_nonlocal(
+            state.gpu_state,
+            query_starts, query_stops, query_radii_cm,
+            excluded_segments;
+            relative_tolerance=relative_tolerance)
+        state.gpu_query_count += length(query_starts)
+        state.gpu_pair_count += obstacle_tests
+        state.gpu_nanoseconds += time_ns() - started_at
+        return result
+    catch exception
+        state.gpu_nanoseconds += time_ns() - started_at
+        _disable_growth_collision_gpu!(state, exception;
+            operation="all-obstacle query screening")
+        return nothing
+    end
+end
+
+"""
+Update the finite-radius collision cache after one successful growth
+transaction. Growth is monotone: existing grown segments can only enlarge as
+their downstream terminal count increases, fixed segments retain their input
+diameter, and newly appended segments are reported by the transaction. That
+lets the cache update in O(depth + new_segments), instead of rescanning the
+entire tree after every accepted branch.
+
+If a future growth law decreases any cached radius, fall back to a full rebuild
+so the cached maxima remain exact.
+"""
+function _update_growth_collision_state!(state::GrowthCollisionState,
+                                         tree::GrowthTree,
+                                         commit_info;
+                                         routing_cache=nothing,
+                                         segment_index=nothing)
+    commit_info === nothing &&
+        error("successful growth transaction did not report collision-cache changes")
+    old_segment_count = commit_info.old_segment_count
+    new_segment_count = commit_info.new_segment_count
+    0 <= old_segment_count <= new_segment_count || error(
+        "growth collision update has invalid old/new segment counts")
+    length(state.obstacle_radii_cm) == old_segment_count ||
+        error("growth collision cache is stale before incremental update")
+    length(tree.segment_start) == new_segment_count ||
+        error("growth collision update does not match the committed tree")
+
+    resize!(state.obstacle_radii_cm, new_segment_count)
+    radius_decreased = false
+    changed = BitSet(commit_info.diameter_changed_segments)
+    union!(changed, commit_info.appended_segments)
+    union!(changed, (old_segment_count + 1):new_segment_count)
+    @inbounds for segment in changed
+        1 <= segment <= new_segment_count ||
+            error("growth collision update contains an invalid segment $(segment)")
+        radius_cm = 0.5 * tree.segment_diameter_cm[segment]
+        isfinite(radius_cm) && radius_cm > 0.0 ||
+            error("growth-tree obstacle radii must be finite and positive")
+        if segment <= old_segment_count
+            previous_radius_cm = state.obstacle_radii_cm[segment]
+            radius_decreased |= radius_cm < previous_radius_cm * (1.0 - 64eps(Float64))
+        end
+        state.obstacle_radii_cm[segment] = radius_cm
+        state.maximum_obstacle_radius_cm =
+            max(state.maximum_obstacle_radius_cm, radius_cm)
+        if tree.is_xcat[segment]
+            state.maximum_xcat_radius_cm =
+                max(state.maximum_xcat_radius_cm, radius_cm)
+        end
+    end
+    if radius_decreased
+        _refresh_growth_collision_state!(state, tree)
+        if routing_cache !== nothing
+            empty!(routing_cache.blocked_edges)
+            empty!(routing_cache.failed_routes)
+        end
+    end
+    if state.gpu_enabled && state.gpu_state !== nothing
+        if segment_index === nothing ||
+                length(segment_index.ax) != new_segment_count
+            _disable_growth_collision_gpu!(state,
+                ErrorException("GPU collision synchronization requires the current segment index");
+                operation="incremental synchronization")
+        else
+            gpu_changed = copy(changed)
+            if hasproperty(commit_info, :endpoint_changed_segments)
+                union!(gpu_changed, commit_info.endpoint_changed_segments)
+            end
+            try
+                _gpu_update_growth_collision_state!(
+                    state.gpu_state,
+                    segment_index.ax, segment_index.ay, segment_index.az,
+                    segment_index.bx, segment_index.by, segment_index.bz,
+                    state.obstacle_radii_cm, collect(gpu_changed);
+                    full_refresh=radius_decreased)
+            catch exception
+                _disable_growth_collision_gpu!(state, exception;
+                    operation="incremental synchronization")
+            end
+        end
+    end
+    return (state=state, radius_decreased=radius_decreased)
 end
 
 mutable struct GrowthRoutingCache
     blocked_edges::Set{UInt64}
     astar_calls::Int64
     astar_nanoseconds::Int64
+    astar_budget_exhaustions::Int64
+    bidirectional_fallbacks::Int64
     path_edges_checked::Int64
     newly_blocked_edges::Int64
     reroutes::Int64
+    gpu_screen_calls::Int64
+    gpu_screen_pairs::Int64
+    gpu_screen_nanoseconds::Int64
+    gpu_candidate_nanoseconds::Int64
+    gpu_confirmed_edges::Int64
+    gpu_certified_edges::Int64
+    target_incident_prefetches::Int64
+    target_edges_prefetched::Int64
+    target_cutoffs::Int64
+    cpu_clearance_checks::Int64
+    cpu_clearance_nanoseconds::Int64
+    successful_routes::Dict{String, Vector{Int}}
+    failed_routes::Set{String}
+    successful_route_hits::Int64
+    failed_route_hits::Int64
 end
 
 GrowthRoutingCache() = GrowthRoutingCache(
-    Set{UInt64}(), 0, 0, 0, 0, 0)
+    Set{UInt64}(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    Dict{String, Vector{Int}}(), Set{String}(), 0, 0)
+
+function _growth_route_cache_key(
+        kind::Symbol, sources::Vector{Int}, goals::Vector{Int},
+        connector_costs_cm::Vector{Float64},
+        target_cm::SVector{3, Float64}, candidate_radius_cm::Float64,
+        turn_penalty::Float64=0.0)
+    io = IOBuffer()
+    serialize(io, kind)
+    serialize(io, sources)
+    serialize(io, goals)
+    serialize(io, connector_costs_cm)
+    serialize(io, target_cm)
+    serialize(io, candidate_radius_cm)
+    serialize(io, turn_penalty)
+    return bytes2hex(SHA.sha256(take!(io)))
+end
+
+function _growth_source_counter_totals(states)
+    return (
+        cpu_calls=sum(state.source_cpu_calls for state in values(states); init=Int64(0)),
+        cpu_nanoseconds=sum(state.source_cpu_nanoseconds for state in values(states); init=Int64(0)),
+        gpu_calls=sum(state.source_gpu_calls for state in values(states); init=Int64(0)),
+        gpu_nanoseconds=sum(state.source_gpu_nanoseconds for state in values(states); init=Int64(0)),
+        gpu_certified_queries=sum(
+            state.source_gpu_certified_queries for state in values(states);
+            init=Int64(0)),
+        gpu_cpu_fallback_queries=sum(
+            state.source_gpu_cpu_fallback_queries for state in values(states);
+            init=Int64(0)),
+        gpu_preferred_trees=count(
+            state -> state.gpu_source_preferred, values(states)),
+        gpu_trial_rejected_trees=count(
+            state -> state.source_gpu_trial_rejected, values(states)),
+    )
+end
+
+function _growth_source_counter_delta(current, previous)
+    return (
+        cpu_calls=current.cpu_calls - previous.cpu_calls,
+        cpu_seconds=(current.cpu_nanoseconds - previous.cpu_nanoseconds) / 1.0e9,
+        gpu_calls=current.gpu_calls - previous.gpu_calls,
+        gpu_seconds=(current.gpu_nanoseconds - previous.gpu_nanoseconds) / 1.0e9,
+        gpu_certified_queries=
+            current.gpu_certified_queries - previous.gpu_certified_queries,
+        gpu_cpu_fallback_queries=
+            current.gpu_cpu_fallback_queries - previous.gpu_cpu_fallback_queries,
+        gpu_preferred_trees=current.gpu_preferred_trees,
+        gpu_trial_rejected_trees=current.gpu_trial_rejected_trees,
+    )
+end
 
 function _growth_routing_counter_totals(caches)
     return (
         astar_calls=sum(cache.astar_calls for cache in values(caches); init=Int64(0)),
         astar_nanoseconds=sum(cache.astar_nanoseconds for cache in values(caches); init=Int64(0)),
+        astar_budget_exhaustions=sum(
+            cache.astar_budget_exhaustions for cache in values(caches);
+            init=Int64(0)),
+        bidirectional_fallbacks=sum(
+            cache.bidirectional_fallbacks for cache in values(caches);
+            init=Int64(0)),
         path_edges_checked=sum(cache.path_edges_checked for cache in values(caches); init=Int64(0)),
         newly_blocked_edges=sum(cache.newly_blocked_edges for cache in values(caches); init=Int64(0)),
         reroutes=sum(cache.reroutes for cache in values(caches); init=Int64(0)),
         cached_blocked_edges=sum(length(cache.blocked_edges) for cache in values(caches); init=0),
+        gpu_screen_calls=sum(cache.gpu_screen_calls for cache in values(caches); init=Int64(0)),
+        gpu_screen_pairs=sum(cache.gpu_screen_pairs for cache in values(caches); init=Int64(0)),
+        gpu_screen_nanoseconds=sum(cache.gpu_screen_nanoseconds for cache in values(caches); init=Int64(0)),
+        gpu_candidate_nanoseconds=sum(cache.gpu_candidate_nanoseconds for cache in values(caches); init=Int64(0)),
+        gpu_confirmed_edges=sum(cache.gpu_confirmed_edges for cache in values(caches); init=Int64(0)),
+        gpu_certified_edges=sum(cache.gpu_certified_edges for cache in values(caches); init=Int64(0)),
+        target_incident_prefetches=sum(cache.target_incident_prefetches for cache in values(caches); init=Int64(0)),
+        target_edges_prefetched=sum(cache.target_edges_prefetched for cache in values(caches); init=Int64(0)),
+        target_cutoffs=sum(cache.target_cutoffs for cache in values(caches); init=Int64(0)),
+        cpu_clearance_checks=sum(cache.cpu_clearance_checks for cache in values(caches); init=Int64(0)),
+        cpu_clearance_nanoseconds=sum(cache.cpu_clearance_nanoseconds for cache in values(caches); init=Int64(0)),
+        successful_route_hits=sum(cache.successful_route_hits for cache in values(caches); init=Int64(0)),
+        failed_route_hits=sum(cache.failed_route_hits for cache in values(caches); init=Int64(0)),
     )
 end
 
@@ -1064,36 +2112,270 @@ function _growth_routing_counter_delta(current, previous)
     return (
         astar_calls=current.astar_calls - previous.astar_calls,
         astar_seconds=(current.astar_nanoseconds - previous.astar_nanoseconds) / 1.0e9,
+        astar_budget_exhaustions=
+            current.astar_budget_exhaustions - previous.astar_budget_exhaustions,
+        bidirectional_fallbacks=
+            current.bidirectional_fallbacks - previous.bidirectional_fallbacks,
         path_edges_checked=current.path_edges_checked - previous.path_edges_checked,
         newly_blocked_edges=current.newly_blocked_edges - previous.newly_blocked_edges,
         reroutes=current.reroutes - previous.reroutes,
         cached_blocked_edges=current.cached_blocked_edges,
+        gpu_screen_calls=current.gpu_screen_calls - previous.gpu_screen_calls,
+        gpu_screen_pairs=current.gpu_screen_pairs - previous.gpu_screen_pairs,
+        gpu_screen_seconds=(current.gpu_screen_nanoseconds - previous.gpu_screen_nanoseconds) / 1.0e9,
+        gpu_candidate_seconds=(current.gpu_candidate_nanoseconds - previous.gpu_candidate_nanoseconds) / 1.0e9,
+        gpu_confirmed_edges=current.gpu_confirmed_edges - previous.gpu_confirmed_edges,
+        gpu_certified_edges=current.gpu_certified_edges - previous.gpu_certified_edges,
+        target_incident_prefetches=current.target_incident_prefetches - previous.target_incident_prefetches,
+        target_edges_prefetched=current.target_edges_prefetched - previous.target_edges_prefetched,
+        target_cutoffs=current.target_cutoffs - previous.target_cutoffs,
+        cpu_clearance_checks=current.cpu_clearance_checks - previous.cpu_clearance_checks,
+        cpu_clearance_seconds=(current.cpu_clearance_nanoseconds - previous.cpu_clearance_nanoseconds) / 1.0e9,
+        successful_route_hits=current.successful_route_hits - previous.successful_route_hits,
+        failed_route_hits=current.failed_route_hits - previous.failed_route_hits,
     )
+end
+
+function _clear_growth_blocked_edge_caches!(routing_caches)
+    cleared = 0
+    for cache in values(routing_caches)
+        cleared += length(cache.blocked_edges)
+        empty!(cache.blocked_edges)
+        empty!(cache.failed_routes)
+    end
+    return cleared
+end
+
+function _growth_gpu_route_edge_screen!(
+        cache::GrowthRoutingCache,
+        collision_state::GrowthCollisionState,
+        segment_index::SegmentSpatialIndex,
+        edge_starts::Vector{SVector{3, Float64}},
+        edge_stops::Vector{SVector{3, Float64}},
+        candidate_radius_cm::Float64,
+        maximum_obstacle_radius_cm::Float64)
+    collision_state.gpu_enabled || return nothing
+    isempty(edge_starts) && return falses(0)
+    length(edge_starts) == length(edge_stops) ||
+        error("growth route-edge query arrays must have equal length")
+
+    candidate_started_at = time_ns()
+    pair_query_indices = Int32[]
+    obstacle_segment_indices = Int32[]
+    for edge in eachindex(edge_starts)
+        padding_cm = candidate_radius_cm + maximum_obstacle_radius_cm
+        padding = SVector(padding_cm, padding_cm, padding_cm)
+        candidates = _segment_index_aabb_candidates(
+            segment_index,
+            min.(edge_starts[edge], edge_stops[edge]) - padding,
+            max.(edge_starts[edge], edge_stops[edge]) + padding)
+        length(pair_query_indices) + length(candidates) <= typemax(Int32) ||
+            return nothing
+        append!(pair_query_indices, fill(Int32(edge), length(candidates)))
+        append!(obstacle_segment_indices, Int32.(candidates))
+    end
+    cache.gpu_candidate_nanoseconds += time_ns() - candidate_started_at
+    isempty(pair_query_indices) && return falses(length(edge_starts))
+
+    screen_started_at = time_ns()
+    pair_maybe = _growth_gpu_pair_maybe_collisions!(
+        collision_state,
+        edge_starts, edge_stops,
+        fill(candidate_radius_cm, length(edge_starts)),
+        pair_query_indices, obstacle_segment_indices)
+    cache.gpu_screen_nanoseconds += time_ns() - screen_started_at
+    pair_maybe === nothing && return nothing
+    cache.gpu_screen_calls += 1
+    cache.gpu_screen_pairs += length(pair_query_indices)
+    edge_maybe = falses(length(edge_starts))
+    @inbounds for pair in eachindex(pair_maybe)
+        pair_maybe[pair] || continue
+        edge_maybe[pair_query_indices[pair]] = true
+    end
+    return edge_maybe
+end
+
+"""
+Conservatively screen A* edges against immutable external artery/vein trees.
+
+Each obstacle owns a replicated GPU mirror whose indices match its CPU spatial
+index. A negative for every enumerated pair certifies external clearance; a
+positive or backend failure always falls back to the exact CPU capsule test.
+"""
+function _growth_gpu_external_route_edge_screen!(
+        cache::GrowthRoutingCache,
+        edge_starts::Vector{SVector{3, Float64}},
+        edge_stops::Vector{SVector{3, Float64}},
+        candidate_radius_cm::Float64,
+        external_collision_obstacles)
+    isempty(external_collision_obstacles) && return falses(length(edge_starts))
+    all(obstacle -> hasproperty(obstacle, :gpu_state) &&
+            obstacle.gpu_state !== nothing,
+        external_collision_obstacles) || return nothing
+    edge_maybe = falses(length(edge_starts))
+    for obstacle in external_collision_obstacles
+        pair_query_indices = Int32[]
+        obstacle_segment_indices = Int32[]
+        candidate_started_at = time_ns()
+        for edge in eachindex(edge_starts)
+            padding_cm = candidate_radius_cm + obstacle.maximum_radius_cm
+            padding = SVector(padding_cm, padding_cm, padding_cm)
+            candidates = _segment_index_aabb_candidates(
+                obstacle.segment_index,
+                min.(edge_starts[edge], edge_stops[edge]) - padding,
+                max.(edge_starts[edge], edge_stops[edge]) + padding)
+            length(pair_query_indices) + length(candidates) <= typemax(Int32) ||
+                return nothing
+            append!(pair_query_indices,
+                    fill(Int32(edge), length(candidates)))
+            append!(obstacle_segment_indices, Int32.(candidates))
+        end
+        cache.gpu_candidate_nanoseconds += time_ns() - candidate_started_at
+        isempty(pair_query_indices) && continue
+        screen_started_at = time_ns()
+        pair_maybe = try
+            _gpu_growth_pair_maybe_collisions(
+                obstacle.gpu_state,
+                edge_starts, edge_stops,
+                fill(candidate_radius_cm, length(edge_starts)),
+                pair_query_indices, obstacle_segment_indices)
+        catch exception
+            @warn "external artery/vein GPU screen failed; using exact CPU predicates" obstacle=obstacle.name exception=exception
+            return nothing
+        finally
+            cache.gpu_screen_nanoseconds += time_ns() - screen_started_at
+        end
+        cache.gpu_screen_calls += 1
+        cache.gpu_screen_pairs += length(pair_query_indices)
+        @inbounds for pair in eachindex(pair_maybe)
+            pair_maybe[pair] || continue
+            edge_maybe[pair_query_indices[pair]] = true
+        end
+    end
+    return edge_maybe
+end
+
+function _combine_growth_gpu_route_screens(local_maybe, external_maybe)
+    (local_maybe === nothing || external_maybe === nothing) && return nothing
+    length(local_maybe) == length(external_maybe) || error(
+        "local and external GPU route screens have unequal lengths")
+    return local_maybe .| external_maybe
+end
+
+function _growth_route_edge_is_clear_cpu!(
+        cache::GrowthRoutingCache,
+        tree::GrowthTree,
+        segment_index::SegmentSpatialIndex,
+        edge_start::SVector{3, Float64},
+        edge_stop::SVector{3, Float64},
+        candidate_radius_cm::Float64,
+        obstacle_radii_cm::Vector{Float64},
+        maximum_obstacle_radius_cm::Float64,
+        external_collision_obstacles)
+    started_at = time_ns()
+    cache.cpu_clearance_checks += 1
+    clear = _growth_graph_edge_has_compact_clearance(
+        tree, edge_start, edge_stop, candidate_radius_cm,
+        obstacle_radii_cm, maximum_obstacle_radius_cm;
+        segment_index=segment_index) &&
+        isempty(_growth_path_external_tree_collisions(
+            edge_start, SVector{3, Float64}[edge_stop],
+            candidate_radius_cm, external_collision_obstacles))
+    cache.cpu_clearance_nanoseconds += time_ns() - started_at
+    return clear
+end
+
+function _growth_route_edge_external_is_clear_cpu!(
+        cache::GrowthRoutingCache,
+        edge_start::SVector{3, Float64},
+        edge_stop::SVector{3, Float64},
+        candidate_radius_cm::Float64,
+        external_collision_obstacles)
+    isempty(external_collision_obstacles) && return true
+    started_at = time_ns()
+    cache.cpu_clearance_checks += 1
+    clear = isempty(_growth_path_external_tree_collisions(
+        edge_start, SVector{3, Float64}[edge_stop],
+        candidate_radius_cm, external_collision_obstacles))
+    cache.cpu_clearance_nanoseconds += time_ns() - started_at
+    return clear
+end
+
+function _growth_target_is_cut_off(
+        graph::DomainGraph, target_index::Int, blocked_edges::Set{UInt64})
+    isempty(graph.neighbors[target_index]) && return true
+    return all(neighbor ->
+        _route_undirected_edge_key(target_index, neighbor) in blocked_edges,
+        graph.neighbors[target_index])
+end
+
+function _growth_block_colliding_target_edges!(
+        cache::GrowthRoutingCache,
+        graph::DomainGraph,
+        target_index::Int,
+        tree::GrowthTree,
+        segment_index::SegmentSpatialIndex,
+        candidate_radius_cm::Float64,
+        obstacle_radii_cm::Vector{Float64},
+        maximum_obstacle_radius_cm::Float64,
+        external_collision_obstacles)
+    newly_blocked = 0
+    prefetched = 0
+    cache.target_incident_prefetches += 1
+    for neighbor in graph.neighbors[target_index]
+        edge = _route_undirected_edge_key(target_index, neighbor)
+        edge in cache.blocked_edges && continue
+        cache.path_edges_checked += 1
+        prefetched += 1
+        _growth_route_edge_is_clear_cpu!(
+            cache, tree, segment_index,
+            graph.points[target_index], graph.points[neighbor],
+            candidate_radius_cm, obstacle_radii_cm,
+            maximum_obstacle_radius_cm,
+            external_collision_obstacles) && continue
+        push!(cache.blocked_edges, edge)
+        cache.newly_blocked_edges += 1
+        newly_blocked += 1
+    end
+    cache.target_edges_prefetched += prefetched
+    return newly_blocked
 end
 
 function _growth_shortest_path_astar_compact!(
         workspace::RouteWorkspace,
         graph::DomainGraph,
+        sgrid::GraphSpatialGrid,
         domain::VoxelShellDomain,
         tree::GrowthTree,
         segment_index::SegmentSpatialIndex,
         anchor::GrowthAnchor,
         target_index::Int;
+        candidate_radius_cm::Float64=0.5 * tree.terminal_diameter_cm,
         turn_penalty::Float64=0.0,
         max_anchor_gap_cm::Float64=Inf,
         collision_state::Union{Nothing,GrowthCollisionState}=nothing,
-        routing_cache::Union{Nothing,GrowthRoutingCache}=nothing)
+        routing_cache::Union{Nothing,GrowthRoutingCache}=nothing,
+        external_collision_obstacles=(),
+        additional_edge_clearance=(edge_start, edge_stop) -> true,
+        allow_route_failure_cache::Bool=false)
     state = collision_state === nothing ? GrowthCollisionState(tree) : collision_state
     length(state.obstacle_radii_cm) == length(tree.segment_start) ||
         error("growth collision state is stale")
     obstacle_radii_cm = state.obstacle_radii_cm
-    candidate_radius_cm = 0.5 * tree.terminal_diameter_cm
+    isfinite(candidate_radius_cm) && candidate_radius_cm > 0.0 || error(
+        "growth route candidate radius must be finite and positive")
     maximum_obstacle_radius_cm = state.maximum_obstacle_radius_cm
     sources = _growth_free_graph_sources(
         graph, domain, tree, segment_index, anchor, candidate_radius_cm,
         obstacle_radii_cm, maximum_obstacle_radius_cm,
         state.maximum_xcat_radius_cm;
-        max_anchor_gap_cm=max_anchor_gap_cm)
+        max_anchor_gap_cm=max_anchor_gap_cm,
+        sgrid=sgrid,
+        collision_state=state,
+        routing_cache=routing_cache,
+        external_collision_obstacles=external_collision_obstacles)
+    filter!(source -> additional_edge_clearance(
+        anchor.point, graph.points[source]), sources)
     isempty(sources) && return Int[]
     source_connector_costs_cm =
         [norm(graph.points[source] - anchor.point) for source in sources]
@@ -1102,22 +2384,38 @@ function _growth_shortest_path_astar_compact!(
         candidate_radius_cm, obstacle_radii_cm, maximum_obstacle_radius_cm;
         turn_penalty=turn_penalty,
         source_connector_costs_cm=source_connector_costs_cm,
-        routing_cache=routing_cache)
+        source_connector_point=anchor.point,
+        collision_state=state,
+        routing_cache=routing_cache,
+        external_collision_obstacles=external_collision_obstacles,
+        additional_edge_clearance=additional_edge_clearance,
+        allow_route_failure_cache=allow_route_failure_cache)
 end
 
 @inline _growth_undirected_graph_edge(u::Int, v::Int) =
     u < v ? (u, v) : (v, u)
 
 """
-Run A* with lazy, exact compact-capsule validation.
+Run A* with lazy compact-capsule validation.
 
-A candidate shortest path is cheap to propose. Every edge on that path is then
-checked against the exact finite-radius capsule predicate. Colliding edges are
-removed and A* is repeated. Each failed iteration removes at least one graph
-edge, so the procedure terminates on a finite graph and returns exactly the
-same admissible path set as checking every explored A* edge eagerly.
+A candidate shortest path is cheap to propose. When the common off-graph
+connector point is supplied, the undirected search first runs from the tissue
+target toward the candidate source nodes. This returns the same global minimum
+of graph length plus connector length as the forward search. Either direction
+can nevertheless contain most of the graph, so each directional A* has a
+deterministic expansion budget. Exhausting both budgets invokes exact
+bidirectional connectivity followed, when connected, by exact bidirectional
+Dijkstra; budget exhaustion is never treated as evidence of infeasibility.
+The CPU reference evaluates the exact finite-radius capsule
+predicate. When conservative Float64 CUDA screening is active, device
+negatives jointly certify synchronized same-tree and external-tree route
+candidates, while device positives are confirmed by the CPU before removal. Every
+returned path receives the complete exact CPU predicate again at serial commit
+before mutation. Each failed routing iteration removes at least one CPU-proved
+graph edge, so the procedure terminates on a finite graph and preserves the
+exact admissible commit set.
 """
-function _growth_shortest_path_astar_lazy_compact!(
+function _growth_shortest_path_astar_lazy_compact_unlocked!(
         workspace::RouteWorkspace,
         graph::DomainGraph,
         sources::Vector{Int},
@@ -1129,41 +2427,844 @@ function _growth_shortest_path_astar_lazy_compact!(
         maximum_obstacle_radius_cm::Float64;
         turn_penalty::Float64=0.0,
         source_connector_costs_cm::Union{Nothing,Vector{Float64}}=nothing,
-        routing_cache::Union{Nothing,GrowthRoutingCache}=nothing)
+        source_connector_point::Union{Nothing,SVector{3, Float64}}=nothing,
+        astar_direction_budget::Int=65_536,
+        collision_state::Union{Nothing,GrowthCollisionState}=nothing,
+        routing_cache::Union{Nothing,GrowthRoutingCache}=nothing,
+        external_collision_obstacles=(),
+        additional_edge_clearance=(edge_start, edge_stop) -> true,
+        allow_route_failure_cache::Bool=false)
     cache = routing_cache === nothing ? GrowthRoutingCache() : routing_cache
     blocked_edges = cache.blocked_edges
     connector_costs_cm = source_connector_costs_cm === nothing ?
         zeros(Float64, length(sources)) : source_connector_costs_cm
     length(connector_costs_cm) == length(sources) ||
         error("growth source connector count does not match source count")
+    astar_direction_budget >= 1 || error(
+        "A* direction budget must be positive")
+    if source_connector_point !== nothing
+        all(isfinite, source_connector_point) || error(
+            "growth source connector point must be finite")
+        tolerance_cm = 64.0 * eps(Float64) * max(
+            1.0, maximum(abs, source_connector_point),
+            maximum((maximum(abs, graph.points[source]) for source in sources);
+                    init=0.0))
+        all(connector_costs_cm[position] + tolerance_cm >=
+                norm(graph.points[source] - source_connector_point)
+            for (position, source) in enumerate(sources)) || error(
+                "growth source connector costs cannot understate Euclidean " *
+            "distance to the common connector point")
+    end
+    route_key = _growth_route_cache_key(
+        :single_target, sources, Int[target_index], connector_costs_cm,
+        graph.points[target_index], candidate_radius_cm, turn_penalty)
+    if allow_route_failure_cache && route_key in cache.failed_routes
+        cache.failed_route_hits += 1
+        return Int[]
+    end
+    cached_candidate = get(cache.successful_routes, route_key, nothing)
     while true
+        if !(target_index in sources) &&
+                _growth_target_is_cut_off(graph, target_index, blocked_edges)
+            cache.target_cutoffs += 1
+            allow_route_failure_cache && push!(cache.failed_routes, route_key)
+            return Int[]
+        end
         astar_started_at = time_ns()
-        path = _shortest_path_astar_candidates!(
-            workspace, graph, sources, connector_costs_cm,
-            [target_index], [0.0], graph.points[target_index];
-            turn_penalty=turn_penalty,
-            forbidden_edges=blocked_edges)
+        cache_usable = cached_candidate !== nothing && all(
+            _route_undirected_edge_key(
+                cached_candidate[position], cached_candidate[position + 1]) ∉
+                blocked_edges
+            for position in 1:(length(cached_candidate) - 1))
+        search_calls = cache_usable ? 0 : 1
+        path = if cache_usable
+            cache.successful_route_hits += 1
+            path_from_cache = copy(cached_candidate)
+            cached_candidate = nothing
+            path_from_cache
+        elseif source_connector_point === nothing
+            _shortest_path_astar_candidates!(
+                workspace, graph, sources, connector_costs_cm,
+                [target_index], [0.0], graph.points[target_index];
+                turn_penalty=turn_penalty,
+                forbidden_edges=blocked_edges)
+        else
+            target_status = Ref(:searching)
+            target_path = _shortest_path_astar_candidates!(
+                workspace, graph, [target_index], [0.0],
+                sources, connector_costs_cm, source_connector_point;
+                turn_penalty=turn_penalty,
+                forbidden_edges=blocked_edges,
+                maximum_closed_nodes=astar_direction_budget,
+                search_status_out=target_status)
+            if target_status[] !== :budget_exhausted
+                reverse!(target_path)
+            else
+                cache.astar_budget_exhaustions += 1
+                source_status = Ref(:searching)
+                search_calls += 1
+                source_path = _shortest_path_astar_candidates!(
+                    workspace, graph, sources, connector_costs_cm,
+                    [target_index], [0.0], graph.points[target_index];
+                    turn_penalty=turn_penalty,
+                    forbidden_edges=blocked_edges,
+                    maximum_closed_nodes=astar_direction_budget,
+                    search_status_out=source_status)
+                if source_status[] !== :budget_exhausted
+                    source_path
+                else
+                    cache.astar_budget_exhaustions += 1
+                    cache.bidirectional_fallbacks += 1
+                    search_calls += 1
+                    _shortest_path_bidirectional_candidates!(
+                        workspace, graph, sources, connector_costs_cm,
+                        target_index; forbidden_edges=blocked_edges)
+                end
+            end
+        end
         cache.astar_nanoseconds += time_ns() - astar_started_at
-        cache.astar_calls += 1
-        isempty(path) && return Int[]
+        cache.astar_calls += search_calls
+        if isempty(path)
+            allow_route_failure_cache && push!(cache.failed_routes, route_key)
+            return Int[]
+        end
+        if collision_state === nothing || !collision_state.gpu_enabled
+            new_blocked_edges = 0
+            target_incident_collision = false
+            for edge_position in 1:(length(path) - 1)
+                u = path[edge_position]
+                v = path[edge_position + 1]
+                cache.path_edges_checked += 1
+                (_growth_route_edge_is_clear_cpu!(
+                    cache, tree, segment_index,
+                    graph.points[u], graph.points[v],
+                    candidate_radius_cm, obstacle_radii_cm,
+                    maximum_obstacle_radius_cm,
+                    external_collision_obstacles) &&
+                 additional_edge_clearance(
+                    graph.points[u], graph.points[v])) && continue
+                edge = _route_undirected_edge_key(u, v)
+                edge in blocked_edges && continue
+                push!(blocked_edges, edge)
+                cache.newly_blocked_edges += 1
+                new_blocked_edges += 1
+                (u == target_index || v == target_index) &&
+                    (target_incident_collision = true)
+            end
+            target_incident_collision &&
+                (new_blocked_edges += _growth_block_colliding_target_edges!(
+                    cache, graph, target_index, tree, segment_index,
+                    candidate_radius_cm, obstacle_radii_cm,
+                    maximum_obstacle_radius_cm,
+                    external_collision_obstacles))
+            if new_blocked_edges == 0
+                cache.successful_routes[route_key] = copy(path)
+                return path
+            end
+            delete!(cache.successful_routes, route_key)
+            cache.reroutes += 1
+            continue
+        end
+        edge_starts = SVector{3, Float64}[
+            graph.points[path[position]] for position in 1:(length(path) - 1)]
+        edge_stops = SVector{3, Float64}[
+            graph.points[path[position + 1]] for position in 1:(length(path) - 1)]
+        local_gpu_maybe = collision_state === nothing ? nothing :
+            _growth_gpu_route_edge_screen!(
+                cache, collision_state, segment_index,
+                edge_starts, edge_stops,
+                candidate_radius_cm, maximum_obstacle_radius_cm)
+        external_gpu_maybe = _growth_gpu_external_route_edge_screen!(
+            cache, edge_starts, edge_stops, candidate_radius_cm,
+            external_collision_obstacles)
+        gpu_maybe = _combine_growth_gpu_route_screens(
+            local_gpu_maybe, external_gpu_maybe)
         new_blocked_edges = 0
-        for edge_position in 1:(length(path) - 1)
+        target_incident_collision = false
+        for edge_position in eachindex(edge_starts)
             u = path[edge_position]
             v = path[edge_position + 1]
             cache.path_edges_checked += 1
-            _growth_graph_edge_has_compact_clearance(
-                tree, graph.points[u], graph.points[v], candidate_radius_cm,
-                obstacle_radii_cm, maximum_obstacle_radius_cm;
-                segment_index=segment_index) && continue
+            clear = if gpu_maybe === nothing
+                _growth_route_edge_is_clear_cpu!(
+                    cache, tree, segment_index,
+                    edge_starts[edge_position], edge_stops[edge_position],
+                    candidate_radius_cm, obstacle_radii_cm,
+                    maximum_obstacle_radius_cm,
+                    external_collision_obstacles)
+            elseif gpu_maybe[edge_position]
+                # A CUDA positive can only remove an A* edge after the original
+                # CPU predicate confirms it.
+                cpu_clear = _growth_route_edge_is_clear_cpu!(
+                    cache, tree, segment_index,
+                    edge_starts[edge_position], edge_stops[edge_position],
+                    candidate_radius_cm, obstacle_radii_cm,
+                    maximum_obstacle_radius_cm,
+                    external_collision_obstacles)
+                !cpu_clear && (cache.gpu_confirmed_edges += 1)
+                cpu_clear
+            else
+                # Both local and external candidate enumerations are complete
+                # broad phases and CUDA thresholds are conservatively inflated.
+                # Exact serial precommit validation is still repeated before
+                # mutation.
+                cache.gpu_certified_edges += 1
+                true
+            end
+            clear = clear && additional_edge_clearance(
+                edge_starts[edge_position], edge_stops[edge_position])
+            clear && continue
             edge = _route_undirected_edge_key(u, v)
             edge in blocked_edges && continue
             push!(blocked_edges, edge)
             cache.newly_blocked_edges += 1
             new_blocked_edges += 1
+            (u == target_index || v == target_index) &&
+                (target_incident_collision = true)
         end
-        new_blocked_edges == 0 && return path
+        target_incident_collision &&
+            (new_blocked_edges += _growth_block_colliding_target_edges!(
+                cache, graph, target_index, tree, segment_index,
+                candidate_radius_cm, obstacle_radii_cm,
+                maximum_obstacle_radius_cm,
+                external_collision_obstacles))
+        if new_blocked_edges == 0
+            cache.successful_routes[route_key] = copy(path)
+            return path
+        end
+        delete!(cache.successful_routes, route_key)
         cache.reroutes += 1
     end
+end
+
+function _growth_shortest_path_astar_lazy_compact!(
+        workspace::RouteWorkspace, args...; kwargs...)
+    # A complete lazy-routing transaction can invoke forward A*, reverse A*,
+    # and bidirectional fallback while accumulating exact blocked edges. Keep
+    # the ephemeral heap/label workspace under one owner across that entire
+    # transaction. This has no cost for the intended one-workspace-per-worker
+    # path and fails safe if a scheduler or future caller aliases a workspace.
+    lock(workspace.operation_lock)
+    try
+        return _growth_shortest_path_astar_lazy_compact_unlocked!(
+            workspace, args...; kwargs...)
+    finally
+        unlock(workspace.operation_lock)
+    end
+end
+
+"""
+Return whether the Euclidean anchor-to-target segment is already a complete
+admissible route.
+
+For a fixed anchor and radius, no curve can be shorter than this segment. It
+therefore minimizes both new-vessel volume and Poiseuille resistance among all
+routes from that anchor. The shortcut is accepted only after the same exact
+domain, fixed-entry, same-tree capsule, and external-tree predicates used by
+the routed construction. A* remains the obstacle-detour solver when any of
+these predicates fails.
+"""
+function _growth_direct_path_is_admissible(
+        tree::GrowthTree,
+        anchor::GrowthAnchor,
+        target::SVector{3, Float64},
+        segment_index::SegmentSpatialIndex,
+        collision_state::GrowthCollisionState,
+        domain;
+        candidate_radius_cm::Float64=0.5 * tree.terminal_diameter_cm,
+        max_anchor_gap_cm::Float64,
+        external_collision_obstacles=())
+    isfinite(max_anchor_gap_cm) && max_anchor_gap_cm >= 0.0 ||
+        max_anchor_gap_cm == Inf || error(
+            "maximum anchor gap must be nonnegative")
+    norm(target - anchor.point) > DEGENERATE_SEGMENT_LENGTH_CM || return false
+    isfinite(candidate_radius_cm) && candidate_radius_cm > 0.0 || error(
+        "growth direct-path candidate radius must be finite and positive")
+
+    if _anchor_touches_xcat(tree, anchor)
+        _point_in_domain(domain, target) || return false
+        external_gap_cm = _growth_xcat_exit_excess_length_cm(
+            tree, anchor, target, candidate_radius_cm;
+            segment_index=segment_index,
+            obstacle_radii_cm=collision_state.obstacle_radii_cm,
+            maximum_xcat_radius_cm=collision_state.maximum_xcat_radius_cm)
+        external_gap_cm <= max_anchor_gap_cm * (1.0 + 1.0e-9) || return false
+    else
+        _point_in_domain(domain, anchor.point) || return false
+        _edge_stays_in_domain(domain, anchor.point, target) || return false
+    end
+
+    direct_path = SVector{3, Float64}[target]
+    isempty(_growth_path_compact_collisions(
+        tree, anchor, direct_path;
+        candidate_radius_cm=candidate_radius_cm,
+        segment_index=segment_index,
+        obstacle_radii_cm=collision_state.obstacle_radii_cm,
+        maximum_obstacle_radius_cm=
+            collision_state.maximum_obstacle_radius_cm,
+        maximum_xcat_radius_cm=collision_state.maximum_xcat_radius_cm,
+        obstacle_radii_validated=true)) || return false
+    return isempty(_growth_path_external_tree_collisions(
+        anchor.point, direct_path, candidate_radius_cm,
+        external_collision_obstacles))
+end
+
+function _prepare_growth_proposal_for_anchor(
+        frontier_index::Int,
+        target::SVector{3, Float64},
+        target_idx::Int,
+        tree::GrowthTree,
+        segment_index::SegmentSpatialIndex,
+        collision_state::GrowthCollisionState,
+        routing_cache::GrowthRoutingCache,
+        route_workspace,
+        graph::DomainGraph,
+        sgrid::GraphSpatialGrid,
+        domain;
+        use_indexed_anchor::Bool,
+        excluded_anchor_segments,
+        anchor_split_range,
+        terminal_bifurcation_split_fraction::Float64,
+        use_astar_routing::Bool,
+        turn_penalty::Float64,
+        max_anchor_gap_cm::Float64,
+        max_path_nodes::Int,
+        smooth_passes::Int,
+        spline_density::Int,
+        snap_terminal_to_target::Bool,
+        max_terminal_snap_cm::Float64,
+        effective_supply_radius_cm::Float64,
+        max_branch_length_cm::Float64,
+        max_route_tortuosity::Float64,
+        hydraulic_guards_enabled::Bool,
+        hydraulic_reference_resistance::Float64,
+        hydraulic_existing_path_weight::Float64,
+        path_length_cost_weight::Float64,
+        branchpoint_depth_cost_weight::Float64,
+        max_terminal_path_resistance_rel::Float64,
+        max_terminal_path_length_cm::Float64,
+        max_branchpoint_generation::Int,
+        blood_viscosity_poise::Float64,
+        hydraulic_cost_weight::Float64,
+        hydraulic_reference_length_cm::Float64,
+        max_new_branch_resistance_rel::Float64,
+        min_hydraulic_score_cm::Float64,
+        global_effective_distance_cm::Float64,
+        territory_weight::Float64,
+        candidate_anchor::GrowthAnchor,
+        external_collision_obstacles=())
+    empty_result(status) = (
+        status=status,
+        proposal=nothing,
+        hydraulic_metrics_recorded=false,
+        new_branch_resistance_rel=NaN,
+        terminal_path_resistance_rel=NaN,
+    )
+    _growth_anchor_matches_tree(tree, candidate_anchor) || error(
+        "construction anchor no longer matches the tree")
+    anchor = candidate_anchor
+    anchor_point = anchor.point
+    direct_path = _growth_direct_path_is_admissible(
+        tree, anchor, target, segment_index, collision_state, domain;
+        max_anchor_gap_cm=max_anchor_gap_cm,
+        external_collision_obstacles=external_collision_obstacles)
+    graph_path_points = if direct_path
+        SVector{3, Float64}[target]
+    else
+        path_ids = use_astar_routing ?
+            _growth_shortest_path_astar_compact!(
+                route_workspace, graph, sgrid, domain, tree,
+                segment_index, anchor, target_idx;
+                turn_penalty=turn_penalty,
+                max_anchor_gap_cm=max_anchor_gap_cm,
+                collision_state=collision_state,
+                routing_cache=routing_cache,
+                external_collision_obstacles=external_collision_obstacles) :
+            _shortest_path(graph,
+                first(_nearest_graph_index(sgrid, anchor_point)),
+                target_idx; turn_penalty=turn_penalty)
+        isempty(path_ids) && return empty_result(:route_empty)
+        [graph.points[i] for i in path_ids]
+    end
+    path_points = direct_path ? graph_path_points :
+        _prepare_branch_path(graph_path_points, domain;
+            max_nodes=max_path_nodes,
+            smooth_passes=smooth_passes,
+            spline_density=spline_density)
+    path_points = _trim_growth_route_prefix(anchor_point, path_points)
+    if !isempty(path_points) && !isempty(
+            _growth_path_compact_collisions(
+                tree, anchor, path_points;
+                segment_index=segment_index,
+                obstacle_radii_cm=collision_state.obstacle_radii_cm,
+                maximum_obstacle_radius_cm=
+                    collision_state.maximum_obstacle_radius_cm,
+                maximum_xcat_radius_cm=
+                    collision_state.maximum_xcat_radius_cm,
+                obstacle_radii_validated=true))
+        path_points = graph_path_points
+    end
+    isempty(path_points) && return empty_result(:prepared_empty)
+
+    if snap_terminal_to_target
+        _snap_growth_path_terminal!(
+            path_points, anchor_point, target, domain, max_terminal_snap_cm)
+    end
+    anchor, path_points, _ = _canonicalize_growth_path_prefix(
+        tree, anchor, path_points)
+    isempty(path_points) && return empty_result(:prepared_empty)
+    anchor_point = anchor.point
+    # Simplification can fall back to the raw graph polyline, and terminal
+    # snapping can append another edge. Recheck the final path, not only the
+    # first simplified candidate, so an unresolved acute junction never reaches
+    # the mutation transaction. This is especially important for analytic
+    # branchpoint refinement: a rejected refined anchor must leave the original
+    # feasible proposal available to the objective comparison.
+    !isempty(_growth_path_compact_collisions(
+        tree, anchor, path_points;
+        segment_index=segment_index,
+        obstacle_radii_cm=collision_state.obstacle_radii_cm,
+        maximum_obstacle_radius_cm=
+            collision_state.maximum_obstacle_radius_cm,
+        maximum_xcat_radius_cm=
+            collision_state.maximum_xcat_radius_cm,
+        obstacle_radii_validated=true)) &&
+        return empty_result(:prepared_empty)
+    route_length = _path_length_from_anchor(anchor_point, path_points)
+    chord_length = norm(path_points[end] - anchor_point)
+    route_tortuosity = chord_length > 1.0e-8 ?
+        route_length / chord_length : 1.0
+    if (isfinite(max_branch_length_cm) &&
+            route_length > max_branch_length_cm) ||
+            (isfinite(max_route_tortuosity) &&
+             route_tortuosity > max_route_tortuosity)
+        return empty_result(:route_geometry_rejected)
+    end
+
+    new_branch_rel = NaN
+    terminal_path_rel = NaN
+    if hydraulic_guards_enabled && hydraulic_reference_resistance > 0.0
+        new_branch_resistance = _growth_poiseuille_resistance(
+            route_length, max(tree.terminal_diameter_cm, eps(Float64));
+            viscosity_poise=blood_viscosity_poise)
+        new_branch_rel = new_branch_resistance / hydraulic_reference_resistance
+        need_anchor_resistance = hydraulic_existing_path_weight > 0.0 ||
+            isfinite(max_terminal_path_resistance_rel)
+        anchor_path_length_cm = (path_length_cost_weight > 0.0 ||
+            isfinite(max_terminal_path_length_cm)) ?
+            _growth_path_length_to_anchor(tree, anchor) : 0.0
+        terminal_path_length_cm = anchor_path_length_cm + route_length
+        branchpoint_generation = (branchpoint_depth_cost_weight > 0.0 ||
+            max_branchpoint_generation < typemax(Int)) ?
+            _growth_branchpoint_generation_to_anchor(tree, anchor) + 1 : 1
+        anchor_rel = need_anchor_resistance ?
+            _growth_path_resistance_to_anchor(tree, anchor;
+                viscosity_poise=blood_viscosity_poise) /
+                    hydraulic_reference_resistance : 0.0
+        terminal_path_rel = anchor_rel + new_branch_rel
+        weighted_cost_rel = new_branch_rel +
+            hydraulic_existing_path_weight * anchor_rel
+        coverage_gain_cm = max(
+            global_effective_distance_cm * territory_weight -
+                effective_supply_radius_cm, 0.0)
+        hydraulic_score_cm = coverage_gain_cm / (
+            1.0 +
+            hydraulic_cost_weight * log1p(max(weighted_cost_rel, 0.0)) +
+            path_length_cost_weight * terminal_path_length_cm /
+                max(hydraulic_reference_length_cm, eps(Float64)) +
+            branchpoint_depth_cost_weight * branchpoint_generation)
+        if new_branch_rel > max_new_branch_resistance_rel ||
+                terminal_path_rel > max_terminal_path_resistance_rel ||
+                terminal_path_length_cm > max_terminal_path_length_cm ||
+                branchpoint_generation > max_branchpoint_generation ||
+                hydraulic_score_cm < min_hydraulic_score_cm
+            return (
+                status=:hydraulic_rejected,
+                proposal=nothing,
+                hydraulic_metrics_recorded=true,
+                new_branch_resistance_rel=new_branch_rel,
+                terminal_path_resistance_rel=terminal_path_rel,
+            )
+        end
+    end
+
+    proposal = PreparedGrowthProposal(frontier_index, target, anchor, path_points)
+    return (
+        status=:ready,
+        proposal=proposal,
+        hydraulic_metrics_recorded=isfinite(new_branch_rel),
+        new_branch_resistance_rel=new_branch_rel,
+        terminal_path_resistance_rel=terminal_path_rel,
+    )
+end
+
+function _prepare_growth_proposal(
+        frontier_index::Int,
+        target::SVector{3, Float64},
+        target_idx::Int,
+        tree::GrowthTree,
+        segment_index::SegmentSpatialIndex,
+        collision_state::GrowthCollisionState,
+        routing_cache::GrowthRoutingCache,
+        route_workspace,
+        graph::DomainGraph,
+        sgrid::GraphSpatialGrid,
+        domain;
+        construction_policy::ConstructionPolicy=ConstructionPolicy(),
+        gamma::Float64,
+        proximal_gamma::Float64,
+        transition_diameter_cm::Float64,
+        use_indexed_anchor::Bool,
+        excluded_anchor_segments,
+        anchor_split_range,
+        terminal_bifurcation_split_fraction::Float64,
+        maximum_comparable_segment_length_cm::Float64=Inf,
+        completion_anchor_search::Bool=false,
+        branch_arc_lengths_cm=nothing,
+        completion_ready_candidate_count::Int=8,
+        kwargs...)
+    policy = _validate_construction_policy(construction_policy)
+    completion_ready_candidate_count >= 1 || error(
+        "completion ready-anchor candidate count must be positive")
+    completion_anchor_search && branch_arc_lengths_cm === nothing && error(
+        "completion anchor search requires biological branch arc lengths")
+    anchors = if policy.anchor_candidate_count == 1
+        GrowthAnchor[use_indexed_anchor ?
+            _find_growth_anchor_indexed(
+                tree, segment_index, target;
+                split_range=anchor_split_range,
+                terminal_bifurcation_split_fraction=
+                    terminal_bifurcation_split_fraction,
+                excluded_segments=excluded_anchor_segments) :
+            _find_growth_anchor(
+                tree, target;
+                split_range=anchor_split_range,
+                terminal_bifurcation_split_fraction=
+                    terminal_bifurcation_split_fraction,
+                excluded_segments=excluded_anchor_segments)]
+    else
+        _construction_anchor_candidates(
+            tree, segment_index, target, policy;
+            split_range=anchor_split_range,
+            terminal_bifurcation_split_fraction=
+                terminal_bifurcation_split_fraction,
+            maximum_comparable_segment_length_cm=
+                maximum_comparable_segment_length_cm,
+            excluded_segments=excluded_anchor_segments)
+    end
+
+    prepare_for_anchor(anchor) = _prepare_growth_proposal_for_anchor(
+        frontier_index, target, target_idx, tree, segment_index,
+        collision_state, routing_cache, route_workspace, graph, sgrid,
+        domain;
+        use_indexed_anchor=use_indexed_anchor,
+        excluded_anchor_segments=excluded_anchor_segments,
+        anchor_split_range=anchor_split_range,
+        terminal_bifurcation_split_fraction=
+            terminal_bifurcation_split_fraction,
+        candidate_anchor=anchor,
+        kwargs...)
+    objective_for_result(result) = _construction_objective_delta(
+        policy, tree, result.proposal.anchor,
+        result.proposal.path_points;
+        gamma=gamma,
+        proximal_gamma=proximal_gamma,
+        transition_diameter_cm=transition_diameter_cm)
+
+    results = Any[]
+    ready_candidates = Any[]
+    best_result = nothing
+    best_key = (Inf, typemax(Int), typemax(Int))
+    best_branch_arc_length_cm = NaN
+    refined_attempts = 0
+    evaluated_anchors = 0
+    completion_anchors_evaluated = 0
+    position = 0
+
+    function route_matches_branch_scale(result, branch_arc_length_cm::Float64)
+        !isfinite(branch_arc_length_cm) && return true
+        route_length_cm = _path_length_from_anchor(
+            result.proposal.anchor.point, result.proposal.path_points)
+        scale_floor_cm = max(tree.terminal_diameter_cm,
+            DEGENERATE_SEGMENT_LENGTH_CM)
+        shorter = max(min(route_length_cm, branch_arc_length_cm), scale_floor_cm)
+        longer = max(route_length_cm, branch_arc_length_cm)
+        return longer / shorter <= policy.comparable_length_ratio
+    end
+
+    function evaluate_anchor!(anchor::GrowthAnchor;
+            branch_arc_length_cm::Float64=NaN,
+            completion::Bool=false)
+        position += 1
+        evaluated_anchors += 1
+        completion && (completion_anchors_evaluated += 1)
+        _growth_terminal_count_delta(tree, anchor) == 1 || return false
+        result = prepare_for_anchor(anchor)
+        if result.status === :ready &&
+                !route_matches_branch_scale(result, branch_arc_length_cm)
+            result = merge(result, (
+                status=:route_geometry_rejected,
+                proposal=nothing,
+            ))
+        end
+        push!(results, result)
+        result.status === :ready || return false
+        construction_cost = objective_for_result(result)
+        segment_key = result.proposal.anchor.segment == 0 ?
+            typemax(Int) : result.proposal.anchor.segment
+        key = (construction_cost, position, segment_key)
+        push!(ready_candidates, (
+            key=key,
+            result=result,
+            refined=false,
+            branch_arc_length_cm=branch_arc_length_cm,
+        ))
+        if key < best_key
+            best_key = key
+            best_result = result
+            best_branch_arc_length_cm = branch_arc_length_cm
+        end
+        return true
+    end
+
+    for anchor in anchors
+        evaluate_anchor!(anchor)
+    end
+
+    if completion_anchor_search
+        primary_branches = BitSet()
+        for anchor in anchors
+            anchor.segment == 0 && continue
+            branch = _predicted_branch_first_segment(tree, anchor.segment)
+            branch == 0 || push!(primary_branches, branch)
+        end
+        completion_candidates = _construction_completion_anchor_candidates(
+            tree, segment_index, target, policy,
+            branch_arc_lengths_cm;
+            split_range=anchor_split_range,
+            terminal_bifurcation_split_fraction=
+                terminal_bifurcation_split_fraction,
+            excluded_segments=excluded_anchor_segments)
+        ready_completion_anchors = 0
+        for candidate in completion_candidates
+            candidate.branch_first_segment in primary_branches && continue
+            push!(primary_branches, candidate.branch_first_segment)
+            accepted = evaluate_anchor!(candidate.anchor;
+                branch_arc_length_cm=candidate.branch_arc_length_cm,
+                completion=true)
+            accepted && (ready_completion_anchors += 1)
+            ready_completion_anchors >= completion_ready_candidate_count &&
+                break
+        end
+    end
+    if best_result !== nothing && policy.optimize_branchpoint
+        refined_anchor = _refine_construction_anchor(
+            policy, tree, best_result.proposal.anchor,
+            best_result.proposal.path_points;
+            split_range=anchor_split_range,
+            gamma=gamma,
+            proximal_gamma=proximal_gamma,
+            transition_diameter_cm=transition_diameter_cm)
+        if refined_anchor != best_result.proposal.anchor
+            refined_attempts = 1
+            refined_result = prepare_for_anchor(refined_anchor)
+            push!(results, refined_result)
+            if refined_result.status === :ready &&
+                    !route_matches_branch_scale(
+                        refined_result, best_branch_arc_length_cm)
+                refined_result = merge(refined_result, (
+                    status=:route_geometry_rejected,
+                    proposal=nothing,
+                ))
+            end
+            if refined_result.status === :ready
+                refined_cost = objective_for_result(refined_result)
+                refined_segment_key = refined_result.proposal.anchor.segment == 0 ?
+                    typemax(Int) : refined_result.proposal.anchor.segment
+                refined_key = (refined_cost, 0, refined_segment_key)
+                push!(ready_candidates,
+                    (key=refined_key, result=refined_result, refined=true,
+                     branch_arc_length_cm=best_branch_arc_length_cm))
+                if refined_key < best_key
+                    best_key = refined_key
+                    best_result = refined_result
+                end
+            end
+        end
+    end
+    if best_result !== nothing
+        sort!(ready_candidates; by=candidate -> candidate.key)
+        selected = first(ready_candidates)
+        primary = selected.result.proposal
+        alternatives = PreparedGrowthAlternative[
+            PreparedGrowthAlternative(
+                candidate.result.proposal.anchor,
+                candidate.result.proposal.path_points)
+            for candidate in @view ready_candidates[2:end]
+        ]
+        ranked_proposal = PreparedGrowthProposal(
+            primary.frontier_index, primary.target, primary.anchor,
+            primary.path_points, alternatives)
+        return merge(selected.result, (
+            proposal=ranked_proposal,
+            construction_cost=selected.key[1],
+            construction_cost_unit=_construction_objective_unit(policy),
+            construction_anchor_candidates=evaluated_anchors + refined_attempts,
+            construction_completion_anchor_candidates=
+                completion_anchors_evaluated,
+            construction_branchpoint_refinement_attempted=refined_attempts == 1,
+            construction_branchpoint_refined=selected.refined,
+        ))
+    end
+    isempty(results) && return (
+        status=:prepared_empty,
+        proposal=nothing,
+        hydraulic_metrics_recorded=false,
+        new_branch_resistance_rel=NaN,
+        terminal_path_resistance_rel=NaN,
+        construction_cost=Inf,
+        construction_cost_unit=_construction_objective_unit(policy),
+        construction_anchor_candidates=evaluated_anchors,
+        construction_completion_anchor_candidates=
+            completion_anchors_evaluated,
+        construction_branchpoint_refinement_attempted=false,
+        construction_branchpoint_refined=false,
+    )
+    return merge(first(results), (
+        construction_cost=Inf,
+        construction_cost_unit=_construction_objective_unit(policy),
+        construction_anchor_candidates=evaluated_anchors + refined_attempts,
+        construction_completion_anchor_candidates=
+            completion_anchors_evaluated,
+        construction_branchpoint_refinement_attempted=refined_attempts == 1,
+        construction_branchpoint_refined=false,
+    ))
+end
+
+function _commit_growth_proposal!(
+        tree::GrowthTree,
+        proposal::PreparedGrowthProposal,
+        segment_index::SegmentSpatialIndex,
+        collision_state::GrowthCollisionState;
+        gamma::Float64,
+        proximal_gamma::Float64,
+        transition_diameter_cm::Float64,
+        max_branch_length_cm::Float64,
+        max_segment_length_cm::Float64,
+        domain,
+        max_anchor_gap_cm::Float64,
+        terminal_bifurcation_split_fraction::Float64,
+        external_collision_obstacles=(),
+        hydraulic_guard_config=nothing,
+        global_effective_distance_cm::Float64=Inf,
+        territory_weight::Float64=1.0,
+        routing_cache=nothing)
+    gpu_post_murray_pair_screen = collision_state.gpu_enabled ?
+        ((query_starts, query_stops, query_radii_cm,
+          pair_query_indices, obstacle_segment_indices) ->
+            _growth_gpu_pair_maybe_collisions!(
+                collision_state,
+                query_starts, query_stops, query_radii_cm,
+                pair_query_indices, obstacle_segment_indices)) : nothing
+    gpu_obstacle_segment_count = length(collision_state.obstacle_radii_cm)
+    candidates = PreparedGrowthAlternative[
+        PreparedGrowthAlternative(proposal.anchor, proposal.path_points),
+        proposal.alternatives...,
+    ]
+    rejection_reasons = Any[]
+    for (candidate_index, candidate) in enumerate(candidates)
+        anchor = candidate.anchor
+        path_points = candidate.path_points
+        if !_growth_anchor_matches_tree(tree, anchor)
+            push!(rejection_reasons, (
+                reason=:stale_prepared_anchor,
+                anchor=anchor,
+                candidate_index=candidate_index,
+            ))
+            continue
+        end
+
+        path_seg_before = length(tree.segment_start)
+        rejection_reason = Ref{Any}(nothing)
+        commit_info = Ref{Any}(nothing)
+        guard = hydraulic_guard_config === nothing ?
+            (accepted=true,) : _growth_hydraulic_guard_evaluation(
+                tree, anchor, path_points;
+                hydraulic_guard_config...,
+                global_effective_distance_cm=global_effective_distance_cm,
+                territory_weight=territory_weight)
+        if !guard.accepted
+            push!(rejection_reasons, (
+                reason=:hydraulic_commit_revalidation_failed,
+                anchor=anchor,
+                metrics=guard,
+                candidate_index=candidate_index,
+            ))
+            continue
+        end
+
+        accepted = _add_branch_path!(tree, anchor, path_points;
+            gamma=gamma,
+            proximal_gamma=proximal_gamma,
+            transition_diameter_cm=transition_diameter_cm,
+            max_branch_length_cm=max_branch_length_cm,
+            max_segment_length_cm=max_segment_length_cm,
+            domain=domain,
+            max_anchor_gap_cm=max_anchor_gap_cm,
+            terminal_bifurcation_split_fraction=
+                terminal_bifurcation_split_fraction,
+            segment_index=segment_index,
+            obstacle_radii_cm=collision_state.obstacle_radii_cm,
+            maximum_obstacle_radius_cm=
+                collision_state.maximum_obstacle_radius_cm,
+            maximum_xcat_radius_cm=collision_state.maximum_xcat_radius_cm,
+            obstacle_radii_validated=true,
+            external_collision_obstacles=external_collision_obstacles,
+            gpu_post_murray_pair_screen=gpu_post_murray_pair_screen,
+            gpu_obstacle_segment_count=gpu_obstacle_segment_count,
+            rejection_reason_ref=rejection_reason,
+            commit_info_ref=commit_info)
+        if !accepted
+            reason = rejection_reason[] === nothing ?
+                (reason=:growth_transaction_rejected,
+                 anchor=anchor,
+                 candidate_index=candidate_index) :
+                merge(rejection_reason[], (candidate_index=candidate_index,))
+            push!(rejection_reasons, reason)
+            continue
+        end
+
+        if length(tree.segment_start) > path_seg_before
+            anchor.segment != 0 &&
+                _refresh_segment_index_segment!(
+                    segment_index, tree, anchor.segment)
+            segment_index = update_segment_index!(
+                segment_index, tree, path_seg_before + 1)
+        end
+        collision_update = _update_growth_collision_state!(
+            collision_state, tree, commit_info[];
+            routing_cache=routing_cache,
+            segment_index=segment_index)
+        return (
+            accepted=true,
+            segment_index=segment_index,
+            rejection_reason=nothing,
+            rejection_reasons=rejection_reasons,
+            radius_decreased=collision_update.radius_decreased,
+            terminal_count_delta=commit_info[].terminal_count_delta,
+            candidate_index=candidate_index,
+        )
+    end
+    return (
+        accepted=false,
+        segment_index=segment_index,
+        rejection_reason=isempty(rejection_reasons) ?
+            nothing : first(rejection_reasons),
+        rejection_reasons=rejection_reasons,
+        radius_decreased=false,
+        terminal_count_delta=0,
+        candidate_index=0,
+    )
 end
 
 function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
@@ -1180,17 +3281,33 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         target_p95_distance_cm::Float64=Inf,
         target_max_distance_cm::Float64=Inf,
         stop_on_coverage_goal::Bool=true,
+        minimum_predicted_terminals_for_coverage_stop::Int=0,
+        maximum_nearest_terminal_load_for_coverage_stop::Int=0,
         max_stall_rounds::Int=0,
         stall_warmup_rounds::Int=0,
         frontier_batch::Int=8,
+        frontier_refinement_rounds::Int=0,
+        minimum_frontier_batch::Int=1,
+        construction_policy::ConstructionPolicy=ConstructionPolicy(),
         smooth_passes::Int=0,
         spline_density::Int=1,
         max_segment_length_cm::Float64=0.1,
         max_branch_length_cm::Float64=Inf,
         max_route_tortuosity::Float64=Inf,
         coverage_points_cm::Union{Nothing, Matrix{Float64}}=nothing,
+        planned_frontier_points_cm::Union{Nothing, Matrix{Float64}}=nothing,
+        planned_frontier_priority::Symbol=:farthest,
+        planned_completion_anchor_search::Bool=true,
+        planned_completion_ready_anchor_count::Int=8,
         graph_points_cm::Union{Nothing, Matrix{Float64}}=nothing,
+        prebuilt_graph::Union{Nothing, DomainGraph}=nothing,
         use_gpu::Bool=gpu_available(),
+        speculative_growth_batch_size::Int=1,
+        gpu_growth_conflict_screening::Bool=false,
+        gpu_collision_offload::Bool=false,
+        gpu_collision_min_pairs::Int=512,
+        gpu_source_offload_mode::Symbol=:adaptive,
+        gpu_source_activation_seconds::Float64=0.01,
         turn_penalty::Float64=0.0,
         route_shell_balance_weight::Float64=0.0,
         graph_jitter_cm::Float64=0.0,
@@ -1201,7 +3318,7 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         anchor_split_range::Tuple{Float64, Float64}=(0.0, 1.0),
         terminal_bifurcation_split_fraction::Float64=0.5,
         use_indexed_anchor::Bool=false,
-        use_astar_routing::Bool=false,
+        use_astar_routing::Bool=true,
         frontier_candidate_factor::Int=0,
         component_reachability::Bool=true,
         tree_weights::Union{Nothing, Dict{String, Float64}}=nothing,
@@ -1232,7 +3349,32 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         checkpoint_interval_seconds::Real=Inf,
         checkpoint_keep::Int=2)
 
-    points_cm = coverage_points_cm === nothing ? _domain_points(domain) : coverage_points_cm
+    _require_gpu_backend(use_gpu)
+    coverage_points = coverage_points_cm === nothing ?
+        _domain_points(domain) : coverage_points_cm
+    size(coverage_points, 2) == 3 || error(
+        "coverage_points_cm must have exactly three coordinate columns")
+    coverage_point_count = size(coverage_points, 1)
+    coverage_point_count > 0 || error(
+        "at least one coverage point is required for vascular growth")
+    planned_frontiers = planned_frontier_points_cm
+    planned_frontier_priority in (:farthest, :nearest) || error(
+        "planned frontier priority must be :farthest or :nearest")
+    planned_completion_ready_anchor_count >= 1 || error(
+        "planned completion ready-anchor count must be positive")
+    if planned_frontiers !== nothing
+        size(planned_frontiers, 2) == 3 || error(
+            "planned_frontier_points_cm must have exactly three coordinate columns")
+        size(planned_frontiers, 1) > 0 || error(
+            "planned_frontier_points_cm cannot be empty")
+        all(isfinite, planned_frontiers) || error(
+            "planned_frontier_points_cm must be finite")
+    end
+    points_cm = planned_frontiers === nothing ? coverage_points :
+        vcat(coverage_points, planned_frontiers)
+    planned_frontier_mask = planned_frontiers === nothing ? nothing :
+        vcat(falses(coverage_point_count), trues(size(planned_frontiers, 1)))
+    planned_frontier_served = falses(size(points_cm, 1))
     route_points_cm = graph_points_cm === nothing ? points_cm : graph_points_cm
     branch_names = sort(collect(keys(trees)))
     isempty(branch_names) && error("At least one growth tree is required")
@@ -1241,6 +3383,10 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         for name in branch_names)
     n_trees = length(branch_names)
     n_points = size(points_cm, 1)
+    size(route_points_cm, 2) == 3 || error(
+        "graph_points_cm must have exactly three coordinate columns")
+    size(route_points_cm, 1) > 0 || error(
+        "at least one route-graph point is required for vascular growth")
     effective_supply_radius_cm >= 0.0 || error("effective_supply_radius_cm must be nonnegative")
     capillary_diameter_cm > 0.0 || error("capillary_diameter_cm must be positive")
     graph_neighbors > 0 || error("graph_neighbors must be positive")
@@ -1248,7 +3394,27 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
     max_path_nodes >= 2 || error("max_path_nodes must be at least 2")
     target_p95_distance_cm >= 0.0 || error("target_p95_distance_cm must be nonnegative or Inf")
     target_max_distance_cm >= 0.0 || error("target_max_distance_cm must be nonnegative or Inf")
+    minimum_predicted_terminals_for_coverage_stop >= 0 || error(
+        "minimum_predicted_terminals_for_coverage_stop must be nonnegative")
+    maximum_nearest_terminal_load_for_coverage_stop >= 0 || error(
+        "maximum_nearest_terminal_load_for_coverage_stop must be nonnegative")
+    maximum_nearest_terminal_load_for_coverage_stop > 0 && n_trees != 1 &&
+        error("nearest-terminal capacity audit requires one connected growth tree")
     frontier_batch > 0 || error("frontier_batch must be positive")
+    frontier_refinement_rounds >= 0 || error(
+        "frontier_refinement_rounds must be nonnegative")
+    minimum_frontier_batch > 0 || error(
+        "minimum_frontier_batch must be positive")
+    _validate_construction_policy(construction_policy)
+    speculative_growth_batch_size >= 0 ||
+        error("speculative_growth_batch_size must be nonnegative; use 0 for the full frontier pool")
+    gpu_collision_min_pairs >= 1 ||
+        error("gpu_collision_min_pairs must be positive")
+    gpu_source_offload_mode in (:never, :adaptive, :always) || error(
+        "gpu_source_offload_mode must be :never, :adaptive, or :always")
+    isfinite(gpu_source_activation_seconds) &&
+        gpu_source_activation_seconds >= 0.0 || error(
+        "gpu_source_activation_seconds must be finite and nonnegative")
     max_segment_length_cm > 0.0 || error("max_segment_length_cm must be positive")
     max_branch_length_cm >= 0.0 || error("max_branch_length_cm must be nonnegative or Inf")
     (isinf(max_route_tortuosity) || max_route_tortuosity >= 1.0) ||
@@ -1308,19 +3474,84 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
             isfinite(w) && w > 0.0 || error("territory_weights[`$name`] must be finite and positive")
         end
     end
+    if planned_frontiers !== nothing
+        planned_budget = sum(
+            max_new_branches_per_tree isa Dict ?
+                get(max_new_branches_per_tree, name, 0) :
+                max_new_branches_per_tree
+            for name in branch_names)
+        planned_budget == size(planned_frontiers, 1) || error(
+            "planned outlet-site count ($(size(planned_frontiers, 1))) must " *
+            "equal the aggregate new-terminal budget ($(planned_budget)); " *
+            "the construction contract is one exact terminal transaction per site")
+        snap_terminal_to_target || error(
+            "planned outlet construction requires snap_terminal_to_target=true")
+    end
     if graph_jitter_cm > 0.0
+        prebuilt_graph === nothing || error(
+            "prebuilt_graph cannot be combined with graph_jitter_cm > 0")
         route_points_cm = _jitter_points_in_domain(route_points_cm, domain;
             max_jitter_cm=graph_jitter_cm,
             rng=Random.MersenneTwister(graph_jitter_seed))
     end
-    graph = build_domain_graph(route_points_cm, domain;
-        k=graph_neighbors,
-        shell_balance_weight=route_shell_balance_weight)
+    graph = if prebuilt_graph === nothing
+        build_domain_graph(route_points_cm, domain;
+            k=graph_neighbors,
+            shell_balance_weight=route_shell_balance_weight)
+    else
+        length(prebuilt_graph.points) == size(route_points_cm, 1) || error(
+            "Prebuilt route graph has $(length(prebuilt_graph.points)) points, " *
+            "but graph_points_cm has $(size(route_points_cm, 1)) rows")
+        for index in axes(route_points_cm, 1)
+            point = prebuilt_graph.points[index]
+            (point[1] == route_points_cm[index, 1] &&
+             point[2] == route_points_cm[index, 2] &&
+             point[3] == route_points_cm[index, 3]) || error(
+                "Prebuilt route graph point $(index) does not match graph_points_cm")
+        end
+        println("[growth] reusing exact prebuilt route graph with " *
+                "$(length(prebuilt_graph.points)) points")
+        prebuilt_graph
+    end
     sgrid = _build_graph_spatial_grid(graph)
     route_workspace = use_astar_routing ? RouteWorkspace(length(graph.points)) : nothing
     nt = Threads.nthreads()
     backend_str = use_gpu ? "GPU (CUDA)" : "CPU ($(nt) threads)"
     println("[growth] graph spatial grid ready — backend: $(backend_str)")
+    if speculative_growth_batch_size != 1
+        batch_label = speculative_growth_batch_size == 0 ?
+            "full frontier pool" : string(speculative_growth_batch_size)
+        screening_backend = gpu_growth_conflict_screening && use_gpu ?
+            "CUDA" : "CPU"
+        println("[growth] speculative proposal batches=$(batch_label) conflict_screen=$(screening_backend) exact_commit=serial")
+    elseif gpu_growth_conflict_screening
+        @warn "gpu_growth_conflict_screening has no effect when speculative_growth_batch_size == 1"
+    end
+    if planned_frontiers !== nothing
+        println("[growth] planned outlet sites=$(size(planned_frontiers, 1)) " *
+                "independent coverage audit points=$(coverage_point_count) " *
+                "policy=one exact terminal transaction per site " *
+                "priority=$(planned_frontier_priority)")
+        println("[growth] planned completion anchor search=" *
+                "$(planned_completion_anchor_search) " *
+                "scale=diameter plus bifurcation-to-bifurcation arc length " *
+                "ready_alternatives=$(planned_completion_ready_anchor_count)")
+    end
+    if frontier_refinement_rounds > 0
+        println("[growth] tapered frontier refresh: " *
+                "batch=min(base, remaining, max(minimum, ceil(remaining / rounds))) " *
+                "base=$(frontier_batch) rounds=$(frontier_refinement_rounds) " *
+                "minimum=$(minimum_frontier_batch)")
+    end
+    if gpu_collision_offload && use_gpu
+        println("[growth] persistent CUDA collision screening enabled " *
+                "min_pairs=$(gpu_collision_min_pairs) " *
+                "source_mode=$(gpu_source_offload_mode) " *
+                "source_activation_ms=$(1000 * gpu_source_activation_seconds) " *
+                "authority=CPU/topology plus conservative CUDA clearance certificates")
+    elseif gpu_collision_offload
+        @warn "gpu_collision_offload requested without a functional GPU; using exact CPU collision predicates"
+    end
     flush(stdout)
 
     progress_csv = progress_csv_path === nothing ? nothing : String(progress_csv_path)
@@ -1334,7 +3565,7 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         dir = dirname(progress_csv)
         !isempty(dir) && mkpath(dir)
         open(progress_csv, "w") do io
-            println(io, "round,round_seconds,total_added,global_p95_cm,global_max_cm,unclaimed_targets,per_tree_added,per_tree_p95,territory_counts,stall_rounds,stall_reference_p95_cm,stall_observed_improvement_cm,stall_required_improvement_cm,hydraulic_rejected,new_branch_resistance_rel_p95,terminal_path_resistance_rel_p95,branch_cap_total,branch_cap_unfilled,route_astar_calls,route_astar_seconds,route_path_edges_checked,route_newly_blocked_edges,route_reroutes,route_cached_blocked_edges")
+            println(io, "round,round_seconds,total_added,global_p95_cm,global_max_cm,unclaimed_targets,per_tree_added,per_tree_p95,territory_counts,stall_rounds,stall_reference_p95_cm,stall_observed_improvement_cm,stall_required_improvement_cm,hydraulic_rejected,new_branch_resistance_rel_p95,terminal_path_resistance_rel_p95,branch_cap_total,branch_cap_unfilled,route_astar_calls,route_astar_seconds,route_path_edges_checked,route_newly_blocked_edges,route_reroutes,route_cached_blocked_edges,gpu_collision_screen_calls,gpu_collision_pairs,gpu_collision_seconds,gpu_collision_candidate_seconds,gpu_collision_confirmed_edges,gpu_collision_certified_edges,target_incident_prefetches,target_edges_prefetched,target_cutoffs,cpu_clearance_checks,cpu_clearance_seconds,source_cpu_calls,source_cpu_seconds,source_gpu_calls,source_gpu_seconds,source_gpu_certified_queries,source_gpu_cpu_fallback_queries,source_gpu_preferred_trees,source_gpu_trial_rejected_trees,growth_prepare_seconds,growth_commit_seconds,predicted_terminal_count,minimum_predicted_terminals_for_coverage_stop,maximum_nearest_terminal_load_for_coverage_stop,nearest_terminal_load_minimum,nearest_terminal_load_maximum,nearest_terminal_empty_count,nearest_terminal_overloaded_count,nearest_terminal_overload_excess_targets,nearest_terminal_capacity_ready,nearest_terminal_capacity_backend,nearest_terminal_capacity_seconds,coverage_goal_reached,coverage_stop_ready")
         end
     end
     branch_caps = Dict{String, Int}()
@@ -1410,6 +3641,22 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         isfinite(max_terminal_path_resistance_rel) ||
         isfinite(max_terminal_path_length_cm) ||
         max_branchpoint_generation < typemax(Int)
+    hydraulic_guard_config = (
+        enabled=hydraulic_guards_enabled,
+        hydraulic_reference_resistance=hydraulic_reference_resistance,
+        hydraulic_existing_path_weight=hydraulic_existing_path_weight,
+        path_length_cost_weight=path_length_cost_weight,
+        branchpoint_depth_cost_weight=branchpoint_depth_cost_weight,
+        max_terminal_path_resistance_rel=max_terminal_path_resistance_rel,
+        max_terminal_path_length_cm=max_terminal_path_length_cm,
+        max_branchpoint_generation=max_branchpoint_generation,
+        blood_viscosity_poise=blood_viscosity_poise,
+        hydraulic_cost_weight=hydraulic_cost_weight,
+        hydraulic_reference_length_cm=hydraulic_reference_length_cm,
+        max_new_branch_resistance_rel=max_new_branch_resistance_rel,
+        min_hydraulic_score_cm=min_hydraulic_score_cm,
+        effective_supply_radius_cm=effective_supply_radius_cm,
+    )
     if hydraulic_guards_enabled
         println("[growth] hydraulic/path guards: weight=$(hydraulic_cost_weight) rank_factor=$(hydraulic_rank_candidate_factor) reference_length_cm=$(hydraulic_reference_length_cm) existing_path_weight=$(hydraulic_existing_path_weight) path_length_weight=$(path_length_cost_weight) branchpoint_depth_weight=$(branchpoint_depth_cost_weight) min_score_cm=$(min_hydraulic_score_cm) max_new_rel=$(max_new_branch_resistance_rel) max_terminal_rel=$(max_terminal_path_resistance_rel) max_path_cm=$(max_terminal_path_length_cm) max_branchpoint_generation=$(max_branchpoint_generation)")
         flush(stdout)
@@ -1436,7 +3683,12 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
     routing_caches = Dict{String, GrowthRoutingCache}()
     for name in branch_names
         seg_indices[name] = build_segment_index(trees[name])
-        collision_states[name] = GrowthCollisionState(trees[name])
+        collision_states[name] = GrowthCollisionState(trees[name];
+            use_gpu=gpu_collision_offload && use_gpu,
+            segment_index=seg_indices[name],
+            gpu_min_pairs=gpu_collision_min_pairs,
+            gpu_source_mode=gpu_source_offload_mode,
+            gpu_source_activation_seconds=gpu_source_activation_seconds)
         routing_caches[name] = GrowthRoutingCache()
     end
 
@@ -1461,7 +3713,7 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
             error("[growth] route graph failed connectivity guard: largest component fraction " *
                   "$(round(graph_diag.largest_component_fraction; digits=4)) < " *
                   "$(round(min_graph_largest_component_fraction; digits=4)). " *
-                  "Check route mask connectivity, graph cell size, graph neighbors, and route dilation before running subdivision.")
+                  "Check route-mask connectivity, graph resolution, graph neighbors, and route dilation before construction.")
         end
         if graph_component_count <= 1
             component_reachability = false
@@ -1469,7 +3721,9 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         else
             point_components, target_graph_indices = _coverage_graph_components_and_indices(points_cm, sgrid, graph_component)
             tree_components = [
-                _tree_graph_components(trees[name], sgrid, graph_component, max_anchor_gap_cm)
+                _tree_graph_components(
+                    trees[name], sgrid, graph_component, max_anchor_gap_cm;
+                    graph=graph, domain=domain)
                 for name in branch_names
             ]
             comp_summary = join([
@@ -1507,6 +3761,14 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         unique_target_fraction = n_points == 0 ? 1.0 : unique_target_nodes / n_points
         println("[growth] target-to-graph mapping: unique_nodes=$(unique_target_nodes)/$(n_points) " *
                 "($(round(100 * unique_target_fraction; digits=3))%) max_snap=$(round(max_graph_snap_cm * 10; digits=4)) mm")
+        if planned_frontiers !== nothing
+            planned_start = coverage_point_count + 1
+            planned_indices = @view target_graph_indices[planned_start:end]
+            unique_planned_nodes = length(unique(planned_indices))
+            println("[growth] planned-site route mapping: unique_nodes=" *
+                    "$(unique_planned_nodes)/$(length(planned_indices)) " *
+                    "exact_endpoints=true")
+        end
         max_graph_snap_cm <= max_target_graph_snap_cm ||
             error("[growth] target-to-graph snap guard failed: maximum target snap " *
                   "$(round(max_graph_snap_cm * 10; digits=4)) mm exceeds limit " *
@@ -1573,14 +3835,20 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
 
     # Points with owner=0 (unclaimed — shouldn't happen after init) use raw=Inf.
 
-    territory_floor_counts = _territory_floor_counts(branch_names, branch_caps, n_points,
+    territory_floor_counts = _territory_floor_counts(
+        branch_names, branch_caps, coverage_point_count,
         min_initial_territory_fraction, max_initial_territory_points_per_tree)
     territory_bootstrap_added = zeros(Int, n_trees)
     territory_floor_maintenance_added = zeros(Int, n_trees)
     territory_floor_active = any(x -> x > 0, territory_floor_counts)
+    coverage_distances = @view global_min_dist[1:coverage_point_count]
+    coverage_owners = @view owner[1:coverage_point_count]
+    coverage_components = isempty(point_components) ? point_components :
+        @view point_components[1:coverage_point_count]
     if territory_floor_active
         reassigned, unfilled, added_by_tree, boot_counts = _enforce_initial_territory_floor!(
-            global_min_dist, owner, points_cm, point_components, tree_components,
+            coverage_distances, coverage_owners, coverage_points,
+            coverage_components, tree_components,
             seg_indices, trees, branch_names, territory_w_arr, territory_floor_counts)
         territory_bootstrap_added = added_by_tree
         if reassigned > 0 && use_gpu && gpu_state !== nothing
@@ -1593,8 +3861,8 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         println("[growth] initial territory bootstrap reassigned=$(reassigned) unfilled=$(unfilled) floor=[$(floor_summary)]")
         flush(stdout)
     end
-    initial_unclaimed = count(==(0), owner)
-    initial_unclaimed_fraction = n_points == 0 ? 0.0 : initial_unclaimed / n_points
+    initial_unclaimed = count(==(0), @view owner[1:coverage_point_count])
+    initial_unclaimed_fraction = initial_unclaimed / coverage_point_count
     if initial_unclaimed_fraction > max_unclaimed_target_fraction
         error("[growth] target reachability failed guard: unclaimed target fraction " *
               "$(round(initial_unclaimed_fraction; digits=4)) > " *
@@ -1602,20 +3870,33 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
               "Most sampled targets are not reachable from any active seed through the route graph.")
     end
 
-    println("[growth] initial global distance scan: $(round(time()-t_init; digits=2))s  points=$(n_points)")
+    println("[growth] initial global distance scan: $(round(time()-t_init; digits=2))s  " *
+            "coverage_points=$(coverage_point_count) distance_points=$(n_points)")
     flush(stdout)
     initial_owner_counts = zeros(Int, n_trees)
     for (ti, name) in enumerate(branch_names)
-        initial_owner_counts[ti] = count(==(ti), owner)
+        initial_owner_counts[ti] = count(==(ti), @view owner[1:coverage_point_count])
         println("[growth] $(name) initial territory: $(initial_owner_counts[ti]) points")
     end
     flush(stdout)
 
     # ── Competitive round-robin growth ──
     total_added = Dict(name => 0 for name in branch_names)
-    total_terminal_snap_fallback_attempted = 0
-    total_terminal_snap_fallback_accepted = 0
+    total_accepted_paths = Dict(name => 0 for name in branch_names)
     total_newly_covered_frontiers_skipped = 0
+    total_speculative_proposals_prepared = 0
+    total_speculative_proposals_deferred = 0
+    total_speculative_screen_seconds = 0.0
+    total_growth_prepare_seconds = 0.0
+    total_growth_commit_seconds = 0.0
+    total_construction_anchor_candidates = 0
+    total_completion_anchor_candidates = 0
+    total_branchpoint_refinement_attempts = 0
+    total_branchpoint_refinements_selected = 0
+    total_ranked_candidate_rejections = 0
+    total_ranked_fallback_commits = 0
+    tree_ranked_candidate_rejections = Dict(name => 0 for name in branch_names)
+    tree_ranked_fallback_commits = Dict(name => 0 for name in branch_names)
     murray_saturated_segments = Dict(name => BitSet() for name in branch_names)
     excluded_anchor_segments = Dict(name => BitSet() for name in branch_names)
     if adaptive_branch_caps
@@ -1635,17 +3916,25 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
     stall_rounds = 0
     stall_observed_improvement_cm = 0.0
     stall_required_improvement_cm = 0.0
-    stall_stopping_enabled = max_stall_rounds > 0
-    raw_dists = Vector{Float64}(undef, n_points)
+    # A prescribed outlet plan is a construction contract, not a p95-directed
+    # heuristic search. Its sites must either all commit or fail an exhaustive
+    # feasibility pass, so p95 stall stopping cannot truncate the plan.
+    stall_stopping_enabled = max_stall_rounds > 0 && planned_frontiers === nothing
+    if max_stall_rounds > 0 && planned_frontiers !== nothing
+        println("[growth] p95 stall stopping disabled for prescribed outlet " *
+                "construction; every planned site requires an exact transaction")
+        flush(stdout)
+    end
+    raw_dists = Vector{Float64}(undef, coverage_point_count)
     owner_counts = copy(initial_owner_counts)
     per_tree_dist_buffers = [Float64[] for _ in 1:n_trees]
     for buf in per_tree_dist_buffers
-        sizehint!(buf, max(1, cld(n_points, max(n_trees, 1))))
+        sizehint!(buf, max(1, cld(coverage_point_count, max(n_trees, 1))))
     end
     current_p50 = Inf
     current_p95 = Inf
     current_max = Inf
-    current_unclaimed = n_points
+    current_unclaimed = coverage_point_count
     last_tree_p50 = fill(NaN, n_trees)
     last_tree_p95 = fill(Inf, n_trees)
     last_tree_max = fill(NaN, n_trees)
@@ -1662,37 +3951,82 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
     tree_stall_reference_p95 = Dict(name => Inf for name in branch_names)
     tree_stall = Dict(name => 0 for name in branch_names)
     tree_saturated = Dict(name => false for name in branch_names)
+    frontier_complete_scan_pending = falses(n_trees)
     stop_reason = "running"
     coverage_goal_reached = false
+    coverage_stop_ready = false
+    current_predicted_terminal_count = sum(
+        trees[name].subtree_terminal_count[trees[name].root_vertex]
+        for name in branch_names)
+    terminal_capacity_audit_enabled =
+        maximum_nearest_terminal_load_for_coverage_stop > 0
+    local_capacity = (
+        ready=!terminal_capacity_audit_enabled,
+        minimum_load=0,
+        maximum_load=0,
+        empty_terminals=0,
+        overloaded_terminals=0,
+        overload_excess_targets=0,
+        backend=:disabled,
+        ambiguous_queries=0,
+        cpu_confirmed=!terminal_capacity_audit_enabled,
+        gpu_cpu_owner_mismatches=0,
+        seconds=0.0,
+    )
 
     while true
         round_started_at = time()
         routing_counters_before = _growth_routing_counter_totals(routing_caches)
+        source_counters_before = _growth_source_counter_totals(collision_states)
         round_num += 1
         round_progress = false
         round_hydraulic_rejected = 0
         round_new_branch_resistance_rel = Float64[]
         round_terminal_path_resistance_rel = Float64[]
-        round_terminal_snap_fallback_attempted = 0
-        round_terminal_snap_fallback_accepted = 0
         round_newly_covered_frontiers_skipped = 0
         round_frontier_seconds = 0.0
         round_growth_seconds = 0.0
+        round_growth_prepare_seconds = 0.0
+        round_growth_commit_seconds = 0.0
         round_distance_seconds = 0.0
         round_floor_seconds = 0.0
         round_stats_seconds = 0.0
+        for name in branch_names
+            learned = _register_growth_fixed_capacity_saturation!(
+                trees[name], murray_saturated_segments[name],
+                excluded_anchor_segments[name];
+                gamma=gamma,
+                proximal_gamma=proximal_gamma,
+                transition_diameter_cm=murray_transition_diameter_cm)
+            if learned.new_saturated_segments > 0 ||
+                    learned.root_capacity_saturated
+                println("[growth-fixed-capacity] $(name) " *
+                    "new_saturated=$(learned.new_saturated_segments) " *
+                    "new_excluded=$(learned.new_excluded_attachments) " *
+                    "root_saturated=$(learned.root_capacity_saturated) " *
+                    "total_saturated=" *
+                    "$(length(murray_saturated_segments[name])) " *
+                    "total_excluded=" *
+                    "$(length(excluded_anchor_segments[name]))")
+                flush(stdout)
+            end
+        end
         round_batches = zeros(Int, n_trees)
         for (ti, name) in enumerate(branch_names)
             tree_saturated[name] && continue
             total_added[name] >= branch_caps[name] && continue
             remaining = branch_caps[name] - total_added[name]
-            round_batches[ti] = min(tree_to_batch[name], remaining)
+            round_batches[ti] = _refined_frontier_batch(
+                tree_to_batch[name], remaining,
+                frontier_refinement_rounds, minimum_frontier_batch)
         end
         process_order = [ti for ti in 1:n_trees if round_batches[ti] > 0]
+        round_complete_scan = copy(frontier_complete_scan_pending)
         round_cap_total = sum((branch_caps[branch_names[ti]] for ti in process_order); init=0)
         sort!(process_order; by=ti -> begin
             cap = branch_caps[branch_names[ti]]
-            expected = round_cap_total > 0 ? n_points * cap / round_cap_total : 0.0
+            expected = round_cap_total > 0 ?
+                coverage_point_count * cap / round_cap_total : 0.0
             expected <= 0.0 ? -Inf : (expected - owner_counts[ti]) / max(expected, 1.0)
         end, rev=true)
         frontier_started_at = time()
@@ -1702,7 +4036,17 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
             min_separation_cm=min_frontier_separation_cm,
             effective_supply_radius_cm=effective_supply_radius_cm,
             weights=territory_w_arr,
-            candidate_factor=frontier_candidate_factor)
+            candidate_factor=frontier_candidate_factor,
+            exhaustive_by_tree=round_complete_scan,
+            eligible_mask=planned_frontier_mask === nothing ? nothing :
+                planned_frontier_mask .& .!planned_frontier_served,
+            require_uncovered=planned_frontiers === nothing,
+            # Prescribed outlets are constructed as a connected advancing
+            # front. Serving the site nearest the existing tree first is the
+            # discrete analogue of top-down vascular extension and prevents
+            # distal routes from sealing access to proximal promised sites.
+            priority=planned_frontiers === nothing ? :farthest :
+                planned_frontier_priority)
         round_frontier_seconds = time() - frontier_started_at
 
         for ti in process_order
@@ -1710,14 +4054,31 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
             tree_saturated[name] && continue
             total_added[name] >= branch_caps[name] && continue
             tree = trees[name]
+            external_collision_obstacles = [(
+                name=other_name,
+                tree=trees[other_name],
+                segment_index=seg_indices[other_name],
+                radii_cm=collision_states[other_name].obstacle_radii_cm,
+                maximum_radius_cm=
+                    collision_states[other_name].maximum_obstacle_radius_cm,
+            ) for other_name in branch_names if other_name != name]
             batch = round_batches[ti]
             batch <= 0 && continue
 
             w_ti = territory_w_arr[ti]
             frontiers = round_frontiers[ti]
-            isempty(frontiers) && continue
+            if isempty(frontiers)
+                if !round_complete_scan[ti]
+                    frontier_complete_scan_pending[ti] = true
+                    println("[growth-frontier] $(name) bounded frontier set was empty; " *
+                            "the next round will scan every owned uncovered target")
+                    flush(stdout)
+                end
+                continue
+            end
             if hydraulic_ranking_enabled && length(frontiers) > 1
-                frontiers = _rank_frontiers_by_hydraulic_score(frontiers, tree, seg_indices[name],
+                frontiers = _rank_frontiers_by_hydraulic_score(
+                    frontiers, tree, seg_indices[name],
                     points_cm, global_min_dist, w_ti;
                     batch=batch,
                     rank_candidate_factor=hydraulic_rank_candidate_factor,
@@ -1736,6 +4097,7 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
 
             seg_before = length(tree.segment_start)
             local_added = 0
+            accepted_paths = 0
             route_empty = 0
             prepared_empty = 0
             route_geometry_rejected = 0
@@ -1743,155 +4105,187 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
             add_rejected = 0
             compact_clearance_rejected = 0
             self_clearance_rejected = 0
-            terminal_snap_fallback_attempted = 0
-            terminal_snap_fallback_accepted = 0
+            murray_capacity_rejected = 0
             newly_covered_frontiers_skipped = 0
             first_clearance_rejection = nothing
             growth_started_at = time()
-            for idx in frontiers
-                owner[idx] == ti || continue
-                # global_min_dist is effective; compare raw against supply radius
-                (global_min_dist[idx] * w_ti) <= effective_supply_radius_cm && continue
-                p = SVector(points_cm[idx, 1], points_cm[idx, 2], points_cm[idx, 3])
-                # Frontier ranking is frozen at the beginning of the batch, but
-                # the tree and its segment index advance after every accepted
-                # proposal. Recheck the exact current distance so a branch added
-                # earlier in this batch cannot turn an already supplied sample
-                # into a redundant short daughter.
-                current_tree_distance_cm = isempty(tree.segment_start) ?
-                    norm(p - tree.vertices[tree.root_vertex]) :
-                    _indexed_segment_distance(
-                        seg_indices[name], p[1], p[2], p[3])
-                if current_tree_distance_cm <=
-                        effective_supply_radius_cm * (1.0 + 1.0e-9)
-                    newly_covered_frontiers_skipped += 1
-                    round_newly_covered_frontiers_skipped += 1
-                    total_newly_covered_frontiers_skipped += 1
-                    continue
-                end
-                anchor = use_indexed_anchor ?
-                    _find_growth_anchor_indexed(tree, seg_indices[name], p;
-                        split_range=anchor_split_range,
-                        terminal_bifurcation_split_fraction=terminal_bifurcation_split_fraction,
-                        excluded_segments=excluded_anchor_segments[name]) :
-                    _find_growth_anchor(tree, p;
-                        split_range=anchor_split_range,
-                        terminal_bifurcation_split_fraction=terminal_bifurcation_split_fraction,
-                        excluded_segments=excluded_anchor_segments[name])
-                anchor_point = anchor.point
-                path_seg_before = length(tree.segment_start)
-                target_idx = isempty(target_graph_indices) ? first(_nearest_graph_index(sgrid, p)) : target_graph_indices[idx]
-                path_ids = use_astar_routing ?
-                    _growth_shortest_path_astar_compact!(
-                        route_workspace, graph, domain, tree,
-                        seg_indices[name], anchor, target_idx;
-                        turn_penalty=turn_penalty,
-                        max_anchor_gap_cm=max_anchor_gap_cm,
-                        collision_state=collision_states[name],
-                        routing_cache=routing_caches[name]) :
-                    _shortest_path(graph,
-                        first(_nearest_graph_index(sgrid, anchor_point)),
-                        target_idx; turn_penalty=turn_penalty)
-                if isempty(path_ids)
-                    route_empty += 1
-                    continue
-                end
-                graph_path_points = [graph.points[i] for i in path_ids]
-                path_points = _prepare_branch_path(graph_path_points, domain;
-                    max_nodes=max_path_nodes, smooth_passes=smooth_passes, spline_density=spline_density)
-                path_points = _trim_growth_route_prefix(anchor_point, path_points)
-                if !isempty(path_points) && !isempty(
-                        _growth_path_compact_collisions(
-                            tree, anchor, path_points;
-                            segment_index=seg_indices[name],
-                            obstacle_radii_cm=collision_states[name].obstacle_radii_cm,
-                            maximum_obstacle_radius_cm=collision_states[name].maximum_obstacle_radius_cm,
-                            maximum_xcat_radius_cm=collision_states[name].maximum_xcat_radius_cm,
-                            obstacle_radii_validated=true))
-                    # Spline fitting and waypoint reduction are geometric
-                    # approximations and can cut across a capsule even when
-                    # every A* edge is legal. Preserve the exact graph route in
-                    # that case; later densification changes no centerline.
-                    path_points = graph_path_points
-                end
-                if isempty(path_points)
-                    prepared_empty += 1
-                    continue
-                end
-                terminal_snap_appended = false
-                if snap_terminal_to_target && !isempty(path_points)
-                    snap_distance = norm(p - path_points[end])
-                    if snap_distance > DEGENERATE_SEGMENT_LENGTH_CM &&
-                            snap_distance <= max_terminal_snap_cm &&
-                            _segment_stays_in_domain(domain, path_points[end], p)
-                        push!(path_points, p)
-                        terminal_snap_appended = true
+            speculative_prepared = 0
+            speculative_deferred = 0
+            speculative_screen_seconds = 0.0
+            pending_frontiers = copy(frontiers)
+            while !isempty(pending_frontiers) &&
+                    local_added < batch &&
+                    total_added[name] < branch_caps[name]
+                chunk_size = speculative_growth_batch_size == 0 ?
+                    length(pending_frontiers) : min(
+                        length(pending_frontiers),
+                        speculative_growth_batch_size)
+                chunk_frontiers = pending_frontiers[1:chunk_size]
+                deleteat!(pending_frontiers, 1:chunk_size)
+                proposals = PreparedGrowthProposal[]
+                prepare_started_at = time()
+                completion_anchor_search = planned_frontiers !== nothing &&
+                    planned_completion_anchor_search && round_complete_scan[ti]
+                branch_arc_lengths_cm = completion_anchor_search ?
+                    _predicted_branch_arc_lengths_cm(tree) : nothing
+                for idx in chunk_frontiers
+                    planned_frontier_served[idx] && continue
+                    owner[idx] == ti || continue
+                    if planned_frontiers === nothing
+                        (global_min_dist[idx] * w_ti) <=
+                            effective_supply_radius_cm && continue
                     end
-                end
-                anchor, path_points, _ = _canonicalize_growth_path_prefix(
-                    tree, anchor, path_points)
-                if isempty(path_points)
-                    prepared_empty += 1
-                    continue
-                end
-                anchor_point = anchor.point
-                terminal_snap_retained = terminal_snap_appended &&
-                    norm(path_points[end] - p) <= DEGENERATE_SEGMENT_LENGTH_CM
-                unsnapped_path_points = terminal_snap_retained &&
-                    length(path_points) > 1 ? copy(path_points[1:(end - 1)]) :
-                    SVector{3, Float64}[]
-                terminal_snap_fallback_eligible =
-                    !isempty(unsnapped_path_points) &&
-                    norm(p - unsnapped_path_points[end]) <=
-                        effective_supply_radius_cm * (1.0 + 1.0e-9)
-                route_length = _path_length_from_anchor(anchor_point, path_points)
-                chord_length = norm(path_points[end] - anchor_point)
-                route_tortuosity = chord_length > 1e-8 ? route_length / chord_length : 1.0
-                if (isfinite(max_branch_length_cm) && route_length > max_branch_length_cm) ||
-                        (isfinite(max_route_tortuosity) && route_tortuosity > max_route_tortuosity)
-                    route_geometry_rejected += 1
-                    continue
-                end
-                if hydraulic_guards_enabled && hydraulic_reference_resistance > 0.0
-                    new_branch_resistance = _growth_poiseuille_resistance(
-                        route_length, max(tree.terminal_diameter_cm, eps(Float64));
-                        viscosity_poise=blood_viscosity_poise)
-                    new_branch_rel = new_branch_resistance / hydraulic_reference_resistance
-                    need_anchor_resistance = hydraulic_existing_path_weight > 0.0 ||
-                        isfinite(max_terminal_path_resistance_rel)
-                    anchor_path_length_cm = (path_length_cost_weight > 0.0 ||
-                        isfinite(max_terminal_path_length_cm)) ?
-                        _growth_path_length_to_anchor(tree, anchor) : 0.0
-                    terminal_path_length_cm = anchor_path_length_cm + route_length
-                    branchpoint_generation = (branchpoint_depth_cost_weight > 0.0 ||
-                        max_branchpoint_generation < typemax(Int)) ?
-                        _growth_branchpoint_generation_to_anchor(tree, anchor) + 1 : 1
-                    anchor_rel = need_anchor_resistance ?
-                        _growth_path_resistance_to_anchor(tree, anchor;
-                            viscosity_poise=blood_viscosity_poise) / hydraulic_reference_resistance :
-                        0.0
-                    terminal_path_rel = anchor_rel + new_branch_rel
-                    weighted_cost_rel = new_branch_rel + hydraulic_existing_path_weight * anchor_rel
-                    coverage_gain_cm = max(global_min_dist[idx] * w_ti - effective_supply_radius_cm, 0.0)
-                    hydraulic_score_cm = coverage_gain_cm / (
-                        1.0 +
-                        hydraulic_cost_weight * log1p(max(weighted_cost_rel, 0.0)) +
-                        path_length_cost_weight * terminal_path_length_cm / max(hydraulic_reference_length_cm, eps(Float64)) +
-                        branchpoint_depth_cost_weight * branchpoint_generation)
-                    push!(round_new_branch_resistance_rel, new_branch_rel)
-                    push!(round_terminal_path_resistance_rel, terminal_path_rel)
-                    if new_branch_rel > max_new_branch_resistance_rel ||
-                            terminal_path_rel > max_terminal_path_resistance_rel ||
-                            terminal_path_length_cm > max_terminal_path_length_cm ||
-                            branchpoint_generation > max_branchpoint_generation ||
-                            hydraulic_score_cm < min_hydraulic_score_cm
-                        hydraulic_rejected += 1
-                        round_hydraulic_rejected += 1
+                    target = SVector(
+                        points_cm[idx, 1], points_cm[idx, 2], points_cm[idx, 3])
+                    current_tree_distance_cm = isempty(tree.segment_start) ?
+                        norm(target - tree.vertices[tree.root_vertex]) :
+                        _indexed_segment_distance(
+                            seg_indices[name], target[1], target[2], target[3])
+                    if planned_frontiers === nothing && current_tree_distance_cm <=
+                            effective_supply_radius_cm * (1.0 + 1.0e-9)
+                        newly_covered_frontiers_skipped += 1
+                        round_newly_covered_frontiers_skipped += 1
+                        total_newly_covered_frontiers_skipped += 1
                         continue
                     end
+                    target_idx = isempty(target_graph_indices) ?
+                        first(_nearest_graph_index(sgrid, target)) :
+                        target_graph_indices[idx]
+                    prepared = _prepare_growth_proposal(
+                        idx, target, target_idx, tree, seg_indices[name],
+                        collision_states[name], routing_caches[name],
+                        route_workspace, graph, sgrid, domain;
+                        construction_policy=construction_policy,
+                        gamma=gamma,
+                        proximal_gamma=proximal_gamma,
+                        transition_diameter_cm=murray_transition_diameter_cm,
+                        use_indexed_anchor=use_indexed_anchor,
+                        excluded_anchor_segments=excluded_anchor_segments[name],
+                        anchor_split_range=anchor_split_range,
+                        terminal_bifurcation_split_fraction=
+                            terminal_bifurcation_split_fraction,
+                        maximum_comparable_segment_length_cm=
+                            max_segment_length_cm,
+                        completion_anchor_search=completion_anchor_search,
+                        branch_arc_lengths_cm=branch_arc_lengths_cm,
+                        completion_ready_candidate_count=
+                            planned_completion_ready_anchor_count,
+                        use_astar_routing=use_astar_routing,
+                        turn_penalty=turn_penalty,
+                        max_anchor_gap_cm=max_anchor_gap_cm,
+                        max_path_nodes=max_path_nodes,
+                        smooth_passes=smooth_passes,
+                        spline_density=spline_density,
+                        snap_terminal_to_target=snap_terminal_to_target,
+                        max_terminal_snap_cm=max_terminal_snap_cm,
+                        effective_supply_radius_cm=effective_supply_radius_cm,
+                        max_branch_length_cm=max_branch_length_cm,
+                        max_route_tortuosity=max_route_tortuosity,
+                        hydraulic_guards_enabled=hydraulic_guards_enabled,
+                        hydraulic_reference_resistance=
+                            hydraulic_reference_resistance,
+                        hydraulic_existing_path_weight=
+                            hydraulic_existing_path_weight,
+                        path_length_cost_weight=path_length_cost_weight,
+                        branchpoint_depth_cost_weight=
+                            branchpoint_depth_cost_weight,
+                        max_terminal_path_resistance_rel=
+                            max_terminal_path_resistance_rel,
+                        max_terminal_path_length_cm=
+                            max_terminal_path_length_cm,
+                        max_branchpoint_generation=max_branchpoint_generation,
+                        blood_viscosity_poise=blood_viscosity_poise,
+                        hydraulic_cost_weight=hydraulic_cost_weight,
+                        hydraulic_reference_length_cm=
+                            hydraulic_reference_length_cm,
+                        max_new_branch_resistance_rel=
+                            max_new_branch_resistance_rel,
+                        min_hydraulic_score_cm=min_hydraulic_score_cm,
+                        global_effective_distance_cm=global_min_dist[idx],
+                        territory_weight=w_ti,
+                        external_collision_obstacles=
+                            external_collision_obstacles)
+                    total_construction_anchor_candidates +=
+                        prepared.construction_anchor_candidates
+                    total_completion_anchor_candidates +=
+                        prepared.construction_completion_anchor_candidates
+                    prepared.construction_branchpoint_refinement_attempted &&
+                        (total_branchpoint_refinement_attempts += 1)
+                    prepared.construction_branchpoint_refined &&
+                        (total_branchpoint_refinements_selected += 1)
+                    if prepared.hydraulic_metrics_recorded
+                        push!(round_new_branch_resistance_rel,
+                            prepared.new_branch_resistance_rel)
+                        push!(round_terminal_path_resistance_rel,
+                            prepared.terminal_path_resistance_rel)
+                    end
+                    exact_planned_target = prepared.status === :ready &&
+                        (planned_frontiers === nothing ||
+                         norm(prepared.proposal.path_points[end] - target) <=
+                            DEGENERATE_SEGMENT_LENGTH_CM)
+                    if exact_planned_target
+                        push!(proposals, prepared.proposal)
+                    elseif prepared.status === :ready
+                        # A nearby route-graph endpoint is not the prescribed
+                        # outlet. Treat an unsnappable target as infeasible
+                        # instead of silently claiming that site was served.
+                        route_geometry_rejected += 1
+                    elseif prepared.status === :route_empty
+                        route_empty += 1
+                    elseif prepared.status === :prepared_empty
+                        prepared_empty += 1
+                    elseif prepared.status === :route_geometry_rejected
+                        route_geometry_rejected += 1
+                    elseif prepared.status === :hydraulic_rejected
+                        hydraulic_rejected += 1
+                        round_hydraulic_rejected += 1
+                    else
+                        error("unknown growth proposal status $(prepared.status)")
+                    end
                 end
-                rejection_reason = Ref{Any}(nothing)
-                accepted = _add_branch_path!(tree, anchor, path_points;
+                prepare_seconds = time() - prepare_started_at
+                round_growth_prepare_seconds += prepare_seconds
+                total_growth_prepare_seconds += prepare_seconds
+                speculative_prepared += length(proposals)
+
+                conflicts = falses(length(proposals), length(proposals))
+                if speculative_growth_batch_size != 1 && length(proposals) > 1
+                    screen_started_at = time()
+                    conflicts = _growth_proposal_conflict_matrix(
+                        [proposal.anchor for proposal in proposals],
+                        [proposal.path_points for proposal in proposals],
+                        0.5 * tree.terminal_diameter_cm;
+                        use_gpu=gpu_growth_conflict_screening && use_gpu)
+                    speculative_screen_seconds += time() - screen_started_at
+                end
+
+                successful_proposals = Int[]
+                deferred_proposals = Int[]
+                commit_started_at = time()
+                for proposal_index in eachindex(proposals)
+                    if any(conflicts[proposal_index, accepted]
+                           for accepted in successful_proposals)
+                        push!(deferred_proposals, proposal_index)
+                        continue
+                    end
+                    proposal = proposals[proposal_index]
+                    target = proposal.target
+                    current_tree_distance_cm = isempty(tree.segment_start) ?
+                        norm(target - tree.vertices[tree.root_vertex]) :
+                        _indexed_segment_distance(
+                            seg_indices[name], target[1], target[2], target[3])
+                    if planned_frontiers === nothing && current_tree_distance_cm <=
+                            effective_supply_radius_cm * (1.0 + 1.0e-9)
+                        newly_covered_frontiers_skipped += 1
+                        round_newly_covered_frontiers_skipped += 1
+                        total_newly_covered_frontiers_skipped += 1
+                        continue
+                    end
+                    current_global_effective_distance_cm = min(
+                        global_min_dist[proposal.frontier_index],
+                        current_tree_distance_cm / w_ti)
+                    committed = _commit_growth_proposal!(
+                        tree, proposal, seg_indices[name], collision_states[name];
                         gamma=gamma,
                         proximal_gamma=proximal_gamma,
                         transition_diameter_cm=murray_transition_diameter_cm,
@@ -1899,74 +4293,102 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
                         max_segment_length_cm=max_segment_length_cm,
                         domain=domain,
                         max_anchor_gap_cm=max_anchor_gap_cm,
-                        terminal_bifurcation_split_fraction=terminal_bifurcation_split_fraction,
-                        segment_index=seg_indices[name],
-                        obstacle_radii_cm=collision_states[name].obstacle_radii_cm,
-                        maximum_obstacle_radius_cm=collision_states[name].maximum_obstacle_radius_cm,
-                        maximum_xcat_radius_cm=collision_states[name].maximum_xcat_radius_cm,
-                        obstacle_radii_validated=true,
-                        rejection_reason_ref=rejection_reason)
-                !accepted && _register_growth_murray_saturation!(
-                    tree, rejection_reason[], murray_saturated_segments[name],
-                    excluded_anchor_segments[name])
-                if !accepted && terminal_snap_fallback_eligible
-                    terminal_snap_fallback_attempted += 1
-                    round_terminal_snap_fallback_attempted += 1
-                    total_terminal_snap_fallback_attempted += 1
-                    fallback_rejection_reason = Ref{Any}(nothing)
-                    accepted = _add_branch_path!(tree, anchor, unsnapped_path_points;
-                        gamma=gamma,
-                        proximal_gamma=proximal_gamma,
-                        transition_diameter_cm=murray_transition_diameter_cm,
-                        max_branch_length_cm=max_branch_length_cm,
-                        max_segment_length_cm=max_segment_length_cm,
-                        domain=domain,
-                        max_anchor_gap_cm=max_anchor_gap_cm,
-                        terminal_bifurcation_split_fraction=terminal_bifurcation_split_fraction,
-                        segment_index=seg_indices[name],
-                        obstacle_radii_cm=collision_states[name].obstacle_radii_cm,
-                        maximum_obstacle_radius_cm=collision_states[name].maximum_obstacle_radius_cm,
-                        maximum_xcat_radius_cm=collision_states[name].maximum_xcat_radius_cm,
-                        obstacle_radii_validated=true,
-                        rejection_reason_ref=fallback_rejection_reason)
-                    !accepted && _register_growth_murray_saturation!(
-                        tree, fallback_rejection_reason[],
-                        murray_saturated_segments[name],
-                        excluded_anchor_segments[name])
-                    if accepted
-                        terminal_snap_fallback_accepted += 1
-                        round_terminal_snap_fallback_accepted += 1
-                        total_terminal_snap_fallback_accepted += 1
-                    elseif fallback_rejection_reason[] !== nothing
-                        rejection_reason = fallback_rejection_reason
+                        terminal_bifurcation_split_fraction=
+                            terminal_bifurcation_split_fraction,
+                        external_collision_obstacles=
+                            external_collision_obstacles,
+                        hydraulic_guard_config=hydraulic_guard_config,
+                        global_effective_distance_cm=
+                            current_global_effective_distance_cm,
+                        territory_weight=w_ti,
+                        routing_cache=routing_caches[name])
+                    rejected_candidates = length(committed.rejection_reasons)
+                    total_ranked_candidate_rejections += rejected_candidates
+                    tree_ranked_candidate_rejections[name] += rejected_candidates
+                    seg_indices[name] = committed.segment_index
+                    if committed.radius_decreased
+                        cleared_edges = _clear_growth_blocked_edge_caches!(
+                            routing_caches)
+                        @warn "Growth radius decreased; invalidated every cross-tree blocked-edge cache" tree=name cleared_edges=cleared_edges
                     end
-                end
-                if accepted
-                    if length(tree.segment_start) > path_seg_before
-                        anchor.segment != 0 &&
-                            _refresh_segment_index_segment!(seg_indices[name], tree, anchor.segment)
-                        seg_indices[name] = update_segment_index!(seg_indices[name], tree, path_seg_before + 1)
+                    if committed.accepted
+                        if planned_frontiers !== nothing
+                            committed.terminal_count_delta == 1 || error(
+                                "planned outlet transaction changed terminal " *
+                                "count by $(committed.terminal_count_delta), expected 1")
+                            norm(tree.vertices[tree.segment_end[end]] - target) <=
+                                DEGENERATE_SEGMENT_LENGTH_CM || error(
+                                "planned outlet transaction did not terminate " *
+                                "at its prescribed tissue site")
+                        end
+                        if committed.candidate_index > 1
+                            total_ranked_fallback_commits += 1
+                            tree_ranked_fallback_commits[name] += 1
+                        end
+                        push!(successful_proposals, proposal_index)
+                        total_accepted_paths[name] += 1
+                        total_added[name] += committed.terminal_count_delta
+                        local_added += committed.terminal_count_delta
+                        planned_frontier_served[proposal.frontier_index] = true
+                        accepted_paths += 1
+                        round_progress = true
+                        local_added >= batch && break
+                        total_added[name] >= branch_caps[name] && break
+                        continue
                     end
-                    _refresh_growth_collision_state!(collision_states[name], tree)
-                    total_added[name] += 1
-                    local_added += 1
-                    round_progress = true
-                    local_added >= batch && break
-                    total_added[name] >= branch_caps[name] && break
-                else
+
                     add_rejected += 1
-                    if rejection_reason[] !== nothing
-                        reason = rejection_reason[].reason
+                    rejection_reason = committed.rejection_reason
+                    for candidate_rejection in committed.rejection_reasons
+                        _register_growth_murray_saturation!(
+                            tree, candidate_rejection,
+                            murray_saturated_segments[name],
+                            excluded_anchor_segments[name])
+                    end
+                    if rejection_reason !== nothing
+                        reason = rejection_reason.reason
                         reason in (:compact_capsule_overlap,
-                                   :murray_radius_expansion_overlap) &&
+                                   :murray_radius_expansion_overlap,
+                                   :cross_tree_capsule_overlap,
+                                   :cross_tree_murray_radius_expansion_overlap) &&
                             (compact_clearance_rejected += 1)
                         reason === :path_self_overlap &&
                             (self_clearance_rejected += 1)
+                        reason === :murray_terminal_capacity_exhausted &&
+                            (murray_capacity_rejected += 1)
                         first_clearance_rejection === nothing &&
-                            (first_clearance_rejection = rejection_reason[])
+                            (first_clearance_rejection = rejection_reason)
                     end
                 end
+                commit_seconds = time() - commit_started_at
+                round_growth_commit_seconds += commit_seconds
+                total_growth_commit_seconds += commit_seconds
+                speculative_deferred += length(deferred_proposals)
+                if !isempty(successful_proposals) &&
+                        local_added < batch &&
+                        total_added[name] < branch_caps[name]
+                    append!(pending_frontiers,
+                        (proposals[index].frontier_index
+                         for index in deferred_proposals))
+                end
             end
+            if accepted_paths > 0
+                frontier_complete_scan_pending[ti] = false
+            elseif !round_complete_scan[ti]
+                frontier_complete_scan_pending[ti] = true
+                println("[growth-frontier] $(name) bounded frontier candidates failed; " *
+                        "the next round will scan every owned uncovered target " *
+                        "without within-round separation")
+                flush(stdout)
+            end
+            if speculative_growth_batch_size != 1 &&
+                    (round_num <= 3 || round_num % 5 == 0)
+                println("[growth-batch] $(name) round=$(round_num) prepared=$(speculative_prepared) deferred_conflicts=$(speculative_deferred) screen_seconds=$(round(speculative_screen_seconds; digits=4))")
+                flush(stdout)
+            end
+            total_speculative_proposals_prepared += speculative_prepared
+            total_speculative_proposals_deferred += speculative_deferred
+            total_speculative_screen_seconds += speculative_screen_seconds
             round_growth_seconds += time() - growth_started_at
             if first_clearance_rejection !== nothing &&
                     first_clearance_rejection.reason ===
@@ -1975,7 +4397,7 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
                 flush(stdout)
             end
             if local_added == 0
-                println("[growth-debug] $(name) round=$(round_num) frontiers=$(length(frontiers)) newly_covered_skipped=$(newly_covered_frontiers_skipped) route_empty=$(route_empty) prepared_empty=$(prepared_empty) route_geometry_rejected=$(route_geometry_rejected) hydraulic_rejected=$(hydraulic_rejected) add_rejected=$(add_rejected) compact_clearance_rejected=$(compact_clearance_rejected) self_clearance_rejected=$(self_clearance_rejected) murray_saturated=$(length(murray_saturated_segments[name])) excluded_attachments=$(length(excluded_anchor_segments[name])) terminal_snap_fallback=$(terminal_snap_fallback_accepted)/$(terminal_snap_fallback_attempted) first_clearance_rejection=$(first_clearance_rejection)")
+                println("[growth-debug] $(name) round=$(round_num) frontiers=$(length(frontiers)) newly_covered_skipped=$(newly_covered_frontiers_skipped) route_empty=$(route_empty) prepared_empty=$(prepared_empty) route_geometry_rejected=$(route_geometry_rejected) hydraulic_rejected=$(hydraulic_rejected) add_rejected=$(add_rejected) compact_clearance_rejected=$(compact_clearance_rejected) self_clearance_rejected=$(self_clearance_rejected) murray_capacity_rejected=$(murray_capacity_rejected) murray_saturated=$(length(murray_saturated_segments[name])) excluded_attachments=$(length(excluded_anchor_segments[name])) first_clearance_rejection=$(first_clearance_rejection)")
                 flush(stdout)
             end
 
@@ -2015,7 +4437,8 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         if territory_floor_active && maintain_initial_territory_floor
             floor_started_at = time()
             reassigned, unfilled, added_by_tree, floor_counts_now = _enforce_initial_territory_floor!(
-                global_min_dist, owner, points_cm, point_components, tree_components,
+                coverage_distances, coverage_owners, coverage_points,
+                coverage_components, tree_components,
                 seg_indices, trees, branch_names, territory_w_arr, territory_floor_counts)
             territory_floor_maintenance_added .+= added_by_tree
             if reassigned > 0 && use_gpu && gpu_state !== nothing
@@ -2034,7 +4457,8 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
 
         stats_started_at = time()
         dist_stats = _round_distance_stats!(raw_dists, owner_counts, per_tree_dist_buffers,
-            global_min_dist, owner, territory_w_arr)
+            global_min_dist, owner, territory_w_arr;
+            point_count=coverage_point_count)
         current_p50 = dist_stats.p50
         current_p95 = dist_stats.p95
         current_max = dist_stats.max
@@ -2057,10 +4481,42 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
 
         p95_enabled_now = isfinite(target_p95_distance_cm)
         max_enabled_now = isfinite(target_max_distance_cm)
-        coverage_goal_now = (p95_enabled_now || max_enabled_now) &&
+        coverage_goal_now = current_unclaimed == 0 &&
+            (p95_enabled_now || max_enabled_now) &&
             (!p95_enabled_now || current_p95 <= target_p95_distance_cm) &&
             (!max_enabled_now || current_max <= target_max_distance_cm)
-        if coverage_goal_now && !stop_on_coverage_goal
+        current_predicted_terminal_count = sum(
+            trees[name].subtree_terminal_count[trees[name].root_vertex]
+            for name in branch_names)
+        aggregate_terminal_capacity_ready =
+            current_predicted_terminal_count >=
+                minimum_predicted_terminals_for_coverage_stop
+        if coverage_goal_now && aggregate_terminal_capacity_ready &&
+                terminal_capacity_audit_enabled
+            local_capacity = _growth_terminal_capacity_audit(
+                trees, branch_names, coverage_points,
+                maximum_nearest_terminal_load_for_coverage_stop;
+                use_gpu=use_gpu,
+                gpu_state=gpu_state)
+            println("[growth-terminal-capacity-audit] backend=$(local_capacity.backend) " *
+                "load_range=$(local_capacity.minimum_load):" *
+                "$(local_capacity.maximum_load) allowed=" *
+                "$(maximum_nearest_terminal_load_for_coverage_stop) " *
+                "empty=$(local_capacity.empty_terminals) " *
+                "overloaded=$(local_capacity.overloaded_terminals) " *
+                "excess=$(local_capacity.overload_excess_targets) " *
+                "ambiguous=$(local_capacity.ambiguous_queries) " *
+                "cpu_confirmed=$(local_capacity.cpu_confirmed) " *
+                "gpu_cpu_mismatches=$(local_capacity.gpu_cpu_owner_mismatches) " *
+                "seconds=$(round(local_capacity.seconds; digits=3))")
+            flush(stdout)
+        elseif !terminal_capacity_audit_enabled
+            local_capacity = merge(local_capacity, (ready=true,))
+        end
+        coverage_stop_ready_now = coverage_goal_now &&
+            aggregate_terminal_capacity_ready && local_capacity.ready
+        if coverage_goal_now &&
+                (!stop_on_coverage_goal || !coverage_stop_ready_now)
             for name in branch_names
                 tree_saturated[name] = false
                 tree_stall[name] = 0
@@ -2087,9 +4543,13 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
                 tree_stall_reference_p95[name] = progress.reference
                 tree_stall[name] = progress.rounds == 0 ? 0 : tree_stall[name] + 1
             end
-            if stall_stopping_enabled && !(coverage_goal_now && !stop_on_coverage_goal) &&
+            if stall_stopping_enabled &&
+                    !(coverage_goal_now &&
+                      (!stop_on_coverage_goal || !coverage_stop_ready_now)) &&
                     round_num > stall_warmup_rounds &&
-                    tree_stall[name] >= max_stall_rounds
+                    tree_stall[name] >= max_stall_rounds &&
+                    (!frontier_complete_scan_pending[ti] ||
+                     round_complete_scan[ti])
                 tree_saturated[name] = true
                 println("[growth] $(name) saturated: p95 failed the cumulative progress criterion " *
                         "for $(tree_stall[name]) rounds at $(round(tree_p95; digits=5)) cm " *
@@ -2105,10 +4565,16 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         max_enabled = isfinite(target_max_distance_cm)
         p95_ok = !p95_enabled || current_p95 <= target_p95_distance_cm
         max_ok = !max_enabled || current_max <= target_max_distance_cm
-        coverage_goal_reached = (p95_enabled || max_enabled) && p95_ok && max_ok
+        coverage_goal_reached = current_unclaimed == 0 &&
+            (p95_enabled || max_enabled) && p95_ok && max_ok
+        coverage_stop_ready = coverage_goal_reached &&
+            current_predicted_terminal_count >=
+                minimum_predicted_terminals_for_coverage_stop &&
+            local_capacity.ready
         all_saturated = all(values(tree_saturated))
         isfinite(current_p95) && (best_p95 = min(best_p95, current_p95))
-        if coverage_goal_reached && !stop_on_coverage_goal
+        if coverage_goal_reached &&
+                (!stop_on_coverage_goal || !coverage_stop_ready)
             stall_reference_p95 = current_p95
             stall_rounds = 0
             stall_observed_improvement_cm = 0.0
@@ -2135,6 +4601,9 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
             routing_counters = _growth_routing_counter_delta(
                 _growth_routing_counter_totals(routing_caches),
                 routing_counters_before)
+            source_counters = _growth_source_counter_delta(
+                _growth_source_counter_totals(collision_states),
+                source_counters_before)
             round_seconds = round(time() - round_started_at; digits=2)
             territory_counts = join(["$(branch_names[ti])=$(owner_counts[ti])" for ti in 1:n_trees], " ")
             added_str = join(["$(name)=$(total_added[name])" for name in branch_names], " ")
@@ -2144,13 +4613,16 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
             hydraulic_msg = hydraulic_guards_enabled ?
                 " hydraulic_rejected=$(round_hydraulic_rejected) newR95=$(round(new_branch_rel_p95; digits=3)) pathR95=$(round(terminal_path_rel_p95; digits=3))" :
                 ""
-            terminal_snap_msg = round_terminal_snap_fallback_attempted > 0 ?
-                " terminal_snap_fallback=$(round_terminal_snap_fallback_accepted)/$(round_terminal_snap_fallback_attempted)" : ""
             fresh_frontier_msg = round_newly_covered_frontiers_skipped > 0 ?
                 " newly_covered_skipped=$(round_newly_covered_frontiers_skipped)" : ""
-            timing_msg = " timings=[frontier=$(round(round_frontier_seconds; digits=2))s growth=$(round(round_growth_seconds; digits=2))s distance=$(round(round_distance_seconds; digits=2))s floor=$(round(round_floor_seconds; digits=2))s stats=$(round(round_stats_seconds; digits=2))s]"
-            routing_msg = " routing=[astar=$(routing_counters.astar_calls) astar_s=$(round(routing_counters.astar_seconds; digits=2)) edge_checks=$(routing_counters.path_edges_checked) new_blocked=$(routing_counters.newly_blocked_edges) reroutes=$(routing_counters.reroutes) cached_blocked=$(routing_counters.cached_blocked_edges)]"
-            println("[growth] round=$(round_num) seconds=$(round_seconds) added=[$(added_str)] global_p95=$(round(current_p95; digits=5)) tree_p95=[$(tree_p95_str)] territory=[$(territory_counts)]$(hydraulic_msg)$(terminal_snap_msg)$(fresh_frontier_msg)$(timing_msg)$(routing_msg)")
+            timing_msg = " timings=[frontier=$(round(round_frontier_seconds; digits=2))s growth=$(round(round_growth_seconds; digits=2))s prepare=$(round(round_growth_prepare_seconds; digits=2))s commit=$(round(round_growth_commit_seconds; digits=2))s distance=$(round(round_distance_seconds; digits=2))s floor=$(round(round_floor_seconds; digits=2))s stats=$(round(round_stats_seconds; digits=2))s]"
+            routing_msg = " routing=[astar=$(routing_counters.astar_calls) astar_s=$(round(routing_counters.astar_seconds; digits=2)) astar_budget=$(routing_counters.astar_budget_exhaustions) bidirectional=$(routing_counters.bidirectional_fallbacks) edge_checks=$(routing_counters.path_edges_checked) new_blocked=$(routing_counters.newly_blocked_edges) reroutes=$(routing_counters.reroutes) cached_blocked=$(routing_counters.cached_blocked_edges) gpu_calls=$(routing_counters.gpu_screen_calls) gpu_pairs=$(routing_counters.gpu_screen_pairs) gpu_s=$(round(routing_counters.gpu_screen_seconds; digits=2)) gpu_candidates_s=$(round(routing_counters.gpu_candidate_seconds; digits=2)) gpu_confirmed=$(routing_counters.gpu_confirmed_edges) gpu_certified=$(routing_counters.gpu_certified_edges) target_prefetch=$(routing_counters.target_incident_prefetches) target_edges=$(routing_counters.target_edges_prefetched) target_cutoffs=$(routing_counters.target_cutoffs) cpu_clearance=$(routing_counters.cpu_clearance_checks) cpu_clearance_s=$(round(routing_counters.cpu_clearance_seconds; digits=2))]"
+            source_msg = " sources=[cpu_calls=$(source_counters.cpu_calls) cpu_s=$(round(source_counters.cpu_seconds; digits=2)) gpu_calls=$(source_counters.gpu_calls) gpu_s=$(round(source_counters.gpu_seconds; digits=2)) certified=$(source_counters.gpu_certified_queries) cpu_fallback=$(source_counters.gpu_cpu_fallback_queries) gpu_preferred_trees=$(source_counters.gpu_preferred_trees) gpu_trial_rejected_trees=$(source_counters.gpu_trial_rejected_trees)]"
+            terminal_capacity_msg = minimum_predicted_terminals_for_coverage_stop > 0 ?
+                " terminal_capacity=$(current_predicted_terminal_count)/$(minimum_predicted_terminals_for_coverage_stop)" : ""
+            local_capacity_msg = terminal_capacity_audit_enabled ?
+                " terminal_capacity_audit=$(local_capacity.minimum_load):$(local_capacity.maximum_load)/$(maximum_nearest_terminal_load_for_coverage_stop) overloaded=$(local_capacity.overloaded_terminals)" : ""
+            println("[growth] round=$(round_num) seconds=$(round_seconds) added=[$(added_str)] global_p95=$(round(current_p95; digits=5)) tree_p95=[$(tree_p95_str)] territory=[$(territory_counts)]$(terminal_capacity_msg)$(local_capacity_msg)$(hydraulic_msg)$(fresh_frontier_msg)$(timing_msg)$(routing_msg)$(source_msg)")
             if progress_csv !== nothing
                 open(progress_csv, "a") do io
                     println(io, join((
@@ -2178,6 +4650,40 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
                         routing_counters.newly_blocked_edges,
                         routing_counters.reroutes,
                         routing_counters.cached_blocked_edges,
+                        routing_counters.gpu_screen_calls,
+                        routing_counters.gpu_screen_pairs,
+                        routing_counters.gpu_screen_seconds,
+                        routing_counters.gpu_candidate_seconds,
+                        routing_counters.gpu_confirmed_edges,
+                        routing_counters.gpu_certified_edges,
+                        routing_counters.target_incident_prefetches,
+                        routing_counters.target_edges_prefetched,
+                        routing_counters.target_cutoffs,
+                        routing_counters.cpu_clearance_checks,
+                        routing_counters.cpu_clearance_seconds,
+                        source_counters.cpu_calls,
+                        source_counters.cpu_seconds,
+                        source_counters.gpu_calls,
+                        source_counters.gpu_seconds,
+                        source_counters.gpu_certified_queries,
+                        source_counters.gpu_cpu_fallback_queries,
+                        source_counters.gpu_preferred_trees,
+                        source_counters.gpu_trial_rejected_trees,
+                        round_growth_prepare_seconds,
+                        round_growth_commit_seconds,
+                        current_predicted_terminal_count,
+                        minimum_predicted_terminals_for_coverage_stop,
+                        maximum_nearest_terminal_load_for_coverage_stop,
+                        local_capacity.minimum_load,
+                        local_capacity.maximum_load,
+                        local_capacity.empty_terminals,
+                        local_capacity.overloaded_terminals,
+                        local_capacity.overload_excess_targets,
+                        local_capacity.ready,
+                        local_capacity.backend,
+                        local_capacity.seconds,
+                        coverage_goal_reached,
+                        coverage_stop_ready,
                     ), ","))
                 end
             end
@@ -2185,12 +4691,52 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         end
 
         should_stop = false
-        if coverage_goal_reached && stop_on_coverage_goal
+        complete_search_failure_proven =
+            all(round_complete_scan[ti] for ti in process_order)
+        if coverage_stop_ready && stop_on_coverage_goal
             stop_reason = "coverage_goal_reached"
-            println("[growth] STOP: coverage goal reached p95=$(round(current_p95; digits=5)) cm max=$(round(current_max; digits=5)) cm")
+            local_stop_message = terminal_capacity_audit_enabled ?
+                " and nearest-terminal capacity audit; nearest_load=" *
+                "$(local_capacity.minimum_load):$(local_capacity.maximum_load)" :
+                ""
+            println("[growth] STOP: coverage and aggregate terminal capacity " *
+                "goals reached$(local_stop_message) " *
+                "p95=$(round(current_p95; digits=5)) cm " *
+                "max=$(round(current_max; digits=5)) cm " *
+                "terminals=$(current_predicted_terminal_count)")
+            should_stop = true
+        elseif coverage_goal_reached && terminal_capacity_audit_enabled &&
+                local_capacity.cpu_confirmed &&
+                local_capacity.empty_terminals > 0
+            stop_reason = "empty_nearest_terminal_cells"
+            println("[growth] STOP: exact CPU nearest-terminal partition has " *
+                "$(local_capacity.empty_terminals) empty terminal cell(s). " *
+                "The construction is rejected; no pruning, relocation, or " *
+                "post-processing is applied. load_range=$(local_capacity.minimum_load):" *
+                "$(local_capacity.maximum_load)")
             should_stop = true
         elseif all_maxed
-            if coverage_goal_reached
+            if coverage_goal_reached &&
+                    current_predicted_terminal_count <
+                        minimum_predicted_terminals_for_coverage_stop
+                stop_reason = "branch_cap_reached_before_terminal_capacity"
+                println("[growth] STOP: requested branch cap reached after coverage, " *
+                    "but terminal capacity is insufficient " *
+                    "terminals=$(current_predicted_terminal_count)/" *
+                    "$(minimum_predicted_terminals_for_coverage_stop)")
+            elseif coverage_goal_reached && terminal_capacity_audit_enabled &&
+                    !local_capacity.ready
+                stop_reason =
+                    "branch_cap_reached_before_local_terminal_capacity"
+                println("[growth] STOP: requested branch cap reached after " *
+                    "coverage, but nearest-terminal Murray capacity is " *
+                    "infeasible load_range=$(local_capacity.minimum_load):" *
+                    "$(local_capacity.maximum_load) allowed=" *
+                    "$(maximum_nearest_terminal_load_for_coverage_stop) " *
+                    "empty=$(local_capacity.empty_terminals) overloaded=" *
+                    "$(local_capacity.overloaded_terminals) excess=" *
+                    "$(local_capacity.overload_excess_targets)")
+            elseif coverage_goal_reached
                 stop_reason = "branch_cap_reached_with_coverage"
                 println("[growth] STOP: requested branch cap reached with coverage goal satisfied p95=$(round(current_p95; digits=5)) cm")
             else
@@ -2198,15 +4744,35 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
                 println("[growth] STOP: branch cap reached before coverage goal p95=$(round(current_p95; digits=5)) cm")
             end
             should_stop = true
+        elseif !round_progress && !complete_search_failure_proven
+            println("[growth] COMPLETENESS PASS: the bounded candidate set did " *
+                    "not contain a feasible construction; evaluating every " *
+                    "eligible frontier before declaring infeasibility")
         elseif all_saturated && !coverage_goal_reached
             stop_reason = "all_trees_stalled"
             println("[growth] STOP: all trees failed the cumulative p95 progress criterion")
             should_stop = true
         elseif !round_progress
-            stop_reason = coverage_goal_reached ?
-                "no_branch_progress_before_count" : "no_branch_progress"
+            stop_reason = coverage_goal_reached &&
+                    current_predicted_terminal_count <
+                        minimum_predicted_terminals_for_coverage_stop ?
+                "no_branch_progress_before_terminal_capacity" :
+                (coverage_goal_reached && terminal_capacity_audit_enabled &&
+                 !local_capacity.ready ?
+                    "no_branch_progress_before_local_terminal_capacity" :
+                (coverage_goal_reached ?
+                    "no_branch_progress_before_count" : "no_branch_progress"))
             println("[growth] STOP: no valid branch could be added " *
-                (coverage_goal_reached ? "before the requested branch count" : "before coverage goal"))
+                (coverage_goal_reached &&
+                 current_predicted_terminal_count <
+                    minimum_predicted_terminals_for_coverage_stop ?
+                    "before the minimum terminal-capacity count" :
+                    (coverage_goal_reached && terminal_capacity_audit_enabled &&
+                     !local_capacity.ready ?
+                        "before the nearest-terminal capacity audit passed" :
+                    (coverage_goal_reached ?
+                        "before the requested branch count" :
+                        "before coverage goal"))))
             should_stop = true
         elseif coverage_stalled && !coverage_goal_reached
             stop_reason = "global_p95_stalled"
@@ -2218,7 +4784,10 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         end
         should_stop && flush(stdout)
 
-        if checkpoint_enabled && (time() - last_checkpoint_at) >= checkpoint_interval
+        checkpoint_trigger = should_stop ? "stop" : "interval"
+        if checkpoint_enabled &&
+                (should_stop ||
+                 (time() - last_checkpoint_at) >= checkpoint_interval)
             try
                 checkpoint_path = _write_growth_checkpoint!(checkpoint_dir_str::String, trees;
                     round_num=round_num,
@@ -2230,8 +4799,39 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
                     tree_stall=tree_stall,
                     tree_saturated=tree_saturated,
                     stall_rounds=stall_rounds,
-                    keep_last=checkpoint_keep)
-                println("[checkpoint] wrote $(checkpoint_path) round=$(round_num) added=$(sum(values(total_added)))")
+                    keep_last=checkpoint_keep,
+                    diagnostics=(
+                        trigger=checkpoint_trigger,
+                        stop_reason=stop_reason,
+                        coverage_goal_reached=coverage_goal_reached,
+                        coverage_stop_ready=coverage_stop_ready,
+                        unclaimed_targets=current_unclaimed,
+                        predicted_terminal_count=
+                            current_predicted_terminal_count,
+                        minimum_predicted_terminals_for_coverage_stop=
+                            minimum_predicted_terminals_for_coverage_stop,
+                        maximum_nearest_terminal_load_for_coverage_stop=
+                            maximum_nearest_terminal_load_for_coverage_stop,
+                        nearest_terminal_load_minimum=
+                            local_capacity.minimum_load,
+                        nearest_terminal_load_maximum=
+                            local_capacity.maximum_load,
+                        nearest_terminal_empty_count=
+                            local_capacity.empty_terminals,
+                        nearest_terminal_overloaded_count=
+                            local_capacity.overloaded_terminals,
+                        nearest_terminal_overload_excess_targets=
+                            local_capacity.overload_excess_targets,
+                        nearest_terminal_capacity_ready=
+                            local_capacity.ready,
+                        nearest_terminal_capacity_backend=
+                            local_capacity.backend,
+                        nearest_terminal_capacity_cpu_confirmed=
+                            local_capacity.cpu_confirmed,
+                    ))
+                println("[checkpoint] wrote $(checkpoint_path) round=$(round_num) " *
+                    "added=$(sum(values(total_added))) " *
+                    "trigger=$(checkpoint_trigger)")
                 flush(stdout)
             catch err
                 println(stderr, "[checkpoint-warning] failed at round $(round_num):")
@@ -2246,9 +4846,36 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         should_stop && break
     end
 
-    # Free GPU resources if used
+    routing_totals = _growth_routing_counter_totals(routing_caches)
+    collision_gpu_totals = (
+        enabled_trees=count(state -> state.gpu_enabled, values(collision_states)),
+        failed_trees=count(state -> state.gpu_failed, values(collision_states)),
+        queries=sum(state.gpu_query_count for state in values(collision_states); init=Int64(0)),
+        pairs=sum(state.gpu_pair_count for state in values(collision_states); init=Int64(0)),
+        negative_pairs=sum(state.gpu_negative_pair_count for state in values(collision_states); init=Int64(0)),
+        positive_pairs=sum(state.gpu_positive_pair_count for state in values(collision_states); init=Int64(0)),
+        seconds=sum(state.gpu_nanoseconds for state in values(collision_states); init=Int64(0)) / 1.0e9,
+        fallbacks=sum(state.gpu_fallback_count for state in values(collision_states); init=Int64(0)),
+        source_cpu_calls=sum(state.source_cpu_calls for state in values(collision_states); init=Int64(0)),
+        source_cpu_seconds=sum(state.source_cpu_nanoseconds for state in values(collision_states); init=Int64(0)) / 1.0e9,
+        source_gpu_calls=sum(state.source_gpu_calls for state in values(collision_states); init=Int64(0)),
+        source_gpu_seconds=sum(state.source_gpu_nanoseconds for state in values(collision_states); init=Int64(0)) / 1.0e9,
+        source_gpu_certified_queries=sum(state.source_gpu_certified_queries for state in values(collision_states); init=Int64(0)),
+        source_gpu_cpu_fallback_queries=sum(state.source_gpu_cpu_fallback_queries for state in values(collision_states); init=Int64(0)),
+        source_gpu_trial_rejected_trees=count(
+            state -> state.source_gpu_trial_rejected,
+            values(collision_states)),
+    )
+
+    # Free GPU resources if used.
     if gpu_state !== nothing
         _gpu_free!(gpu_state)
+    end
+    for state in values(collision_states)
+        if state.gpu_state !== nothing
+            _gpu_free_growth_collision_state!(state.gpu_state)
+            state.gpu_state = nothing
+        end
     end
 
     # Fail closed before export if growth violated the rooted-tree or supplied
@@ -2271,7 +4898,7 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
 
     # Final per-tree stats (THREADED distance computation)
     territories = Dict(name => Int[] for name in branch_names)
-    for i in 1:n_points
+    for i in 1:coverage_point_count
         ti = owner[i]
         ti > 0 && push!(territories[branch_names[ti]], i)
     end
@@ -2292,7 +4919,18 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         graph_isolated_nodes=graph_diag.isolated_nodes,
         graph_edges=graph_diag.edges,
         unclaimed_targets=current_unclaimed,
-        coverage_points=n_points,
+        coverage_points=coverage_point_count,
+        planned_frontier_points=planned_frontiers === nothing ? 0 :
+            size(planned_frontiers, 1),
+        planned_frontier_priority=planned_frontiers === nothing ? :none :
+            planned_frontier_priority,
+        planned_completion_anchor_search=planned_frontiers !== nothing &&
+            planned_completion_anchor_search,
+        planned_completion_ready_anchor_count=
+            planned_completion_ready_anchor_count,
+        unserved_planned_frontiers=planned_frontier_mask === nothing ? 0 :
+            count(i -> planned_frontier_mask[i] && !planned_frontier_served[i],
+                  eachindex(planned_frontier_served)),
         branch_cap_total=total_branch_cap,
         initial_branch_cap_total=branch_cap_budget,
         branch_cap_unfilled=sum(max(branch_caps[name] - total_added[name], 0) for name in branch_names),
@@ -2300,7 +4938,29 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         maintain_initial_territory_floor=maintain_initial_territory_floor,
         stop_reason=stop_reason,
         coverage_goal_reached=coverage_goal_reached,
+        coverage_stop_ready=coverage_stop_ready,
         stop_on_coverage_goal=stop_on_coverage_goal,
+        predicted_terminal_count=current_predicted_terminal_count,
+        minimum_predicted_terminals_for_coverage_stop=
+            minimum_predicted_terminals_for_coverage_stop,
+        maximum_nearest_terminal_load_for_coverage_stop=
+            maximum_nearest_terminal_load_for_coverage_stop,
+        nearest_terminal_load_minimum=local_capacity.minimum_load,
+        nearest_terminal_load_maximum=local_capacity.maximum_load,
+        nearest_terminal_empty_count=local_capacity.empty_terminals,
+        nearest_terminal_overloaded_count=
+            local_capacity.overloaded_terminals,
+        nearest_terminal_overload_excess_targets=
+            local_capacity.overload_excess_targets,
+        nearest_terminal_capacity_ready=local_capacity.ready,
+        nearest_terminal_capacity_backend=local_capacity.backend,
+        nearest_terminal_capacity_ambiguous_queries=
+            local_capacity.ambiguous_queries,
+        nearest_terminal_capacity_cpu_confirmed=
+            local_capacity.cpu_confirmed,
+        nearest_terminal_capacity_gpu_cpu_owner_mismatches=
+            local_capacity.gpu_cpu_owner_mismatches,
+        nearest_terminal_capacity_seconds=local_capacity.seconds,
         target_p95_distance_cm=target_p95_distance_cm,
         target_max_distance_cm=target_max_distance_cm,
         max_stall_rounds=max_stall_rounds,
@@ -2311,13 +4971,83 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         stall_observed_improvement_cm=stall_observed_improvement_cm,
         stall_required_improvement_cm=stall_required_improvement_cm,
         stall_stopping_enabled=stall_stopping_enabled,
-        terminal_snap_fallback_attempted=total_terminal_snap_fallback_attempted,
-        terminal_snap_fallback_accepted=total_terminal_snap_fallback_accepted,
         newly_covered_frontiers_skipped=total_newly_covered_frontiers_skipped,
+        construction_objective=construction_policy.objective,
+        construction_anchor_candidate_count=
+            construction_policy.anchor_candidate_count,
+        construction_comparable_diameter_ratio=
+            construction_policy.comparable_diameter_ratio,
+        construction_comparable_length_ratio=
+            construction_policy.comparable_length_ratio,
+        construction_optimize_branchpoint=
+            construction_policy.optimize_branchpoint,
+        speculative_growth_batch_size=speculative_growth_batch_size,
+        frontier_batch=frontier_batch,
+        frontier_refinement_rounds=frontier_refinement_rounds,
+        minimum_frontier_batch=minimum_frontier_batch,
+        gpu_growth_conflict_screening=gpu_growth_conflict_screening,
+        gpu_collision_offload=gpu_collision_offload,
+        gpu_collision_min_pairs=gpu_collision_min_pairs,
+        gpu_collision_enabled_trees=collision_gpu_totals.enabled_trees,
+        gpu_collision_failed_trees=collision_gpu_totals.failed_trees,
+        gpu_collision_queries=collision_gpu_totals.queries,
+        gpu_collision_pairs=collision_gpu_totals.pairs,
+        gpu_collision_negative_pairs=collision_gpu_totals.negative_pairs,
+        gpu_collision_positive_pairs=collision_gpu_totals.positive_pairs,
+        gpu_collision_seconds=collision_gpu_totals.seconds,
+        gpu_collision_fallbacks=collision_gpu_totals.fallbacks,
+        route_astar_calls=routing_totals.astar_calls,
+        route_astar_seconds=routing_totals.astar_nanoseconds / 1.0e9,
+        route_path_edges_checked=routing_totals.path_edges_checked,
+        route_newly_blocked_edges=routing_totals.newly_blocked_edges,
+        route_reroutes=routing_totals.reroutes,
+        route_gpu_screen_calls=routing_totals.gpu_screen_calls,
+        route_gpu_screen_pairs=routing_totals.gpu_screen_pairs,
+        route_gpu_screen_seconds=routing_totals.gpu_screen_nanoseconds / 1.0e9,
+        route_gpu_candidate_seconds=
+            routing_totals.gpu_candidate_nanoseconds / 1.0e9,
+        route_gpu_confirmed_edges=routing_totals.gpu_confirmed_edges,
+        route_gpu_certified_edges=routing_totals.gpu_certified_edges,
+        route_target_incident_prefetches=
+            routing_totals.target_incident_prefetches,
+        route_target_edges_prefetched=routing_totals.target_edges_prefetched,
+        route_target_cutoffs=routing_totals.target_cutoffs,
+        route_cpu_clearance_checks=routing_totals.cpu_clearance_checks,
+        route_cpu_clearance_seconds=
+            routing_totals.cpu_clearance_nanoseconds / 1.0e9,
+        gpu_source_offload_mode=gpu_source_offload_mode,
+        gpu_source_activation_seconds=gpu_source_activation_seconds,
+        source_cpu_calls=collision_gpu_totals.source_cpu_calls,
+        source_cpu_seconds=collision_gpu_totals.source_cpu_seconds,
+        source_gpu_calls=collision_gpu_totals.source_gpu_calls,
+        source_gpu_seconds=collision_gpu_totals.source_gpu_seconds,
+        source_gpu_certified_queries=
+            collision_gpu_totals.source_gpu_certified_queries,
+        source_gpu_cpu_fallback_queries=
+            collision_gpu_totals.source_gpu_cpu_fallback_queries,
+        source_gpu_trial_rejected_trees=
+            collision_gpu_totals.source_gpu_trial_rejected_trees,
+        speculative_proposals_prepared=total_speculative_proposals_prepared,
+        speculative_proposals_deferred=total_speculative_proposals_deferred,
+        speculative_screen_seconds=total_speculative_screen_seconds,
+        growth_prepare_seconds=total_growth_prepare_seconds,
+        growth_commit_seconds=total_growth_commit_seconds,
+        construction_anchor_candidates_evaluated=
+            total_construction_anchor_candidates,
+        construction_completion_anchor_candidates_evaluated=
+            total_completion_anchor_candidates,
+        construction_branchpoint_refinement_attempts=
+            total_branchpoint_refinement_attempts,
+        construction_branchpoint_refinements_selected=
+            total_branchpoint_refinements_selected,
+        construction_ranked_candidate_rejections=
+            total_ranked_candidate_rejections,
+        construction_ranked_fallback_commits=total_ranked_fallback_commits,
         murray_saturated_segments=sum(length(murray_saturated_segments[name])
             for name in branch_names),
         excluded_anchor_segments=sum(length(excluded_anchor_segments[name])
             for name in branch_names),
+        accepted_paths=sum(values(total_accepted_paths)),
     )
     for (ti, name) in enumerate(branch_names)
         idxs = territories[name]
@@ -2330,13 +5060,17 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
             p95=last_tree_p95[ti],
             max=last_tree_max[ti],
             added=total_added[name],
+            accepted_paths=total_accepted_paths[name],
+            ranked_candidate_rejections=
+                tree_ranked_candidate_rejections[name],
+            ranked_fallback_commits=tree_ranked_fallback_commits[name],
             initial_territory_points=initial_owner_counts[ti],
-            initial_territory_fraction=n_points > 0 ? initial_owner_counts[ti] / n_points : NaN,
+            initial_territory_fraction=initial_owner_counts[ti] / coverage_point_count,
             territory_bootstrap_points=territory_bootstrap_added[ti],
             territory_floor_points=territory_floor_counts[ti],
             territory_floor_maintenance_points=territory_floor_maintenance_added[ti],
             territory_points=territory_points,
-            territory_fraction=n_points > 0 ? territory_points / n_points : NaN,
+            territory_fraction=territory_points / coverage_point_count,
             initial_branch_cap=get(initial_branch_caps, name, 0),
             branch_cap=branch_caps[name],
             branch_cap_fraction=total_branch_cap > 0 ? branch_caps[name] / total_branch_cap : NaN,
@@ -2419,17 +5153,33 @@ function run_growth(config::OrganConfig; output_dir::String="output")
     isempty(growth_trees) && error("No vessel trees were initialized. Check config.")
 
     config.coverage_stride > 0 || error("coverage_stride must be positive")
-    config.graph_stride >= 0 || error("graph_stride must be nonnegative; use 0 to match coverage_stride")
+    config.graph_stride >= 0 || error(
+        "graph_stride must be nonnegative; use 0 for the full legal-voxel route graph")
     coverage_block = config.coverage_stride
-    route_block = config.graph_stride <= 0 ? coverage_block : config.graph_stride
+    route_block = config.graph_stride <= 0 ? 1 : config.graph_stride
     coverage_points = coverage_target_points_blockwise(domain; block_size=coverage_block)
-    graph_points = coverage_target_points_blockwise(domain; block_size=route_block)
+    coverage_block == 1 || @warn(
+        "coverage_stride > 1 is a blockwise quadrature approximation; narrow tissue may be underrepresented in coverage statistics",
+        coverage_stride=coverage_block)
+    if route_block != 1
+        @warn "run_growth route-graph block sampling is not topology preserving; using every legal voxel center" requested_graph_stride=route_block
+    end
+    graph_points = voxel_mask_points(domain)
     graph_points = _jitter_points_in_domain(graph_points, domain;
         max_jitter_cm=config.graph_jitter_cm,
         rng=Random.MersenneTwister(config.graph_jitter_seed))
     println("[run_growth] coverage=$(size(coverage_points,1)) graph=$(size(graph_points,1)) points")
     flush(stdout)
 
+    build = config.construction
+    construction_policy = ConstructionPolicy(
+        objective=build.objective,
+        anchor_candidate_count=build.anchor_candidate_count,
+        comparable_diameter_ratio=build.comparable_diameter_ratio,
+        comparable_length_ratio=build.comparable_length_ratio,
+        optimize_branchpoint=build.optimize_branchpoint)
+    use_gpu = build.gpu_mode === :auto ? gpu_available() :
+        build.gpu_mode === :required
     graph, territories, stats = grow_trees_mcp!(growth_trees, domain;
         coverage_points_cm=coverage_points, graph_points_cm=graph_points,
         effective_supply_radius_cm=config.effective_supply_radius_cm,
@@ -2439,6 +5189,9 @@ function run_growth(config::OrganConfig; output_dir::String="output")
         min_frontier_separation_cm=config.min_frontier_separation_cm,
         max_path_nodes=config.max_path_nodes,
         frontier_batch=config.frontier_batch,
+        frontier_refinement_rounds=build.frontier_refinement_rounds,
+        minimum_frontier_batch=build.minimum_frontier_batch,
+        construction_policy=construction_policy,
         gamma=config.murray_gamma,
         proximal_gamma=config.proximal_murray_gamma,
         murray_transition_diameter_cm=config.murray_transition_diameter_cm,
@@ -2464,6 +5217,23 @@ function run_growth(config::OrganConfig; output_dir::String="output")
         route_shell_balance_weight=config.route_shell_balance_weight,
         anchor_split_range=config.anchor_split_range,
         terminal_bifurcation_split_fraction=config.terminal_bifurcation_split_fraction,
+        use_gpu=use_gpu,
+        speculative_growth_batch_size=build.speculative_batch_size,
+        gpu_growth_conflict_screening=build.gpu_conflict_screening,
+        gpu_collision_offload=build.gpu_collision_offload,
+        gpu_collision_min_pairs=build.gpu_collision_min_pairs,
+        gpu_source_offload_mode=build.gpu_source_offload_mode,
+        gpu_source_activation_seconds=build.gpu_source_activation_seconds,
+        use_indexed_anchor=build.use_indexed_anchor,
+        use_astar_routing=build.use_astar_routing,
+        snap_terminal_to_target=build.snap_terminal_to_target,
+        max_terminal_snap_cm=build.max_terminal_snap_cm,
+        max_anchor_gap_cm=build.max_anchor_gap_cm,
+        frontier_candidate_factor=build.frontier_candidate_factor,
+        precompute_target_graph_indices=build.precompute_target_graph_indices,
+        min_graph_largest_component_fraction=
+            build.min_graph_largest_component_fraction,
+        max_unclaimed_target_fraction=build.max_unclaimed_target_fraction,
         graph_jitter_cm=0.0,
         graph_jitter_seed=config.graph_jitter_seed)  # jitter already applied above from config
 

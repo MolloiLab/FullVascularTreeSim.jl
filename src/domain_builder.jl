@@ -39,8 +39,7 @@ end
     point_in_domain(domain, pt) → Bool
 
 Return true if `pt` (SVector or NTuple in cm) lies inside `domain.mask`.
-Used to clip vertex placement during subdivision so branches don't leak
-outside the myocardial shell.
+Used by construction and its complete segment-containment audit.
 """
 function point_in_domain(domain::VoxelShellDomain, pt)
     i = floor(Int, (pt[1] - domain.origin_cm[1]) / domain.spacing_cm[1]) + 1
@@ -51,11 +50,122 @@ function point_in_domain(domain::VoxelShellDomain, pt)
     return domain.mask[i, j, k]
 end
 
+"""
+Return true only when the closed centerline segment traverses legal mask
+voxels. This is a three-dimensional voxel DDA: every positive-length voxel
+interval intersected by the segment is visited, independent of segment length
+or sampling phase. Simultaneous face crossings are advanced together so a
+voxel touched only at an edge or corner is not treated as traversed tissue.
+"""
+function _segment_stays_in_voxel_domain(
+        domain,
+        a::SVector{3, Float64},
+        b::SVector{3, Float64})
+    origin = domain.origin_cm
+    spacing = domain.spacing_cm
+    dims = size(domain.mask)
+    start = (a - origin) ./ spacing
+    stop = (b - origin) ./ spacing
+    delta = stop - start
+    coordinate_scale_vox = max(
+        maximum(abs, start), maximum(abs, stop), 1.0)
+    # Decide simultaneous grid-plane crossings by a fixed spatial roundoff
+    # bound in voxel coordinates, not by a fixed tolerance in segment
+    # parameter.  A parameter-space constant changes its physical meaning when
+    # an identical chord is subdivided.  The normalized coordinates inherit
+    # subtraction/division error from world coordinates and voxel spacing; 512
+    # ulps is conservative yet remains many orders of magnitude below the
+    # smallest modeled lumen.  Dividing by the largest normalized direction
+    # converts that one spatial bound to the current segment parameter.
+    crossing_spatial_tolerance_vox = 512eps(coordinate_scale_vox)
+    maximum_delta_vox = maximum(abs, delta)
+    crossing_parameter_tolerance = crossing_spatial_tolerance_vox /
+        max(maximum_delta_vox, crossing_spatial_tolerance_vox)
+
+    # A split point can lie on a voxel face, edge, or corner, with its computed
+    # coordinate a few ulps to either side of the exact integer. Half-open
+    # endpoint ownership must not change whether the original segment or either
+    # subsegment is legal. Select endpoint cells from the one-sided segment
+    # interior; all positive-length voxel intervals are still traversed below.
+    if all(iszero, delta)
+        return _point_in_domain(domain, a)
+    end
+    function interior_cell_index(value::Float64, direction::Float64,
+                                 at_start::Bool)
+        direction == 0.0 && return floor(Int, value) + 1
+        nearest_boundary = round(Int, value)
+        boundary_tolerance = 512.0 * eps(Float64) * max(abs(value), 1.0)
+        if abs(value - nearest_boundary) <= boundary_tolerance
+            interior_direction = at_start ? direction : -direction
+            return nearest_boundary + (interior_direction > 0.0 ? 1 : 0)
+        end
+        return floor(Int, value) + 1
+    end
+    cell = [interior_cell_index(start[axis], delta[axis], true)
+            for axis in 1:3]
+    final_cell = [interior_cell_index(stop[axis], delta[axis], false)
+                  for axis in 1:3]
+    (1 <= cell[1] <= dims[1] &&
+     1 <= cell[2] <= dims[2] &&
+     1 <= cell[3] <= dims[3]) || return false
+    domain.mask[cell[1], cell[2], cell[3]] || return false
+    cell == final_cell && return true
+
+    step = [delta[axis] > 0.0 ? 1 : delta[axis] < 0.0 ? -1 : 0
+            for axis in 1:3]
+    t_delta = [step[axis] == 0 ? Inf : 1.0 / abs(delta[axis])
+               for axis in 1:3]
+    t_max = Vector{Float64}(undef, 3)
+    for axis in 1:3
+        if step[axis] > 0
+            upper_boundary = cell[axis]
+            t_max[axis] = (upper_boundary - start[axis]) / delta[axis]
+        elseif step[axis] < 0
+            lower_boundary = cell[axis] - 1
+            t_max[axis] = (lower_boundary - start[axis]) / delta[axis]
+        else
+            t_max[axis] = Inf
+        end
+        t_max[axis] = max(t_max[axis], 0.0)
+    end
+
+    maximum_steps = sum(abs(final_cell[axis] - cell[axis]) for axis in 1:3) + 3
+    steps = 0
+    while cell != final_cell
+        steps += 1
+        steps <= maximum_steps || error("voxel traversal exceeded its exact step bound")
+        crossing = minimum(t_max)
+        isfinite(crossing) || return false
+        # Separate subsegments can accumulate a few ulps of cancellation when
+        # an on-line branchpoint is inserted. Keep mathematically simultaneous
+        # face crossings simultaneous so legal corner/edge contact is invariant
+        # under splitting. This remains far below any physical or voxel scale.
+        tolerance = crossing_parameter_tolerance
+        crossing <= 1.0 + tolerance || return false
+        for axis in 1:3
+            abs(t_max[axis] - crossing) <= tolerance || continue
+            cell[axis] += step[axis]
+            t_max[axis] += t_delta[axis]
+        end
+        (1 <= cell[1] <= dims[1] &&
+         1 <= cell[2] <= dims[2] &&
+         1 <= cell[3] <= dims[3]) || return false
+        domain.mask[cell[1], cell[2], cell[3]] || return false
+    end
+    return true
+end
+
+# Compatibility name retained for the exact voxel-DDA predicate introduced by
+# the coronary connectivity work.  Both construction paths now share one
+# implementation.
+_segment_centerline_stays_in_domain(domain, a, b) =
+    _segment_stays_in_voxel_domain(domain, a, b)
+
 function shell_distance_components(domain::VoxelShellDomain, point)
-    _, outer_sd = _nearest_surface_info(domain.outer_surface_points, domain.outer_surface_normals, domain.outer_query_grid, point)
+    _, outer_sd, _ = _nearest_surface_info(domain.outer_surface_points, domain.outer_surface_normals, domain.outer_query_grid, point)
     nearest_cavity_sd = Inf
     for i in eachindex(domain.cavity_surface_points)
-        _, cavity_sd = _nearest_surface_info(domain.cavity_surface_points[i], domain.cavity_surface_normals[i], domain.cavity_query_grids[i], point)
+        _, cavity_sd, _ = _nearest_surface_info(domain.cavity_surface_points[i], domain.cavity_surface_normals[i], domain.cavity_query_grids[i], point)
         nearest_cavity_sd = min(nearest_cavity_sd, cavity_sd)
     end
     return outer_sd, nearest_cavity_sd
@@ -365,6 +475,51 @@ function _nearest_retained_bcc_distance2(domain::VoxelShellDomain,
     return best_d2
 end
 
+function _complete_bcc_sites_farthest!(points::Matrix{Float64}, base_count::Int,
+                                       candidate_points::Matrix{Float64},
+                                       nearest_site_distance2::Vector{Float64})
+    size(candidate_points, 2) == 3 || error(
+        "BCC completion candidates must have three coordinate columns")
+    size(candidate_points, 1) == length(nearest_site_distance2) || error(
+        "BCC completion candidate and distance counts differ")
+    0 <= base_count <= size(points, 1) || error(
+        "BCC completion base count is outside the output matrix")
+    all(isfinite, nearest_site_distance2) || error(
+        "BCC completion distances must be finite")
+    all(>=(0.0), nearest_site_distance2) || error(
+        "BCC completion distances must be nonnegative")
+
+    deficit = size(points, 1) - base_count
+    insertion_distance2 = Vector{Float64}(undef, deficit)
+    for offset in 1:deficit
+        best_distance2, selected = findmax(nearest_site_distance2)
+        best_distance2 > 0.0 || error(
+            "BCC exact-count completion exhausted distinct foreground voxel centers")
+
+        row = base_count + offset
+        @inbounds for axis in 1:3
+            points[row, axis] = candidate_points[selected, axis]
+        end
+        insertion_distance2[offset] = best_distance2
+
+        selected_x = candidate_points[selected, 1]
+        selected_y = candidate_points[selected, 2]
+        selected_z = candidate_points[selected, 3]
+        Threads.@threads for candidate in axes(candidate_points, 1)
+            @inbounds begin
+                dx = candidate_points[candidate, 1] - selected_x
+                dy = candidate_points[candidate, 2] - selected_y
+                dz = candidate_points[candidate, 3] - selected_z
+                distance2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
+                if distance2 < nearest_site_distance2[candidate]
+                    nearest_site_distance2[candidate] = distance2
+                end
+            end
+        end
+    end
+    return insertion_distance2
+end
+
 function _sample_domain_points_bcc(domain::VoxelShellDomain, n::Int,
                                    foreground::Vector{UInt32})
     bounds = _mask_foreground_bounds(domain.mask)
@@ -380,6 +535,7 @@ function _sample_domain_points_bcc(domain::VoxelShellDomain, n::Int,
     _fill_bcc_lattice_points!(points, domain, lattice_spacing_cm, bounds, base_count)
     if deficit > 0
         dims = size(domain.mask)
+        candidate_points = Matrix{Float64}(undef, length(foreground), 3)
         scores = Vector{Float64}(undef, length(foreground))
         lo, hi = _bcc_physical_bounds(domain, bounds)
         max_extent_cm = maximum(hi[d] - lo[d] for d in 1:3)
@@ -388,26 +544,24 @@ function _sample_domain_points_bcc(domain::VoxelShellDomain, n::Int,
             idx0 = Int(foreground[position]) - 1
             i, j, k = _linear_index_to_subscripts(idx0, dims)
             point = voxel_center_cm(domain, i, j, k)
+            candidate_points[position, 1] = point[1]
+            candidate_points[position, 2] = point[2]
+            candidate_points[position, 3] = point[3]
             scores[position] = _nearest_retained_bcc_distance2(
                 domain, point, lattice_spacing_cm, max_ring)
         end
-        selected = partialsortperm(scores, 1:deficit; rev=true)
-        sort!(selected; by=position -> foreground[position])
-        @inbounds for (offset, position) in enumerate(selected)
-            idx0 = Int(foreground[position]) - 1
-            i, j, k = _linear_index_to_subscripts(idx0, dims)
-            point = voxel_center_cm(domain, i, j, k)
-            row = base_count + offset
-            points[row, 1] = point[1]
-            points[row, 2] = point[2]
-            points[row, 3] = point[3]
-        end
-        min_score = minimum(scores[position] for position in selected)
-        max_score = maximum(scores[position] for position in selected)
+        insertion_distance2 = _complete_bcc_sites_farthest!(
+            points, base_count, candidate_points, scores)
+        minimum_site_separation2 = min(
+            3.0 * lattice_spacing_cm^2 / 4.0,
+            minimum(insertion_distance2))
         println("[sampling-bcc] requested=$n base=$base_count supplements=$deficit " *
             "spacing_mm=$(round(10lattice_spacing_cm; digits=6)) " *
             "ideal_spacing_mm=$(round(10ideal_spacing_cm; digits=6)) " *
-            "supplement_distance_mm=$(round(10sqrt(min_score); digits=6)):$(round(10sqrt(max_score); digits=6))")
+            "completion=greedy_farthest_voxel_centers " *
+            "minimum_site_separation_mm=$(round(10sqrt(minimum_site_separation2); digits=6)) " *
+            "insertion_distance_mm=$(round(10sqrt(minimum(insertion_distance2)); digits=6)):" *
+            "$(round(10sqrt(maximum(insertion_distance2)); digits=6))")
     else
         println("[sampling-bcc] requested=$n base=$base_count supplements=0 " *
             "spacing_mm=$(round(10lattice_spacing_cm; digits=6)) " *
@@ -429,8 +583,10 @@ use the voxel center. Pairs use a symmetric minimax body-diagonal rule, and
 higher multiplicities use a small Halton sequence inside the voxel. The random
 method preserves the old with-replacement Monte Carlo behavior for explicitly
 labeled stochastic runs. The `bcc` method uses a physical body-centered cubic
-lattice, whose Voronoi cells are truncated octahedra, and fills a small clipped
-boundary-count deficit at the farthest retained foreground voxel centers.
+lattice, whose Voronoi cells are truncated octahedra. A clipped-boundary count
+deficit is completed by deterministic greedy farthest-point sampling over
+foreground voxel centers. Each added site maximizes its current minimum
+distance from the base lattice and every earlier completion site.
 """
 function sample_domain_points(domain::VoxelShellDomain, n::Int; method=:deterministic, rng_seed::Int=42)
     n >= 0 || error("sample count must be nonnegative")
@@ -703,6 +859,410 @@ function _flood_fill_from_seed(wall::BitArray{3}, allowed::BitArray{3}, seed::NT
     return region
 end
 
+"""
+    restrict_domain_to_seeded_components(domain, seed_points_cm;
+                                         require_all_seeds_in_domain=false)
+
+Return a copy of `domain` whose mask is the union of complete six-face voxel
+components containing at least one seed point. The input domain is not mutated.
+
+Six-face adjacency is intentional: face contact has positive shared area,
+whereas edge- or corner-only voxel contact has zero shared area and cannot
+provide a finite-area route for a positive-radius vessel. This component rule
+is therefore a necessary topological eligibility condition, not a sufficient
+finite-lumen or physiological validation.
+
+The returned audit proves exact subset and voxel conservation identities. Seeds
+outside the input mask are counted and ignored unless
+`require_all_seeds_in_domain=true`.
+"""
+function restrict_domain_to_seeded_components(
+        domain::VoxelShellDomain,
+        seed_points_cm::AbstractMatrix{<:Real};
+        require_all_seeds_in_domain::Bool=false)
+    size(seed_points_cm, 2) == 3 || error(
+        "seed_points_cm must have exactly three columns")
+    all(isfinite, seed_points_cm) || error(
+        "seed_points_cm must contain only finite coordinates")
+
+    dims = size(domain.mask)
+    seed_voxels = NTuple{3, Int}[]
+    outside_seed_count = 0
+    for row in axes(seed_points_cm, 1)
+        point = view(seed_points_cm, row, :)
+        voxel = ntuple(axis -> floor(Int,
+            (point[axis] - domain.origin_cm[axis]) /
+                domain.spacing_cm[axis]) + 1, 3)
+        in_bounds = all(1 <= voxel[axis] <= dims[axis] for axis in 1:3)
+        if !in_bounds || !domain.mask[voxel...]
+            outside_seed_count += 1
+            continue
+        end
+        push!(seed_voxels, voxel)
+    end
+    require_all_seeds_in_domain && outside_seed_count > 0 && error(
+        "$(outside_seed_count) seed point(s) lie outside the input domain")
+    sort!(unique!(seed_voxels))
+    isempty(seed_voxels) && error(
+        "No seed point lies inside the input domain")
+
+    eligible_mask = falses(dims...)
+    component_voxels = Int[]
+    empty_wall = falses(dims...)
+    for seed in seed_voxels
+        eligible_mask[seed...] && continue
+        component = _flood_fill_from_seed(empty_wall, domain.mask, seed)
+        voxel_count = count(component)
+        voxel_count > 0 || error(
+            "An in-domain seed produced an empty six-face component")
+        eligible_mask .|= component
+        push!(component_voxels, voxel_count)
+    end
+
+    full_voxels = count(domain.mask)
+    eligible_voxels = count(eligible_mask)
+    excluded_voxels = full_voxels - eligible_voxels
+    eligible_voxels == sum(component_voxels) || error(
+        "Seeded components overlap or voxel accounting is inconsistent")
+    excluded_voxels >= 0 || error(
+        "Eligible mask is not a subset of the input domain")
+    all(!eligible_mask[index] || domain.mask[index]
+        for index in eachindex(eligible_mask)) || error(
+        "Eligible mask created voxels outside the input domain")
+
+    restricted = VoxelShellDomain(
+        eligible_mask,
+        domain.origin_cm,
+        domain.spacing_cm,
+        domain.center_cm,
+        domain.outer_surface_points,
+        domain.outer_surface_normals,
+        domain.cavity_surface_points,
+        domain.cavity_surface_normals,
+        domain.outer_query_grid,
+        domain.cavity_query_grids,
+    )
+    voxel_volume_cm3 = prod(domain.spacing_cm)
+    return (
+        domain=restricted,
+        connectivity=:six_face,
+        input_seed_count=size(seed_points_cm, 1),
+        in_domain_seed_count=size(seed_points_cm, 1) - outside_seed_count,
+        outside_seed_count=outside_seed_count,
+        unique_seed_voxel_count=length(seed_voxels),
+        seeded_component_count=length(component_voxels),
+        component_voxels=component_voxels,
+        full_voxels=full_voxels,
+        eligible_voxels=eligible_voxels,
+        excluded_voxels=excluded_voxels,
+        full_volume_cm3=full_voxels * voxel_volume_cm3,
+        eligible_volume_cm3=eligible_voxels * voxel_volume_cm3,
+        excluded_volume_cm3=excluded_voxels * voxel_volume_cm3,
+        excluded_voxel_fraction=excluded_voxels / full_voxels,
+        subset_verified=true,
+        voxel_conservation_verified=
+            eligible_voxels + excluded_voxels == full_voxels,
+    )
+end
+
+"""
+    restrict_domain_to_largest_component(domain; minimum_fraction=0.0)
+
+Return the largest complete six-face component of a voxel domain without
+mutating the input. Ties are resolved by the first component in column-major
+voxel order. `minimum_fraction` is a fail-closed lower bound on the retained
+fraction of the original foreground mask.
+"""
+function restrict_domain_to_largest_component(
+        domain::VoxelShellDomain; minimum_fraction::Real=0.0)
+    threshold = Float64(minimum_fraction)
+    isfinite(threshold) && 0.0 <= threshold <= 1.0 || error(
+        "minimum largest-component fraction must lie in [0, 1]")
+    full_voxels = count(domain.mask)
+    full_voxels > 0 || error(
+        "cannot restrict an empty domain to its largest component")
+
+    dims = size(domain.mask)
+    visited = falses(dims)
+    empty_wall = falses(dims)
+    component_voxels = Int[]
+    largest_mask = falses(dims)
+    largest_count = 0
+    for linear in eachindex(domain.mask)
+        domain.mask[linear] || continue
+        visited[linear] && continue
+        seed = _domain_linear_voxel(dims, linear)
+        component = _flood_fill_from_seed(
+            empty_wall, domain.mask, seed)
+        count_component = count(component)
+        count_component > 0 || error(
+            "foreground seed produced an empty six-face component")
+        visited .|= component
+        push!(component_voxels, count_component)
+        if count_component > largest_count
+            largest_mask = component
+            largest_count = count_component
+        end
+    end
+    sum(component_voxels) == full_voxels || error(
+        "largest-component enumeration did not conserve foreground voxels")
+    largest_fraction = largest_count / full_voxels
+    largest_fraction >= threshold || error(
+        "largest six-face component retains $(largest_fraction) of the " *
+        "domain, below required $(threshold)")
+    excluded_voxels = full_voxels - largest_count
+    restricted = VoxelShellDomain(
+        largest_mask,
+        domain.origin_cm,
+        domain.spacing_cm,
+        domain.center_cm,
+        domain.outer_surface_points,
+        domain.outer_surface_normals,
+        domain.cavity_surface_points,
+        domain.cavity_surface_normals,
+        domain.outer_query_grid,
+        domain.cavity_query_grids,
+    )
+    voxel_volume_cm3 = prod(domain.spacing_cm)
+    return (
+        domain=restricted,
+        connectivity=:six_face,
+        component_count=length(component_voxels),
+        component_voxels=component_voxels,
+        full_voxels=full_voxels,
+        largest_component_voxels=largest_count,
+        largest_component_fraction=largest_fraction,
+        eligible_voxels=largest_count,
+        excluded_voxels=excluded_voxels,
+        full_volume_cm3=full_voxels * voxel_volume_cm3,
+        eligible_volume_cm3=largest_count * voxel_volume_cm3,
+        excluded_volume_cm3=excluded_voxels * voxel_volume_cm3,
+        subset_verified=all(!largest_mask[index] || domain.mask[index]
+                            for index in eachindex(largest_mask)),
+        voxel_conservation_verified=
+            largest_count + excluded_voxels == full_voxels,
+    )
+end
+
+@inline function _domain_linear_voxel(dims::NTuple{3, Int}, linear::Int)
+    plane = dims[1] * dims[2]
+    k = fld(linear - 1, plane) + 1
+    within = linear - (k - 1) * plane
+    j = fld(within - 1, dims[1]) + 1
+    i = within - (j - 1) * dims[1]
+    return (i, j, k)
+end
+
+@inline function _domain_voxel_linear(dims::NTuple{3, Int}, voxel)
+    return voxel[1] + (voxel[2] - 1) * dims[1] +
+        (voxel[3] - 1) * dims[1] * dims[2]
+end
+
+@inline function _point_segment_distance_for_domain(
+        point::SVector{3, Float64},
+        segment_start::SVector{3, Float64},
+        segment_stop::SVector{3, Float64})
+    direction = segment_stop - segment_start
+    length_squared = dot(direction, direction)
+    if length_squared <= eps(Float64)
+        return norm(point - segment_start)
+    end
+    fraction = clamp(
+        dot(point - segment_start, direction) / length_squared, 0.0, 1.0)
+    return norm(point - (segment_start + fraction * direction))
+end
+
+"""
+    retain_seeded_or_fixed_access_components(
+        full_domain, seeded_domain, fixed_starts_cm, fixed_stops_cm,
+        fixed_effective_radii_cm; maximum_entry_gap_cm)
+
+Starting from a six-face `seeded_domain` subset, conservatively retain every
+remaining complete six-face component that cannot be proven beyond a bounded
+fixed-vessel entry distance.
+
+`fixed_effective_radii_cm[j]` must include both the fixed lumen radius and the
+candidate daughter radius used by the attachment model. For voxel center `c`,
+half diagonal `h`, segment `T_j`, and effective radius `R_j`, the lower bound
+`max(distance(c,T_j) - h - R_j, 0)` applies to every point in that voxel by the
+1-Lipschitz property of distance to a closed set. A component is retained when
+the minimum such bound is no greater than `maximum_entry_gap_cm`. Retention is
+conservative: it indicates potential access, never a proven legal route.
+
+The input domains are not mutated. The result records exact subset and voxel
+conservation audits plus one deterministic minimizing voxel/segment per
+excluded component.
+"""
+function retain_seeded_or_fixed_access_components(
+        full_domain::VoxelShellDomain,
+        seeded_domain::VoxelShellDomain,
+        fixed_starts_cm::AbstractMatrix{<:Real},
+        fixed_stops_cm::AbstractMatrix{<:Real},
+        fixed_effective_radii_cm::AbstractVector{<:Real};
+        maximum_entry_gap_cm::Real)
+    size(seeded_domain.mask) == size(full_domain.mask) || error(
+        "Seeded and full domain masks must have identical dimensions")
+    size(fixed_starts_cm, 2) == 3 || error(
+        "fixed_starts_cm must have exactly three columns")
+    size(fixed_stops_cm) == size(fixed_starts_cm) || error(
+        "Fixed segment start/stop matrices must have identical dimensions")
+    size(fixed_starts_cm, 1) == length(fixed_effective_radii_cm) || error(
+        "Each fixed segment requires one effective radius")
+    size(fixed_starts_cm, 1) > 0 || error(
+        "At least one fixed segment is required")
+    all(isfinite, fixed_starts_cm) && all(isfinite, fixed_stops_cm) || error(
+        "Fixed segment coordinates must be finite")
+    all(radius -> isfinite(radius) && radius >= 0.0,
+        fixed_effective_radii_cm) || error(
+        "Fixed effective radii must be finite and nonnegative")
+    maximum_gap = Float64(maximum_entry_gap_cm)
+    isfinite(maximum_gap) && maximum_gap >= 0.0 || error(
+        "maximum_entry_gap_cm must be finite and nonnegative")
+    all(!seeded_domain.mask[index] || full_domain.mask[index]
+        for index in eachindex(full_domain.mask)) || error(
+        "Seeded domain is not a subset of the full domain")
+
+    segment_count = size(fixed_starts_cm, 1)
+    starts = SVector{3, Float64}[
+        SVector{3, Float64}(fixed_starts_cm[row, :])
+        for row in axes(fixed_starts_cm, 1)]
+    stops = SVector{3, Float64}[
+        SVector{3, Float64}(fixed_stops_cm[row, :])
+        for row in axes(fixed_stops_cm, 1)]
+    effective_radii = Float64.(fixed_effective_radii_cm)
+    half_diagonal_cm = 0.5 * norm(full_domain.spacing_cm)
+    dims = size(full_domain.mask)
+    excluded_linear = Int[]
+    for linear in eachindex(full_domain.mask)
+        full_domain.mask[linear] && !seeded_domain.mask[linear] &&
+            push!(excluded_linear, linear)
+    end
+    unvisited = Set(excluded_linear)
+    retained_mask = copy(seeded_domain.mask)
+    component_voxels = Int[]
+    component_minimum_gap_lower_bound_cm = Float64[]
+    component_minimum_center_gap_cm = Float64[]
+    component_nearest_fixed_segment = Int[]
+    component_minimizing_voxel = NTuple{3, Int}[]
+    component_retained = Bool[]
+    queue = Int[]
+    while !isempty(unvisited)
+        seed = minimum(unvisited)
+        delete!(unvisited, seed)
+        empty!(queue)
+        push!(queue, seed)
+        best_lower_bound = Inf
+        best_center_gap = Inf
+        best_segment = 0
+        best_voxel = (0, 0, 0)
+        best_linear = typemax(Int)
+        cursor = 1
+        while cursor <= length(queue)
+            linear = queue[cursor]
+            cursor += 1
+            voxel = _domain_linear_voxel(dims, linear)
+            point = voxel_center_cm(full_domain, voxel...)
+            for segment in 1:segment_count
+                centerline_distance_cm = _point_segment_distance_for_domain(
+                    point, starts[segment], stops[segment])
+                center_gap_cm = max(
+                    centerline_distance_cm - effective_radii[segment], 0.0)
+                lower_bound_cm = max(
+                    center_gap_cm - half_diagonal_cm, 0.0)
+                key = (lower_bound_cm, center_gap_cm, segment, linear)
+                best_key = (best_lower_bound, best_center_gap,
+                    best_segment, best_linear)
+                key < best_key || continue
+                best_lower_bound = lower_bound_cm
+                best_center_gap = center_gap_cm
+                best_segment = segment
+                best_voxel = voxel
+                best_linear = linear
+            end
+            i, j, k = voxel
+            for neighbor in ((i - 1, j, k), (i + 1, j, k),
+                    (i, j - 1, k), (i, j + 1, k),
+                    (i, j, k - 1), (i, j, k + 1))
+                all(1 <= neighbor[axis] <= dims[axis] for axis in 1:3) ||
+                    continue
+                neighbor_linear = _domain_voxel_linear(dims, neighbor)
+                neighbor_linear in unvisited || continue
+                delete!(unvisited, neighbor_linear)
+                push!(queue, neighbor_linear)
+            end
+        end
+        retain = best_lower_bound <= maximum_gap
+        if retain
+            for linear in queue
+                retained_mask[linear] = true
+            end
+        end
+        push!(component_voxels, length(queue))
+        push!(component_minimum_gap_lower_bound_cm, best_lower_bound)
+        push!(component_minimum_center_gap_cm, best_center_gap)
+        push!(component_nearest_fixed_segment, best_segment)
+        push!(component_minimizing_voxel, best_voxel)
+        push!(component_retained, retain)
+    end
+    sum(component_voxels) == length(excluded_linear) || error(
+        "Unseeded component labeling did not conserve voxels")
+
+    full_voxels = count(full_domain.mask)
+    seeded_voxels = count(seeded_domain.mask)
+    retained_voxels = count(retained_mask)
+    final_excluded_voxels = full_voxels - retained_voxels
+    added_voxels = retained_voxels - seeded_voxels
+    added_voxels == sum(component_voxels[index]
+        for index in eachindex(component_voxels)
+        if component_retained[index]; init=0) || error(
+        "Fixed-access retention did not conserve added voxels")
+    all(!retained_mask[index] || full_domain.mask[index]
+        for index in eachindex(retained_mask)) || error(
+        "Fixed-access retention created voxels outside the full domain")
+    retained_domain = VoxelShellDomain(
+        retained_mask,
+        full_domain.origin_cm,
+        full_domain.spacing_cm,
+        full_domain.center_cm,
+        full_domain.outer_surface_points,
+        full_domain.outer_surface_normals,
+        full_domain.cavity_surface_points,
+        full_domain.cavity_surface_normals,
+        full_domain.outer_query_grid,
+        full_domain.cavity_query_grids,
+    )
+    voxel_volume_cm3 = prod(full_domain.spacing_cm)
+    return (
+        domain=retained_domain,
+        connectivity=:six_face,
+        component_voxels=component_voxels,
+        component_minimum_gap_lower_bound_cm=
+            component_minimum_gap_lower_bound_cm,
+        component_minimum_center_gap_cm=component_minimum_center_gap_cm,
+        component_nearest_fixed_segment=component_nearest_fixed_segment,
+        component_minimizing_voxel=component_minimizing_voxel,
+        component_retained=BitVector(component_retained),
+        unseeded_component_count=length(component_voxels),
+        fixed_access_retained_component_count=count(component_retained),
+        fixed_access_excluded_component_count=count(!, component_retained),
+        fixed_segment_count=segment_count,
+        maximum_entry_gap_cm=maximum_gap,
+        voxel_half_diagonal_cm=half_diagonal_cm,
+        full_voxels=full_voxels,
+        initially_seeded_voxels=seeded_voxels,
+        fixed_access_added_voxels=added_voxels,
+        eligible_voxels=retained_voxels,
+        excluded_voxels=final_excluded_voxels,
+        full_volume_cm3=full_voxels * voxel_volume_cm3,
+        eligible_volume_cm3=retained_voxels * voxel_volume_cm3,
+        excluded_volume_cm3=final_excluded_voxels * voxel_volume_cm3,
+        excluded_voxel_fraction=final_excluded_voxels / full_voxels,
+        subset_verified=true,
+        voxel_conservation_verified=
+            retained_voxels + final_excluded_voxels == full_voxels,
+    )
+end
+
 function _midwall_seed(outer_interior::BitArray{3}, origin::SVector{3, Float64}, spacing::SVector{3, Float64},
                        outer_points::Matrix{Float64}, outer_normals::Matrix{Float64}, outer_grid::PointCloudGrid,
                        cavity_points::Vector{Matrix{Float64}}, cavity_normals::Vector{Matrix{Float64}}, cavity_grids::Vector{PointCloudGrid})
@@ -712,11 +1272,11 @@ function _midwall_seed(outer_interior::BitArray{3}, origin::SVector{3, Float64},
     for k in 1:dims[3], j in 1:dims[2], i in 1:dims[1]
         outer_interior[i, j, k] || continue
         p = origin + SVector((i - 0.5) * spacing[1], (j - 0.5) * spacing[2], (k - 0.5) * spacing[3])
-        _, outer_sd = _nearest_surface_info(outer_points, outer_normals, outer_grid, (p[1], p[2], p[3]))
+        _, outer_sd, _ = _nearest_surface_info(outer_points, outer_normals, outer_grid, (p[1], p[2], p[3]))
         outer_sd <= 0.0 || continue
         nearest_cavity_sd = Inf
         for idx in eachindex(cavity_points)
-            _, cavity_sd = _nearest_surface_info(cavity_points[idx], cavity_normals[idx], cavity_grids[idx], (p[1], p[2], p[3]))
+            _, cavity_sd, _ = _nearest_surface_info(cavity_points[idx], cavity_normals[idx], cavity_grids[idx], (p[1], p[2], p[3]))
             nearest_cavity_sd = min(nearest_cavity_sd, cavity_sd)
         end
         nearest_cavity_sd >= 0.0 || continue
