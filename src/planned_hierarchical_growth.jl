@@ -789,22 +789,21 @@ function _route_hierarchical_branch(
     return path_points
 end
 
-function _planned_terminal_graph_goals(
-        tree::GrowthTree,
-        segment_index::SegmentSpatialIndex,
-        collision_state::GrowthCollisionState,
-        graph::DomainGraph,
-        sgrid::GraphSpatialGrid,
-        domain::VoxelShellDomain,
-        target_cm::SVector{3, Float64},
-        candidate_radius_cm::Float64,
-        max_terminal_snap_cm::Float64;
-        external_collision_obstacles=(),
-        additional_edge_clearance=(edge_start, edge_stop) -> true)
+@inline function _planned_terminal_connector_limit_cm(
+        domain::VoxelShellDomain, max_terminal_snap_cm::Float64)
     connector_limit_cm = isfinite(max_terminal_snap_cm) ?
         max_terminal_snap_cm : 2.0 * maximum(domain.spacing_cm)
     connector_limit_cm >= 0.0 || error(
         "terminal connector limit must be nonnegative")
+    return connector_limit_cm
+end
+
+function _planned_terminal_graph_candidate_indices(
+        graph::DomainGraph,
+        sgrid::GraphSpatialGrid,
+        domain::VoxelShellDomain,
+        target_cm::SVector{3, Float64},
+        connector_limit_cm::Float64)
     candidate_indices = Int[]
     point_ids = graph.voxel_index_map
     if point_ids === nothing
@@ -835,7 +834,32 @@ function _planned_terminal_graph_goals(
         end
     end
     unique!(candidate_indices)
+    filter!(graph_index ->
+        norm(graph.points[graph_index] - target_cm) <=
+            connector_limit_cm * (1.0 + 1.0e-12), candidate_indices)
+    sort!(candidate_indices; by=graph_index -> (
+        norm(graph.points[graph_index] - target_cm), graph_index))
+    return candidate_indices
+end
+
+function _planned_terminal_graph_goals(
+        tree::GrowthTree,
+        segment_index::SegmentSpatialIndex,
+        collision_state::GrowthCollisionState,
+        graph::DomainGraph,
+        sgrid::GraphSpatialGrid,
+        domain::VoxelShellDomain,
+        target_cm::SVector{3, Float64},
+        candidate_radius_cm::Float64,
+        max_terminal_snap_cm::Float64;
+        external_collision_obstacles=(),
+        additional_edge_clearance=(edge_start, edge_stop) -> true)
+    connector_limit_cm = _planned_terminal_connector_limit_cm(
+        domain, max_terminal_snap_cm)
+    candidate_indices = _planned_terminal_graph_candidate_indices(
+        graph, sgrid, domain, target_cm, connector_limit_cm)
     goals = Tuple{Float64, Int}[]
+    connector_paths = Dict{Int, Vector{SVector{3, Float64}}}()
     obstacle_radii_cm = collision_state.obstacle_radii_cm
     maximum_obstacle_radius_cm = collision_state.maximum_obstacle_radius_cm
     for graph_index in candidate_indices
@@ -866,12 +890,602 @@ function _planned_terminal_graph_goals(
                 graph_point, SVector{3, Float64}[target_cm],
                 candidate_radius_cm, external_collision_obstacles)) || continue
         push!(goals, (connector_length_cm, graph_index))
+        connector_paths[graph_index] = SVector{3, Float64}[target_cm]
     end
     sort!(goals; by=goal -> (goal[1], goal[2]))
     return (
         indices=[goal[2] for goal in goals],
         connector_costs_cm=[goal[1] for goal in goals],
+        connector_paths=connector_paths,
+        refinement=false,
+        refinement_diagnostic=nothing,
     )
+end
+
+"""
+Return the deterministic coarse-edge transitions required for a conforming
+interface with a closed terminal-refinement ball.
+
+A coarse edge can intersect the refinement ball even when neither endpoint is
+inside it. Restricting portals to in-ball vertices therefore does not preserve
+connectivity under local mesh refinement. For every intersecting edge, expose
+one boundary transition for each endpoint outside the ball. The associated
+partial coarse edge is subsequently screened and revalidated exactly like all
+other candidate construction edges.
+"""
+function _planned_terminal_edge_transitions(
+        graph::DomainGraph,
+        target_cm::SVector{3, Float64},
+        connector_limit_cm::Float64)
+    connector_limit_cm >= 0.0 || error(
+        "terminal transition radius must be nonnegative")
+    radius2 = connector_limit_cm^2
+    tolerance2 = 128.0 * eps(Float64) * max(radius2, 1.0)
+    transitions = NamedTuple{
+        (:graph_index, :other_graph_index, :point),
+        Tuple{Int, Int, SVector{3, Float64}}}[]
+    crossing_edges = 0
+    for first_graph_index in eachindex(graph.points)
+        first_point = graph.points[first_graph_index]
+        first_offset = first_point - target_cm
+        first_distance2 = sum(abs2, first_offset)
+        for second_graph_index in graph.neighbors[first_graph_index]
+            first_graph_index < second_graph_index || continue
+            second_point = graph.points[second_graph_index]
+            second_offset = second_point - target_cm
+            second_distance2 = sum(abs2, second_offset)
+            first_outside = first_distance2 > radius2 + tolerance2
+            second_outside = second_distance2 > radius2 + tolerance2
+            (!first_outside && !second_outside) && continue
+
+            direction = second_point - first_point
+            direction2 = sum(abs2, direction)
+            direction2 > DEGENERATE_SEGMENT_LENGTH2_CM || continue
+            offset_dot_direction = dot(first_offset, direction)
+            closest_parameter = clamp(
+                -offset_dot_direction / direction2, 0.0, 1.0)
+            closest_point = first_point + closest_parameter * direction
+            sum(abs2, closest_point - target_cm) <=
+                radius2 + tolerance2 || continue
+
+            discriminant = offset_dot_direction^2 - direction2 *
+                (first_distance2 - radius2)
+            discriminant >= -tolerance2 * direction2 || continue
+            root = sqrt(max(discriminant, 0.0))
+            lower_parameter = clamp(
+                (-offset_dot_direction - root) / direction2, 0.0, 1.0)
+            upper_parameter = clamp(
+                (-offset_dot_direction + root) / direction2, 0.0, 1.0)
+            crossing_edges += 1
+            if first_outside
+                push!(transitions, (
+                    graph_index=first_graph_index,
+                    other_graph_index=second_graph_index,
+                    point=first_point + lower_parameter * direction,
+                ))
+            end
+            if second_outside
+                push!(transitions, (
+                    graph_index=second_graph_index,
+                    other_graph_index=first_graph_index,
+                    point=first_point + upper_parameter * direction,
+                ))
+            end
+        end
+    end
+    sort!(transitions; by=transition -> (
+        transition.graph_index,
+        transition.other_graph_index,
+        transition.point[1], transition.point[2], transition.point[3]))
+    return transitions, crossing_edges
+end
+
+function _planned_terminal_escape_spacings(
+        candidate_radius_cm::Float64,
+        refinement_ball_radius_cm::Float64)
+    candidate_radius_cm > 0.0 || error(
+        "terminal escape grid requires a positive candidate radius")
+    refinement_ball_radius_cm > 0.0 || error(
+        "terminal escape grid requires a positive refinement radius")
+    finest_spacing_cm = max(
+        2.0 * candidate_radius_cm,
+        2.0 * DEGENERATE_SEGMENT_LENGTH_CM)
+    finest_spacing_cm >= refinement_ball_radius_cm &&
+        return Float64[refinement_ball_radius_cm]
+    spacings_cm = Float64[finest_spacing_cm]
+    while 2.0 * last(spacings_cm) <
+            refinement_ball_radius_cm * (1.0 - 1.0e-12)
+        push!(spacings_cm, 2.0 * last(spacings_cm))
+        length(spacings_cm) <= 64 || error(
+            "terminal escape grid exceeded its finite dyadic level bound")
+    end
+    return spacings_cm
+end
+
+"""
+Construct an exact stride-1 terminal connector inside the voxel closure of the
+closed coarse terminal neighborhood.
+
+The global route graph remains streamed and coarse. Only after its direct
+terminal connectors fail do we enumerate base-resolution myocardial voxels
+whose cells intersect the configured connector ball. All local 26-neighbor
+edges, portal links, and exact-target links retain the same domain, outlet, and
+finite-radius capsule predicates. Local and external capsule broad phases are
+GPU-batched; conservative device negatives may certify an edge, while device
+positives fall back to the CPU and the selected path is revalidated again by
+serial precommit.
+"""
+function _planned_refined_terminal_graph_goals(
+        tree::GrowthTree,
+        segment_index::SegmentSpatialIndex,
+        collision_state::GrowthCollisionState,
+        graph::DomainGraph,
+        sgrid::GraphSpatialGrid,
+        domain::VoxelShellDomain,
+        target_cm::SVector{3, Float64},
+        candidate_radius_cm::Float64,
+        max_terminal_snap_cm::Float64;
+        external_collision_obstacles=(),
+        additional_edge_clearance=(edge_start, edge_stop) -> true,
+        routing_cache::Union{Nothing, GrowthRoutingCache}=nothing,
+        refinement_cache::Union{Nothing, Base.RefValue{Any}}=nothing)
+    if refinement_cache !== nothing && refinement_cache[] !== nothing
+        return refinement_cache[]
+    end
+    cache = routing_cache === nothing ? GrowthRoutingCache() : routing_cache
+    connector_limit_cm = _planned_terminal_connector_limit_cm(
+        domain, max_terminal_snap_cm)
+    vertex_portal_graph_indices = _planned_terminal_graph_candidate_indices(
+        graph, sgrid, domain, target_cm, connector_limit_cm)
+    interface_scan_started_at = time_ns()
+    edge_transitions, crossing_edge_count =
+        _planned_terminal_edge_transitions(
+            graph, target_cm, connector_limit_cm)
+    interface_scan_nanoseconds = time_ns() - interface_scan_started_at
+    empty_result(reason; kwargs...) = (
+        indices=Int[],
+        connector_costs_cm=Float64[],
+        connector_paths=Dict{Int, Vector{SVector{3, Float64}}}(),
+        refinement=true,
+        refinement_diagnostic=(; reason=reason, kwargs...),
+    )
+    if isempty(vertex_portal_graph_indices) && isempty(edge_transitions)
+        result = empty_result(:no_coarse_interface,
+            coarse_vertex_portals=0,
+            crossing_graph_edges=0,
+            edge_transition_portals=0,
+            interface_scan_seconds=interface_scan_nanoseconds / 1.0e9)
+        refinement_cache === nothing || (refinement_cache[] = result)
+        return result
+    end
+
+    # The target itself must be an admissible lumen point. A nonzero connector
+    # would include this endpoint, but the explicit point predicate also covers
+    # the exact-target-is-a-voxel-center case with no final edge.
+    target_clear = additional_edge_clearance(target_cm, target_cm) &&
+        _growth_graph_edge_has_compact_clearance(
+            tree, target_cm, target_cm, candidate_radius_cm,
+            collision_state.obstacle_radii_cm,
+            collision_state.maximum_obstacle_radius_cm;
+            segment_index=segment_index) &&
+        isempty(_growth_point_external_tree_collisions(
+            target_cm, candidate_radius_cm,
+            external_collision_obstacles))
+    if !target_clear
+        result = empty_result(:target_point_blocked)
+        refinement_cache === nothing || (refinement_cache[] = result)
+        return result
+    end
+
+    spacing = domain.spacing_cm
+    half_spacing = 0.5 .* spacing
+    half_voxel_diagonal_cm = norm(half_spacing)
+    refinement_radius_cm = connector_limit_cm + half_voxel_diagonal_cm
+    dims = size(domain.mask)
+    bounds = ntuple(3) do axis
+        lower = max(1, floor(Int,
+            (target_cm[axis] - refinement_radius_cm -
+             domain.origin_cm[axis]) / spacing[axis]) + 1)
+        upper = min(dims[axis], floor(Int,
+            (target_cm[axis] + refinement_radius_cm -
+             domain.origin_cm[axis]) / spacing[axis]) + 1)
+        lower:upper
+    end
+    local_points = SVector{3, Float64}[]
+    voxel_to_local = Dict{NTuple{3, Int}, Int}()
+    for k in bounds[3], j in bounds[2], i in bounds[1]
+        domain.mask[i, j, k] || continue
+        point = voxel_center_cm(domain, i, j, k)
+        # Exact sphere/AABB intersection: retain precisely the stride-1 cells
+        # whose closed voxel intersects B(target, connector_limit). Their
+        # centers can be at most half a voxel diagonal outside that ball, which
+        # is the declared discretization envelope rather than a larger snap.
+        point_to_cell = max.(abs.(point - target_cm) .- half_spacing, 0.0)
+        sum(abs2, point_to_cell) <=
+            connector_limit_cm^2 * (1.0 + 2.0e-12) || continue
+        push!(local_points, point)
+        voxel_to_local[(i, j, k)] = length(local_points)
+    end
+    fine_node_count = length(local_points)
+    if fine_node_count == 0
+        result = empty_result(:no_local_domain_voxels,
+            refinement_radius_cm=refinement_radius_cm)
+        refinement_cache === nothing || (refinement_cache[] = result)
+        return result
+    end
+
+    coordinate_tolerance_cm = max(
+        1.0e-10, minimum(spacing) * 1.0e-9)
+    portal_local_indices = Dict{Int, Int}()
+    fine_link_nodes = Int[]
+    for graph_index in vertex_portal_graph_indices
+        point = graph.points[graph_index]
+        voxel = ntuple(axis -> round(Int,
+            (point[axis] - domain.origin_cm[axis]) / spacing[axis] + 0.5), 3)
+        local_index = get(voxel_to_local, voxel, 0)
+        if local_index > 0 &&
+                norm(local_points[local_index] - point) <=
+                    coordinate_tolerance_cm
+            portal_local_indices[graph_index] = local_index
+        else
+            push!(local_points, point)
+            local_index = length(local_points)
+            portal_local_indices[graph_index] = local_index
+            push!(fine_link_nodes, local_index)
+        end
+    end
+
+    edge_pairs = Tuple{Int, Int}[]
+    function diagonal_has_clearance(i::Int, j::Int, k::Int,
+                                    dx::Int, dy::Int, dz::Int)
+        if dx != 0 && dy != 0
+            domain.mask[i + dx, j, k] && domain.mask[i, j + dy, k] ||
+                return false
+        end
+        if dx != 0 && dz != 0
+            domain.mask[i + dx, j, k] && domain.mask[i, j, k + dz] ||
+                return false
+        end
+        if dy != 0 && dz != 0
+            domain.mask[i, j + dy, k] && domain.mask[i, j, k + dz] ||
+                return false
+        end
+        if dx != 0 && dy != 0 && dz != 0
+            domain.mask[i + dx, j + dy, k] &&
+                domain.mask[i + dx, j, k + dz] &&
+                domain.mask[i, j + dy, k + dz] || return false
+        end
+        return true
+    end
+    for voxel in sort!(collect(keys(voxel_to_local)))
+        i, j, k = voxel
+        local_index = voxel_to_local[voxel]
+        for dz in -1:1, dy in -1:1, dx in -1:1
+            dx == 0 && dy == 0 && dz == 0 && continue
+            neighbor = get(voxel_to_local, (i + dx, j + dy, k + dz), 0)
+            neighbor > local_index || continue
+            diagonal_has_clearance(i, j, k, dx, dy, dz) || continue
+            push!(edge_pairs, (local_index, neighbor))
+        end
+    end
+
+    # A conforming coarse/fine interface includes every coarse graph edge that
+    # intersects the closed refinement ball. The outside endpoint remains the
+    # A* goal; its connector begins with the exact partial coarse edge to the
+    # boundary transition, then continues only through stride-1 domain cells.
+    for transition in edge_transitions
+        graph_index = transition.graph_index
+        graph_local_index = get(portal_local_indices, graph_index, 0)
+        if graph_local_index == 0
+            push!(local_points, graph.points[graph_index])
+            graph_local_index = length(local_points)
+            portal_local_indices[graph_index] = graph_local_index
+        end
+        push!(local_points, transition.point)
+        transition_local_index = length(local_points)
+        push!(fine_link_nodes, transition_local_index)
+        if norm(local_points[graph_local_index] - transition.point) >
+                DEGENERATE_SEGMENT_LENGTH_CM
+            push!(edge_pairs, (
+                min(graph_local_index, transition_local_index),
+                max(graph_local_index, transition_local_index)))
+        end
+    end
+
+    local_link_limit_cm = 2.0 * maximum(spacing)
+    target_local_index = findfirst(point ->
+        norm(point - target_cm) <= DEGENERATE_SEGMENT_LENGTH_CM,
+        local_points)
+    if target_local_index === nothing
+        push!(local_points, target_cm)
+        target_local_index = length(local_points)
+    else
+        target_local_index = Int(target_local_index)
+    end
+    interface_link_nodes = copy(fine_link_nodes)
+
+    # Terminal radii and paired exchange gaps can be far below the myocardial
+    # voxel spacing. A legal exact endpoint may then have no clear chord to a
+    # voxel center even though a curved route exists around the paired capsule.
+    # Resolve this scale separation with a deterministic nested Cartesian grid.
+    # Its finest 26-neighbor lattice spacing is one terminal diameter; spacing
+    # doubles by level, and the [-4,4]^3 cubes provide a two-cell overlap across
+    # adjacent levels while sharing boundary nodes exactly. The last level
+    # covers the already configured refinement ball. This is an
+    # implicit octree-like transition, not a larger biological search radius,
+    # and every edge retains the exact predicates below.
+    escape_spacings_cm = _planned_terminal_escape_spacings(
+        candidate_radius_cm, connector_limit_cm)
+    finest_escape_spacing_cm = first(escape_spacings_cm)
+    escape_nodes_by_key = Dict{NTuple{3, Int}, Int}(
+        (0, 0, 0) => target_local_index)
+    escape_node_count = 0
+    escape_edge_count_before = length(edge_pairs)
+    for (level_index, spacing_cm) in enumerate(escape_spacings_cm)
+        scale = 1 << (level_index - 1)
+        level_nodes = Dict{NTuple{3, Int}, Int}()
+        for dz in -4:4, dy in -4:4, dx in -4:4
+            key = (dx * scale, dy * scale, dz * scale)
+            point = target_cm + finest_escape_spacing_cm *
+                SVector{3, Float64}(key)
+            norm(point - target_cm) <=
+                connector_limit_cm * (1.0 + 1.0e-12) || continue
+            point_in_domain(domain, point) || continue
+            node = get(escape_nodes_by_key, key, 0)
+            if node == 0
+                push!(local_points, point)
+                node = length(local_points)
+                escape_nodes_by_key[key] = node
+                push!(fine_link_nodes, node)
+                escape_node_count += 1
+            end
+            level_nodes[key] = node
+        end
+        for (key, node) in sort!(collect(level_nodes); by=first)
+            for dz in -1:1, dy in -1:1, dx in -1:1
+                dx == 0 && dy == 0 && dz == 0 && continue
+                neighbor_key = (
+                    key[1] + dx * scale,
+                    key[2] + dy * scale,
+                    key[3] + dz * scale)
+                neighbor = get(level_nodes, neighbor_key, 0)
+                neighbor > node || continue
+                push!(edge_pairs, (node, neighbor))
+            end
+        end
+    end
+    escape_edge_count = length(edge_pairs) - escape_edge_count_before
+
+    # Non-voxel coarse-edge transitions and off-center coarse vertices are
+    # members of the same local conforming complex as the escape grid. Linking
+    # both only through myocardial voxel centers can create an artificial cut:
+    # two admissible local vertices may be micrometres apart while their shared
+    # 400-µm-scale center lies across a vessel capsule. Propose every nearby
+    # interface/escape chord, then retain only the chords that pass the same
+    # exact domain, reserved-outlet, and capsule predicates as all other edges.
+    # This closes a discretization gap without weakening physical clearance.
+    escape_interface_edge_count_before = length(edge_pairs)
+    escape_local_indices = sort!(unique!(collect(values(
+        escape_nodes_by_key))))
+    for interface_node in interface_link_nodes
+        for escape_node in escape_local_indices
+            interface_node == escape_node && continue
+            distance_cm = norm(local_points[interface_node] -
+                               local_points[escape_node])
+            DEGENERATE_SEGMENT_LENGTH_CM < distance_cm <=
+                local_link_limit_cm * (1.0 + 1.0e-12) || continue
+            push!(edge_pairs, (min(interface_node, escape_node),
+                               max(interface_node, escape_node)))
+        end
+    end
+    escape_interface_edge_count =
+        length(edge_pairs) - escape_interface_edge_count_before
+
+    push!(fine_link_nodes, target_local_index)
+    sort!(fine_link_nodes)
+    unique!(fine_link_nodes)
+    for fine_link_node in fine_link_nodes
+        portal = local_points[fine_link_node]
+        for fine_index in 1:fine_node_count
+            fine_link_node == fine_index && continue
+            distance_cm = norm(local_points[fine_index] - portal)
+            DEGENERATE_SEGMENT_LENGTH_CM < distance_cm <=
+                local_link_limit_cm * (1.0 + 1.0e-12) || continue
+            push!(edge_pairs, (min(fine_link_node, fine_index),
+                               max(fine_link_node, fine_index)))
+        end
+    end
+    sort!(edge_pairs)
+    unique!(edge_pairs)
+    target_candidate_edge_count = count(edge_pairs) do pair
+        pair[1] == target_local_index || pair[2] == target_local_index
+    end
+
+    admissible_pairs = Tuple{Int, Int}[]
+    for (first_node, second_node) in edge_pairs
+        edge_start = local_points[first_node]
+        edge_stop = local_points[second_node]
+        _segment_stays_in_domain(domain, edge_start, edge_stop) || continue
+        additional_edge_clearance(edge_start, edge_stop) || continue
+        push!(admissible_pairs, (first_node, second_node))
+    end
+    edge_starts = SVector{3, Float64}[
+        local_points[first_node] for (first_node, _) in admissible_pairs]
+    edge_stops = SVector{3, Float64}[
+        local_points[second_node] for (_, second_node) in admissible_pairs]
+    gpu_pairs_before = cache.gpu_screen_pairs
+    local_gpu_maybe = _growth_gpu_route_edge_screen!(
+        cache, collision_state, segment_index,
+        edge_starts, edge_stops, candidate_radius_cm,
+        collision_state.maximum_obstacle_radius_cm)
+    external_gpu_maybe = _growth_gpu_external_route_edge_screen!(
+        cache, edge_starts, edge_stops, candidate_radius_cm,
+        external_collision_obstacles)
+    gpu_maybe = _combine_growth_gpu_route_screens(
+        local_gpu_maybe, external_gpu_maybe)
+
+    neighbors = [Int[] for _ in eachindex(local_points)]
+    costs = [Float64[] for _ in eachindex(local_points)]
+    clear_edge_count = 0
+    target_clear_edge_count = 0
+    for edge_position in eachindex(admissible_pairs)
+        first_node, second_node = admissible_pairs[edge_position]
+        clear = if gpu_maybe === nothing
+            _growth_route_edge_is_clear_cpu!(
+                cache, tree, segment_index,
+                edge_starts[edge_position], edge_stops[edge_position],
+                candidate_radius_cm,
+                collision_state.obstacle_radii_cm,
+                collision_state.maximum_obstacle_radius_cm,
+                external_collision_obstacles)
+        elseif gpu_maybe[edge_position]
+            cpu_clear = _growth_route_edge_is_clear_cpu!(
+                cache, tree, segment_index,
+                edge_starts[edge_position], edge_stops[edge_position],
+                candidate_radius_cm,
+                collision_state.obstacle_radii_cm,
+                collision_state.maximum_obstacle_radius_cm,
+                external_collision_obstacles)
+            !cpu_clear && (cache.gpu_confirmed_edges += 1)
+            cpu_clear
+        else
+            cache.gpu_certified_edges += 1
+            true
+        end
+        clear || continue
+        distance_cm = norm(
+            local_points[first_node] - local_points[second_node])
+        push!(neighbors[first_node], second_node)
+        push!(costs[first_node], distance_cm)
+        push!(neighbors[second_node], first_node)
+        push!(costs[second_node], distance_cm)
+        clear_edge_count += 1
+        (first_node == target_local_index ||
+            second_node == target_local_index) &&
+            (target_clear_edge_count += 1)
+    end
+    for node in eachindex(neighbors)
+        order = sortperm(neighbors[node])
+        neighbors[node] = neighbors[node][order]
+        costs[node] = costs[node][order]
+    end
+
+    distance = fill(Inf, length(local_points))
+    previous = zeros(Int, length(local_points))
+    distance[target_local_index] = 0.0
+    heap = Tuple{Float64, Int}[(0.0, target_local_index)]
+    while !isempty(heap)
+        current_distance, node = _heap_pop!(heap)
+        current_distance > distance[node] && continue
+        for (neighbor, edge_cost) in zip(neighbors[node], costs[node])
+            alternate = current_distance + edge_cost
+            if isfinite(distance[neighbor])
+                tolerance_cm = 64.0 * eps(Float64) *
+                    max(alternate, distance[neighbor], 1.0)
+                better = alternate < distance[neighbor] - tolerance_cm
+                tied = abs(alternate - distance[neighbor]) <= tolerance_cm &&
+                    (previous[neighbor] == 0 || node < previous[neighbor])
+            else
+                better = true
+                tied = false
+            end
+            (better || tied) || continue
+            distance[neighbor] = alternate
+            previous[neighbor] = node
+            _heap_push!(heap, (alternate, neighbor))
+        end
+    end
+
+    goals = Tuple{Float64, Int}[]
+    connector_paths = Dict{Int, Vector{SVector{3, Float64}}}()
+    interface_graph_indices = sort!(collect(keys(portal_local_indices)))
+    for graph_index in interface_graph_indices
+        local_index = portal_local_indices[graph_index]
+        isfinite(distance[local_index]) || continue
+        path = SVector{3, Float64}[]
+        node = local_index
+        while node != target_local_index
+            node = previous[node]
+            node != 0 || error(
+                "local terminal predecessor chain ended before the target")
+            push!(path, local_points[node])
+        end
+        isempty(path) && push!(path, target_cm)
+        norm(last(path) - target_cm) <= DEGENERATE_SEGMENT_LENGTH_CM || error(
+            "local terminal refinement did not end at the prescribed target")
+        push!(goals, (distance[local_index], graph_index))
+        connector_paths[graph_index] = path
+    end
+    sort!(goals; by=goal -> (goal[1], goal[2]))
+    target_component_nodes = findall(isfinite, distance)
+    target_component_fine_nodes = count(
+        local_index -> local_index <= fine_node_count,
+        target_component_nodes)
+    interface_local_indices = sort!(unique!(Int[
+        portal_local_indices[graph_index]
+        for graph_index in interface_graph_indices]))
+    target_component_interface_nodes = count(
+        local_index -> isfinite(distance[local_index]),
+        interface_local_indices)
+    interface_clear_degree = sum(
+        local_index -> length(neighbors[local_index]),
+        interface_local_indices; init=0)
+    closest_interface_gap_cm = isempty(interface_local_indices) ? Inf :
+        minimum(norm(local_points[component_node] -
+                     local_points[interface_node])
+            for component_node in target_component_nodes
+            for interface_node in interface_local_indices)
+    diagnostic = (
+        reason=isempty(goals) ? :no_refined_goals : :ready,
+        connector_limit_cm=connector_limit_cm,
+        refinement_radius_cm=refinement_radius_cm,
+        fine_nodes=fine_node_count,
+        total_nodes=length(local_points),
+        coarse_portals=length(vertex_portal_graph_indices),
+        coarse_vertex_portals=length(vertex_portal_graph_indices),
+        crossing_graph_edges=crossing_edge_count,
+        edge_transition_portals=length(edge_transitions),
+        interface_graph_goals=length(interface_graph_indices),
+        interface_scan_seconds=interface_scan_nanoseconds / 1.0e9,
+        terminal_escape_stencil_neighbors=26,
+        terminal_escape_level_count=length(escape_spacings_cm),
+        terminal_escape_finest_spacing_cm=first(escape_spacings_cm),
+        terminal_escape_coarsest_spacing_cm=last(escape_spacings_cm),
+        terminal_escape_nodes=escape_node_count,
+        terminal_escape_candidate_edges=escape_edge_count,
+        escape_interface_candidate_edges=escape_interface_edge_count,
+        candidate_edges=length(edge_pairs),
+        target_candidate_edges=target_candidate_edge_count,
+        domain_and_outlet_edges=length(admissible_pairs),
+        clear_edges=clear_edge_count,
+        target_clear_edges=target_clear_edge_count,
+        target_component_nodes=length(target_component_nodes),
+        target_component_fine_nodes=target_component_fine_nodes,
+        target_component_interface_nodes=target_component_interface_nodes,
+        interface_clear_degree=interface_clear_degree,
+        closest_interface_gap_cm=closest_interface_gap_cm,
+        refined_goals=length(goals),
+        gpu_screen_pairs=cache.gpu_screen_pairs - gpu_pairs_before,
+    )
+    result = (
+        indices=[goal[2] for goal in goals],
+        connector_costs_cm=[goal[1] for goal in goals],
+        connector_paths=connector_paths,
+        refinement=true,
+        refinement_diagnostic=diagnostic,
+    )
+    println("[planned-terminal-refinement] target=$(target_cm) " *
+            "nodes=$(diagnostic.total_nodes) " *
+            "candidate_edges=$(diagnostic.candidate_edges) " *
+            "clear_edges=$(diagnostic.clear_edges) " *
+            "portals=$(diagnostic.coarse_portals) " *
+            "crossing_edges=$(diagnostic.crossing_graph_edges) " *
+            "transition_portals=$(diagnostic.edge_transition_portals) " *
+            "goals=$(diagnostic.refined_goals) " *
+            "gpu_pairs=$(diagnostic.gpu_screen_pairs)")
+    flush(stdout)
+    refinement_cache === nothing || (refinement_cache[] = result)
+    return result
 end
 
 function _planned_shortest_path_multi_goal_compact!(
@@ -1041,6 +1655,7 @@ function _route_planned_terminal_from_graph_node(
         external_collision_obstacles=(),
         additional_edge_clearance=(edge_start, edge_stop) -> true,
         routing_cache::Union{Nothing, GrowthRoutingCache}=nothing,
+        refinement_cache::Union{Nothing, Base.RefValue{Any}}=nothing,
         diagnostic_ref=nothing)
     reject(reason) = begin
         diagnostic_ref === nothing || (diagnostic_ref[] = reason)
@@ -1064,44 +1679,68 @@ function _route_planned_terminal_from_graph_node(
     path_points = if direct
         SVector{3, Float64}[target_cm]
     else
-        goals = _planned_terminal_graph_goals(
+        coarse_goals = _planned_terminal_graph_goals(
             tree, segment_index, collision_state,
             graph, sgrid, domain, target_cm,
             candidate_radius_cm, max_terminal_snap_cm;
             external_collision_obstacles=external_collision_obstacles,
             additional_edge_clearance=additional_edge_clearance)
-        graph_route_diagnostic = Ref{Any}(nothing)
+        coarse_route_diagnostic = Ref{Any}(nothing)
         path_ids = _planned_shortest_path_multi_goal_compact!(
             route_workspace, graph, source_graph_index,
-            goals.indices, goals.connector_costs_cm, target_cm,
+            coarse_goals.indices, coarse_goals.connector_costs_cm, target_cm,
             tree, segment_index, collision_state,
             candidate_radius_cm;
             external_collision_obstacles=external_collision_obstacles,
-            diagnostic_ref=graph_route_diagnostic,
+            diagnostic_ref=coarse_route_diagnostic,
             additional_edge_clearance=additional_edge_clearance,
             routing_cache=routing_cache)
+        goals = coarse_goals
+        refined_route_diagnostic = Ref{Any}(nothing)
+        if isempty(path_ids)
+            goals = _planned_refined_terminal_graph_goals(
+                tree, segment_index, collision_state,
+                graph, sgrid, domain, target_cm,
+                candidate_radius_cm, max_terminal_snap_cm;
+                external_collision_obstacles=external_collision_obstacles,
+                additional_edge_clearance=additional_edge_clearance,
+                routing_cache=routing_cache,
+                refinement_cache=refinement_cache)
+            if !isempty(goals.indices)
+                path_ids = _planned_shortest_path_multi_goal_compact!(
+                    route_workspace, graph, source_graph_index,
+                    goals.indices, goals.connector_costs_cm, target_cm,
+                    tree, segment_index, collision_state,
+                    candidate_radius_cm;
+                    external_collision_obstacles=external_collision_obstacles,
+                    diagnostic_ref=refined_route_diagnostic,
+                    additional_edge_clearance=additional_edge_clearance,
+                    routing_cache=routing_cache)
+            end
+        end
         isempty(path_ids) && return reject((
             reason=:route_empty,
             source_graph_index=source_graph_index,
-            goal_count=length(goals.indices),
+            coarse_goal_count=length(coarse_goals.indices),
+            refined_goal_count=goals.refinement ? length(goals.indices) : 0,
             target_cm=target_cm,
             candidate_radius_cm=candidate_radius_cm,
-            graph_route_diagnostic=graph_route_diagnostic[],
+            coarse_route_diagnostic=coarse_route_diagnostic[],
+            refinement_diagnostic=goals.refinement_diagnostic,
+            refined_route_diagnostic=refined_route_diagnostic[],
         ))
-        raw = SVector{3, Float64}[graph.points[index] for index in path_ids]
-        prepared = _prepare_branch_path(raw, domain;
+        selected_portal = last(path_ids)
+        haskey(goals.connector_paths, selected_portal) || error(
+            "planned terminal route ended at an unregistered connector portal")
+        coarse_raw = SVector{3, Float64}[
+            graph.points[index] for index in path_ids]
+        prepared = _prepare_branch_path(coarse_raw, domain;
             max_nodes=max_path_nodes,
             smooth_passes=smooth_passes,
             spline_density=spline_density)
         prepared = _planned_domain_admissible_prefix_trim(
             domain, source_cm, prepared, max_segment_length_cm)
-        _snap_growth_path_terminal!(
-            prepared, source_cm, target_cm, domain,
-            max_terminal_snap_cm) === :rejected && return reject((
-                reason=:terminal_snap_rejected,
-                source_graph_index=source_graph_index,
-                target_cm=target_cm,
-            ))
+        append!(prepared, goals.connector_paths[selected_portal])
         prepared
     end
     path_points = _remove_degenerate_path_edges(source_cm, path_points)
@@ -1163,7 +1802,13 @@ function _route_planned_terminal_from_graph_node(
             target_cm=target_cm,
             candidate_radius_cm=candidate_radius_cm,
         ))
-    diagnostic_ref === nothing || (diagnostic_ref[] = (reason=:ready,))
+    diagnostic_ref === nothing || (diagnostic_ref[] = (
+        reason=:ready,
+        terminal_refinement=path_points !== nothing &&
+            !direct && goals.refinement,
+        refinement_diagnostic=direct ? nothing :
+            goals.refinement_diagnostic,
+    ))
     return path_points
 end
 
@@ -2472,7 +3117,9 @@ function grow_planned_hierarchy!(
         isfinite(checkpoint_interval) && checkpoint_interval > 0.0
     tree = only(values(trees))
     checkpoint_contract = (
-        algorithm_version=16,
+        algorithm_version=23,
+        terminal_local_refinement_policy=
+            :conforming_edge_stitched_graded_cartesian_escape_v7,
         terminal_diameter_cm=tree.terminal_diameter_cm,
         gamma=gamma,
         proximal_gamma=proximal_gamma,
@@ -2651,6 +3298,8 @@ function grow_planned_hierarchy!(
         prospective_rejections = Dict{Symbol, Int}()
         prospective_rejection_examples = Dict{Symbol, Any}()
         terminal_routing_caches = Dict{Int, GrowthRoutingCache}()
+        terminal_refinement_caches =
+            Dict{Int, Base.RefValue{Any}}()
         weights = exact_target ? nothing : _planned_bifurcation_weights(
             first_cluster::_PlannedPerfusionCluster,
             second_cluster::_PlannedPerfusionCluster,
@@ -2726,6 +3375,10 @@ function grow_planned_hierarchy!(
                                 routing_cache=get!(
                                     terminal_routing_caches, site) do
                                     GrowthRoutingCache()
+                                end,
+                                refinement_cache=get!(
+                                    terminal_refinement_caches, site) do
+                                    Ref{Any}(nothing)
                                 end,
                                 diagnostic_ref=terminal_diagnostic)
                         if terminal_path === nothing

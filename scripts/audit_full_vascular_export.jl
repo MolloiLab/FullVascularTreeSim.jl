@@ -167,8 +167,8 @@ manifest_path = joinpath(output_dir, "run_manifest.toml")
 segments_path = joinpath(output_dir, "full_vascular_segments.csv")
 beds_path = joinpath(output_dir, "perfusion_beds.csv")
 viewer_path = joinpath(output_dir, "index.html")
-all(isfile, (manifest_path, segments_path, beds_path, viewer_path)) || error(
-    "export is missing a manifest, combined segments, beds, or viewer")
+all(isfile, (manifest_path, segments_path, beds_path)) || error(
+    "export is missing a manifest, combined segments, or beds")
 
 manifest = TOML.parsefile(manifest_path)
 terminal_diameter_cm = Float64(manifest["terminal_diameter_cm"])
@@ -181,6 +181,9 @@ end
 config = TOML.parsefile(config_path)
 target_p95_distance_cm = Float64(config["growth"]["target_p95_distance_cm"])
 target_max_distance_cm = Float64(config["growth"]["target_max_distance_cm"])
+viewer_required = Bool(get(config["full_vascular"], "write_viewer", false))
+viewer_required && !isfile(viewer_path) && error(
+    "configuration requires a viewer, but index.html is absent")
 
 segment_table = parse_unquoted_csv(segments_path)
 required_segment_columns = [
@@ -270,22 +273,32 @@ for (name, item) in reconstructed
         "network $(name) predicted terminal count does not equal its assigned bed count")
 end
 
-viewer_source = read(viewer_path, String)
 viewer_p95_mm = Dict{String, Float64}()
-for matched in eachmatch(
-        r"\"name\":\"([^\"]+): ([0-9]+) segments, p95=([0-9.]+) mm\"",
-        viewer_source)
-    name = matched.captures[1]
-    haskey(expected_counts, name) || continue
-    parse(Int, matched.captures[2]) == expected_counts[name] || error(
-        "viewer segment count does not match the combined CSV for $(name)")
-    viewer_p95_mm[name] = parse(Float64, matched.captures[3])
+if isfile(viewer_path)
+    viewer_source = read(viewer_path, String)
+    for matched in eachmatch(
+            r"\"name\":\"([^\"]+): ([0-9]+) segments, p95=([0-9.]+) mm\"",
+            viewer_source)
+        name = matched.captures[1]
+        haskey(expected_counts, name) || continue
+        parse(Int, matched.captures[2]) == expected_counts[name] || error(
+            "viewer segment count does not match the combined CSV for $(name)")
+        viewer_p95_mm[name] = parse(Float64, matched.captures[3])
+    end
+    keys(viewer_p95_mm) == keys(expected_counts) || error(
+        "viewer does not report every constructed network")
+    all(value -> value <= 10 * target_p95_distance_cm + 0.005,
+        values(viewer_p95_mm)) || error(
+        "viewer reports a rounded p95 beyond the configured acceptance gate")
 end
-keys(viewer_p95_mm) == keys(expected_counts) || error(
-    "viewer does not report every constructed network")
-all(value -> value <= 10 * target_p95_distance_cm + 0.005,
-    values(viewer_p95_mm)) || error(
-    "viewer reports a rounded p95 beyond the configured acceptance gate")
+manifest_p95_mm = Dict(
+    String(name) => 10.0 * Float64(metrics["coverage_p95_cm"])
+    for (name, metrics) in manifest["network_metrics"])
+keys(manifest_p95_mm) == keys(expected_counts) || error(
+    "manifest p95 metrics do not cover every constructed network")
+all(value -> value <= 10 * target_p95_distance_cm,
+    values(manifest_p95_mm)) || error(
+    "manifest reports an exact p95 beyond the configured acceptance gate")
 
 clearance_report = Dict{String, Any}()
 network_names = sort!(collect(keys(reconstructed)))
@@ -309,8 +322,9 @@ end
 artifact_hashes = Dict(
     "full_vascular_segments.csv" => sha256_hex(segments_path),
     "perfusion_beds.csv" => sha256_hex(beds_path),
-    "index.html" => sha256_hex(viewer_path),
     "run_manifest.toml" => sha256_hex(manifest_path))
+isfile(viewer_path) &&
+    (artifact_hashes["index.html"] = sha256_hex(viewer_path))
 run_log_path = joinpath(output_dir, "run.log")
 isfile(run_log_path) && (artifact_hashes["run.log"] = sha256_hex(run_log_path))
 
@@ -325,13 +339,15 @@ report = Dict{String, Any}(
     "maximum_realized_endpoint_separation_cm" => maximum(separations_cm),
     "target_p95_distance_cm" => target_p95_distance_cm,
     "target_max_distance_cm" => target_max_distance_cm,
+    "manifest_exact_p95_mm" => manifest_p95_mm,
+    "viewer_present" => isfile(viewer_path),
     "viewer_rounded_p95_mm" => viewer_p95_mm,
     "segment_counts" => expected_counts,
     "predicted_terminal_counts" => Dict(name =>
         length(item.predicted_terminals) for (name, item) in reconstructed),
     "cross_network_clearance" => clearance_report,
     "sha256" => artifact_hashes,
-    "coverage_note" => "The viewer p95 values are rounded displays. Exact p95 and maximum gates are constructor acceptance checks; this export audit does not regenerate the XCAT tissue quadrature.",
+    "coverage_note" => "Manifest p95 values are exact constructor results; viewer p95 values, when present, are rounded displays. This export audit checks the declared gate but does not regenerate the XCAT tissue quadrature.",
     "fixed_geometry_note" => "Fixed-XCAT preservation is enforced in-memory before export and is not independently re-derived from the NRB by this CSV audit.")
 report_path = joinpath(output_dir, "validation_report.toml")
 open(report_path, "w") do io

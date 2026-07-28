@@ -103,9 +103,92 @@ gpu_stats.coverage_goal_reached || error(
 gpu_stats.gpu_collision_pairs > 0 || error(
     "GPU hierarchy did not exercise route-edge capsule screening")
 
+# Exercise the terminal-local stride-1 fallback itself. The direct coarse
+# portal-to-target chord intersects this arterial capsule, while a bounded
+# in-domain voxel route exists around it.
+refinement_tree = GrowthTree(
+    "TerminalRefinementVein",
+    SVector{3, Float64}[
+        SVector(0.05, 0.05, 0.15),
+        SVector(0.15, 0.05, 0.15),
+    ],
+    [0, 1], [0, 1], [Int[2], Int[]],
+    [1], [2], [0.02], ["fixed_vein"], Bool[true], [0, 0],
+    0.02, 1, 0.02)
+blocking_tree = GrowthTree(
+    "TerminalBlockingArtery",
+    SVector{3, Float64}[
+        SVector(0.65, 0.45, 0.15),
+        SVector(0.65, 0.65, 0.15),
+    ],
+    [0, 1], [0, 1], [Int[2], Int[]],
+    [1], [2], [0.06], ["fixed_artery"], Bool[true], [0, 0],
+    0.06, 1, 0.06)
+blocking_radii_cm = 0.5 .* blocking_tree.segment_diameter_cm
+blocking_obstacle = (
+    name=blocking_tree.name,
+    tree=blocking_tree,
+    segment_index=build_segment_index(blocking_tree),
+    radii_cm=blocking_radii_cm,
+    maximum_radius_cm=maximum(blocking_radii_cm),
+)
+portal = SVector(0.55, 0.55, 0.15)
+target = SVector(0.75, 0.55, 0.15)
+terminal_graph = VascularTreeSim.DomainGraph(
+    SVector{3, Float64}[portal], [Int[]], [Float64[]])
+terminal_sgrid = VascularTreeSim._build_graph_spatial_grid(terminal_graph)
+refinement_index = build_segment_index(refinement_tree)
+
+cpu_collision_state = VascularTreeSim.GrowthCollisionState(
+    refinement_tree; use_gpu=false, segment_index=refinement_index)
+cpu_refinement = VascularTreeSim._planned_refined_terminal_graph_goals(
+    refinement_tree, refinement_index, cpu_collision_state,
+    terminal_graph, terminal_sgrid, domain, target, 0.01, 0.25;
+    external_collision_obstacles=(blocking_obstacle,),
+    routing_cache=VascularTreeSim.GrowthRoutingCache())
+
+gpu_collision_state = VascularTreeSim.GrowthCollisionState(
+    refinement_tree; use_gpu=true, segment_index=refinement_index,
+    gpu_device_count=4, gpu_min_pairs=1, gpu_source_mode=:always)
+gpu_obstacles = VascularTreeSim._planned_attach_external_gpu_screens(
+    (blocking_obstacle,), 4)
+gpu_refinement = Ref{Any}(nothing)
+try
+    # Four identical calls advance the replicated same-tree and external pools
+    # through every visible device. Every replica must return the same exact
+    # connector as the CPU reference; construction still chooses one result.
+    for replica_trial in 1:4
+        trial = VascularTreeSim._planned_refined_terminal_graph_goals(
+            refinement_tree, refinement_index, gpu_collision_state,
+            terminal_graph, terminal_sgrid, domain, target, 0.01, 0.25;
+            external_collision_obstacles=gpu_obstacles,
+            routing_cache=VascularTreeSim.GrowthRoutingCache())
+        trial.indices == cpu_refinement.indices || error(
+            "CPU/GPU terminal-refinement portals differ on replica trial " *
+            string(replica_trial))
+        trial.connector_costs_cm == cpu_refinement.connector_costs_cm || error(
+            "CPU/GPU terminal-refinement costs differ on replica trial " *
+            string(replica_trial))
+        trial.connector_paths == cpu_refinement.connector_paths || error(
+            "CPU/GPU terminal-refinement paths differ on replica trial " *
+            string(replica_trial))
+        trial.refinement_diagnostic.gpu_screen_pairs > 0 || error(
+            "terminal refinement did not exercise GPU capsule screening on " *
+            "replica trial " * string(replica_trial))
+        gpu_refinement[] = trial
+    end
+finally
+    VascularTreeSim._planned_free_external_gpu_screens!(gpu_obstacles)
+    VascularTreeSim._gpu_free_growth_collision_state!(
+        gpu_collision_state.gpu_state)
+end
+gpu_refinement[] === nothing && error("GPU terminal refinement did not run")
+
 println("MULTIGPU_HIERARCHY_PASS segments=$(length(gpu_tree.segment_start)) " *
         "terminals=$(gpu_stats.predicted_terminal_count) " *
         "batches=$(gpu_stats.planned_construction_batches) " *
         "gpu_pairs=$(gpu_stats.gpu_collision_pairs) " *
+        "terminal_refinement_pairs=" *
+        "$(gpu_refinement[].refinement_diagnostic.gpu_screen_pairs) " *
         "prepare_seconds=$(gpu_stats.growth_prepare_seconds) " *
         "commit_seconds=$(gpu_stats.growth_commit_seconds)")

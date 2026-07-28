@@ -151,6 +151,101 @@ It is appropriate while every GPU can hold current and external segment
 mirrors. A future out-of-core design must preserve the complete-obstacle
 negative certificate; silently omitting a shard would be invalid.
 
+### Bounded multiscale terminal refinement
+
+The global route graph has a 1.6 mm block stride in the current heart
+configuration, whereas the myocardial domain is resolved on 0.4 mm voxels and
+the prescribed terminal diameter is 8 µm. The global graph is retained for
+tractable whole-heart routing. If and only if all direct coarse connectors
+fail, construction creates a finite local multiscale graph; it does not move,
+repair, or append geometry after acceptance.
+
+Let the prescribed endpoint be `t`, the configured terminal connector limit
+be `R`, the voxel cell at index `i` be the closed axis-aligned box `V_i`, and
+the base voxel spacing be `h`. The local voxel set is exactly
+
+\[
+L(t,R)=\{i: V_i\cap B(t,R)\ne\varnothing\}.
+\]
+
+The implementation evaluates this sphere/box intersection by clamping `t` to
+`V_i` and comparing the squared distance with `R^2`. Consequently it does not
+silently change `R`. A retained voxel center may lie outside `B(t,R)` by at
+most `||h||_2/2`; that is the explicit lattice discretization envelope. Global
+vertex portals themselves must still satisfy `||p-t||_2 <= R`; crossing-edge
+goals connect through their exact boundary transition.
+
+Within `L`, the graph uses deterministic 26-neighbor edges. A diagonal is
+allowed only when the intervening face-neighbor voxels required by that
+diagonal are myocardial voxels, followed by the ordinary exact voxel-DDA
+segment audit.
+
+A vertex-only interface is not conforming: a coarse graph edge can intersect
+`B(t,R)` while both endpoints lie outside it. Every such graph edge therefore
+contributes the exact line/sphere transition for each outside endpoint. The
+outside endpoint remains the global A* goal; its partial coarse edge and every
+local continuation are screened exactly.
+
+Terminal and exchange scales can also be much smaller than the stride-1 voxel
+lattice. Let the candidate terminal radius be `r`. A target-centered Cartesian
+escape hierarchy starts at `s_0 = 2r`, doubles its spacing by level, uses a
+deterministic 26-neighbor `[-4,4]^3` stencil at each level, and is clipped to
+`B(t,R)`. Adjacent levels share integer-keyed nodes exactly. Nearby
+interface/escape and escape/voxel chords are proposed only within the fixed
+local link bound `2 max(h)`. Omitting interface/escape chords is invalid: two
+legal vertices can be micrometres apart while their shared 400 µm voxel center
+lies across an arterial capsule.
+
+Dijkstra minimizes
+
+\[
+J(\pi)=\sum_{(u,v)\in\pi}\|x_u-x_v\|_2
+\]
+
+over this finite graph. Ties use stable node order. The selected connector
+ends at the unmodified prescribed endpoint and is then subjected to the same
+exact serial domain, same-vein finite-radius capsule, external artery/vein
+capsule, outlet-access, and self-clearance predicates as every other proposed
+branch. Thus refinement improves local search completeness but cannot turn an
+infeasible vessel into an accepted one by weakening a physical constraint.
+
+All local candidate edges are accumulated into contiguous batches. The
+same-tree and external artery/vein broad phases use the replicated CUDA pools;
+concurrent venous proposals dispatch in deterministic round-robin order over
+all four permitted devices. A GPU positive is rechecked by the exact CPU
+predicate, a conservative negative can certify only the broad phase, and the
+chosen path is revalidated on the CPU during serial precommit. The local result
+is cached only across branchpoint alternatives for the same prescribed site
+and immutable speculative snapshot.
+
+The voxel graph is bounded by `O(prod(2R ./ h + 3))` nodes. The escape hierarchy
+has at most `1 + ceil(log2(R/(2r)))` levels and at most 729 nodes per level
+before clipping. The coarse interface is a finite subset of the fixed global
+graph. The fallback is materialized only after coarse failure, avoiding both a
+whole-heart terminal-scale graph and an unbounded snap-radius retry.
+Checkpoint algorithm version 23 records
+`conforming_edge_stitched_graded_cartesian_escape_v7`; checkpoints created by
+earlier policies fail closed instead of resuming under changed search
+semantics.
+
+On 2026-07-27, the initial strict validator compared CPU refinement with four
+consecutive GPU-pool calls. The accepted 512-bed heart run completed all
+venous terminals and recorded 1,685,234 venous GPU capsule pairs.
+
+The denser 2,048-bed experiment then falsified three discretization assumptions:
+vertex-only coarse/fine portals, voxel-center connectivity at terminal scale,
+and a 1.5 mm connector bound for a 1.6 mm route graph. A read-only checkpoint
+radius ladder held all physical predicates fixed: the last trapped venous
+target had zero reachable coarse goals at 1.5 mm and 41 at 1.6 mm. The accepted
+configuration uses exactly one global graph stride, 1.6 mm. The final strict
+four-GPU validator screened 37,811 terminal-refinement pairs per replica trial
+and returned CPU-identical portals, costs, and paths. The accepted 2,048-bed
+run completed 2,048 venous terminals, screened 196,218,454 venous collision
+pairs, and passed the independent export audit with zero predicted
+cross-network overlaps. See
+`full-vascular-benchmark-2048-2026-07-27.md` for the complete falsification and
+evidence chain.
+
 ## Route and failure caches
 
 One preparation reuses a blocked-edge cache across equivalent branchpoint

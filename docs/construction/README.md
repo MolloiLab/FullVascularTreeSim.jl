@@ -21,6 +21,12 @@ flow orientation and share unresolved exchange beds.
 - [multigpu-validation-2026-07-24.md](multigpu-validation-2026-07-24.md):
   bounded four-GPU and CPU-equality evidence, local test counts, shared-compute
   controls, and the explicit boundary before production timing claims.
+- [full-vascular-benchmark-512-2026-07-27.md](full-vascular-benchmark-512-2026-07-27.md):
+  accepted 512-bed coupled result, concurrent construction timing, bounded
+  terminal refinement, independent export audit, and production-scaling bounds.
+- [full-vascular-benchmark-2048-2026-07-27.md](full-vascular-benchmark-2048-2026-07-27.md):
+  accepted 2,048-bed, 8 µm result; falsified terminal-refinement assumptions;
+  bounded multiscale correction; four-GPU timing; and independent export audit.
 - [full-vascular-visual-smoke-2026-07-22.md](full-vascular-visual-smoke-2026-07-22.md):
   accepted 32-bed artery–vein visual run, export audit, hashes, limitations,
   and the prospective correctness fixes exercised by the run.

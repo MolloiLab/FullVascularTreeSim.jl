@@ -281,6 +281,225 @@ end
         nonconvex, nonconvex_start, constrained_route, 0.05).valid
 end
 
+@testset "Blocked coarse terminal connectors receive bounded local refinement" begin
+    domain = _full_vascular_unit_domain()
+    portal = SVector(0.55, 0.55, 0.55)
+    target = SVector(0.75, 0.55, 0.55)
+    graph = VascularTreeSim.DomainGraph(
+        SVector{3, Float64}[portal], [Int[]], [Float64[]])
+    sgrid = VascularTreeSim._build_graph_spatial_grid(graph)
+
+    vein_tree = _vascular_unit_tree(
+        "RefinedVein", SVector(0.05, 0.05, 0.05),
+        SVector(0.15, 0.05, 0.05);
+        terminal_diameter_cm=0.02)
+    vein_index = build_segment_index(vein_tree)
+    collision_state = VascularTreeSim.GrowthCollisionState(
+        vein_tree; use_gpu=false, segment_index=vein_index)
+
+    obstacle_tree = _vascular_unit_tree(
+        "BlockingArtery", SVector(0.65, 0.45, 0.55),
+        SVector(0.65, 0.65, 0.55);
+        terminal_diameter_cm=0.06)
+    obstacle = growth_collision_obstacle(VascularNetwork(
+        "BlockingArtery", :arterial, :away_from_root, "aorta",
+        obstacle_tree))
+    cache = VascularTreeSim.GrowthRoutingCache()
+
+    coarse = VascularTreeSim._planned_terminal_graph_goals(
+        vein_tree, vein_index, collision_state, graph, sgrid, domain,
+        target, 0.01, 0.25;
+        external_collision_obstacles=(obstacle,))
+    @test isempty(coarse.indices)
+
+    refined = VascularTreeSim._planned_refined_terminal_graph_goals(
+        vein_tree, vein_index, collision_state, graph, sgrid, domain,
+        target, 0.01, 0.25;
+        external_collision_obstacles=(obstacle,),
+        routing_cache=cache)
+    @test refined.refinement
+    @test refined.indices == [1]
+    @test only(refined.connector_costs_cm) > norm(target - portal)
+    connector = only(values(refined.connector_paths))
+    @test last(connector) == target
+    previous = portal
+    for point in connector
+        @test VascularTreeSim._segment_stays_in_domain(
+            domain, previous, point)
+        @test isempty(VascularTreeSim._growth_path_external_tree_collisions(
+            previous, SVector{3, Float64}[point], 0.01, (obstacle,)))
+        previous = point
+    end
+    @test refined.refinement_diagnostic.refined_goals == 1
+    @test refined.refinement_diagnostic.gpu_screen_pairs == 0
+end
+
+@testset "Terminal refinement stitches coarse edges crossing its closed ball" begin
+    domain = _full_vascular_unit_domain()
+    target = SVector(0.55, 0.55, 0.55)
+    first_portal = SVector(0.25, 0.55, 0.55)
+    second_portal = SVector(0.85, 0.55, 0.55)
+    graph = VascularTreeSim.DomainGraph(
+        SVector{3, Float64}[first_portal, second_portal],
+        [Int[2], Int[1]], [Float64[0.6], Float64[0.6]])
+    sgrid = VascularTreeSim._build_graph_spatial_grid(graph)
+
+    vein_tree = _vascular_unit_tree(
+        "EdgeStitchedVein", SVector(0.05, 0.05, 0.05),
+        SVector(0.15, 0.05, 0.05);
+        terminal_diameter_cm=0.02)
+    vein_index = build_segment_index(vein_tree)
+    collision_state = VascularTreeSim.GrowthCollisionState(
+        vein_tree; use_gpu=false, segment_index=vein_index)
+
+    coarse = VascularTreeSim._planned_terminal_graph_goals(
+        vein_tree, vein_index, collision_state, graph, sgrid, domain,
+        target, 0.01, 0.2)
+    @test isempty(coarse.indices)
+
+    transitions, crossing_edges =
+        VascularTreeSim._planned_terminal_edge_transitions(
+            graph, target, 0.2)
+    @test crossing_edges == 1
+    @test length(transitions) == 2
+    @test sort([transition.graph_index for transition in transitions]) == [1, 2]
+    @test all(isapprox(norm(transition.point - target), 0.2;
+                       atol=1.0e-12) for transition in transitions)
+
+    refined = VascularTreeSim._planned_refined_terminal_graph_goals(
+        vein_tree, vein_index, collision_state, graph, sgrid, domain,
+        target, 0.01, 0.2;
+        routing_cache=VascularTreeSim.GrowthRoutingCache())
+    @test sort(refined.indices) == [1, 2]
+    @test refined.refinement_diagnostic.coarse_vertex_portals == 0
+    @test refined.refinement_diagnostic.crossing_graph_edges == 1
+    @test refined.refinement_diagnostic.edge_transition_portals == 2
+    @test refined.refinement_diagnostic.interface_graph_goals == 2
+    for graph_index in refined.indices
+        connector = refined.connector_paths[graph_index]
+        @test isapprox(norm(first(connector) - target), 0.2;
+                       atol=1.0e-12)
+        @test last(connector) == target
+        previous = graph.points[graph_index]
+        for point in connector
+            @test VascularTreeSim._segment_stays_in_domain(
+                domain, previous, point)
+            previous = point
+        end
+    end
+end
+
+@testset "Terminal refinement resolves subvoxel paired-vessel escape" begin
+    domain = _full_vascular_unit_domain()
+    domain.mask .= false
+    domain.mask[6, 6, 6] = true
+    target = SVector(0.501, 0.55, 0.55)
+    portal = SVector(0.55, 0.55, 0.55)
+    graph = VascularTreeSim.DomainGraph(
+        SVector{3, Float64}[portal], [Int[]], [Float64[]])
+    sgrid = VascularTreeSim._build_graph_spatial_grid(graph)
+
+    vein_tree = _vascular_unit_tree(
+        "SubvoxelVein", SVector(0.05, 0.05, 0.05),
+        SVector(0.15, 0.05, 0.05);
+        terminal_diameter_cm=0.008)
+    vein_index = build_segment_index(vein_tree)
+    collision_state = VascularTreeSim.GrowthCollisionState(
+        vein_tree; use_gpu=false, segment_index=vein_index)
+    obstacle_tree = GrowthTree(
+        "PairedTerminalArtery",
+        SVector{3, Float64}[
+            SVector(0.513, 0.55, 0.53),
+            SVector(0.513, 0.55, 0.57),
+        ],
+        [0, 1], [0, 1], [Int[2], Int[]],
+        [1], [2], [0.008], ["paired_artery"], Bool[true], [0, 0],
+        0.008, 1, 0.008)
+    obstacle = growth_collision_obstacle(VascularNetwork(
+        "PairedTerminalArtery", :arterial, :away_from_root, "aorta",
+        obstacle_tree))
+
+    @test isempty(VascularTreeSim._growth_point_external_tree_collisions(
+        target, 0.004, (obstacle,)))
+    coarse = VascularTreeSim._planned_terminal_graph_goals(
+        vein_tree, vein_index, collision_state, graph, sgrid, domain,
+        target, 0.004, 0.1;
+        external_collision_obstacles=(obstacle,))
+    @test isempty(coarse.indices)
+
+    refined = VascularTreeSim._planned_refined_terminal_graph_goals(
+        vein_tree, vein_index, collision_state, graph, sgrid, domain,
+        target, 0.004, 0.1;
+        external_collision_obstacles=(obstacle,),
+        routing_cache=VascularTreeSim.GrowthRoutingCache())
+    @test refined.indices == [1]
+    @test refined.refinement_diagnostic.terminal_escape_finest_spacing_cm ==
+        0.008
+    @test refined.refinement_diagnostic.terminal_escape_level_count > 1
+    @test refined.refinement_diagnostic.terminal_escape_stencil_neighbors == 26
+    @test refined.refinement_diagnostic.terminal_escape_nodes > 0
+    @test refined.refinement_diagnostic.target_clear_edges > 0
+    @test refined.refinement_diagnostic.target_component_nodes > 2
+    connector = refined.connector_paths[1]
+    @test length(connector) > 1
+    @test last(connector) == target
+    previous = portal
+    for point in connector
+        @test isempty(VascularTreeSim._growth_path_external_tree_collisions(
+            previous, SVector{3, Float64}[point], 0.004, (obstacle,)))
+        previous = point
+    end
+end
+
+@testset "Terminal refinement directly couples off-center interfaces" begin
+    domain = _full_vascular_unit_domain()
+    domain.mask .= false
+    domain.mask[6, 6, 6] = true
+    target = SVector(0.501, 0.55, 0.55)
+    portal = SVector(0.505, 0.55, 0.55)
+    graph = VascularTreeSim.DomainGraph(
+        SVector{3, Float64}[portal], [Int[]], [Float64[]])
+    sgrid = VascularTreeSim._build_graph_spatial_grid(graph)
+
+    vein_tree = _vascular_unit_tree(
+        "OffCenterInterfaceVein", SVector(0.05, 0.05, 0.05),
+        SVector(0.15, 0.05, 0.05);
+        terminal_diameter_cm=0.008)
+    vein_index = build_segment_index(vein_tree)
+    collision_state = VascularTreeSim.GrowthCollisionState(
+        vein_tree; use_gpu=false, segment_index=vein_index)
+    obstacle_tree = GrowthTree(
+        "SubvoxelInterfaceBarrier",
+        SVector{3, Float64}[
+            SVector(0.53, 0.55, 0.45),
+            SVector(0.53, 0.55, 0.65),
+        ],
+        [0, 1], [0, 1], [Int[2], Int[]],
+        [1], [2], [0.03], ["barrier"], Bool[true], [0, 0],
+        0.03, 1, 0.03)
+    obstacle = growth_collision_obstacle(VascularNetwork(
+        "SubvoxelInterfaceBarrier", :arterial, :away_from_root, "aorta",
+        obstacle_tree))
+
+    refined = VascularTreeSim._planned_refined_terminal_graph_goals(
+        vein_tree, vein_index, collision_state, graph, sgrid, domain,
+        target, 0.004, 0.1;
+        external_collision_obstacles=(obstacle,),
+        routing_cache=VascularTreeSim.GrowthRoutingCache())
+    @test refined.indices == [1]
+    @test refined.refinement_diagnostic.escape_interface_candidate_edges > 0
+    @test refined.refinement_diagnostic.target_component_interface_nodes == 1
+    connector = refined.connector_paths[1]
+    @test connector == SVector{3, Float64}[target]
+    @test last(connector) == target
+    previous = portal
+    for point in connector
+        @test isempty(VascularTreeSim._growth_path_external_tree_collisions(
+            previous, SVector{3, Float64}[point], 0.004, (obstacle,)))
+        previous = point
+    end
+end
+
 @testset "Cross-network outlets are reserved before their tree is built" begin
     reserved_points = reshape([0.5, 0.5, 0.5], 1, 3)
     reserved_radii = [0.01]

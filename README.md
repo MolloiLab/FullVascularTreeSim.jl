@@ -517,6 +517,7 @@ tests remain future work because that solver is not yet implemented.
 | `docs/` | Equations, assumptions, model contracts, audits, and run reports |
 | `test/` | Unit and regression tests |
 | `scripts/` | Audit, voxelization, launch, and analysis helpers |
+| `dashboards/` | Self-contained interactive views generated from accepted exports |
 | `output/` | Generated local artifacts; do not treat as source |
 
 ## Scientific precedents
