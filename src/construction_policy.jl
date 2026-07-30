@@ -61,6 +61,441 @@ work with units of length.
         2.0 * segment_to_terminal^2
 end
 
+"""
+Return the global minimizer of the convex three-terminal weighted-length
+problem
+
+    min_x sum(i=1:3) w_i ||x - p_i||.
+
+This is the local geometric problem induced by a fixed Murray topology: each
+`w_i` is the normalized transport-plus-maintenance work density of one
+incident segment.  Endpoint/subgradient cases are handled explicitly; the
+regular case is solved in the affine plane of the three incident points by a
+safeguarded Newton/Weiszfeld iteration.  The helper is deliberately independent
+of hierarchy data structures so the CPU constructor and the CUDA batch
+constructor share one scientific definition.
+"""
+function _weighted_geometric_median3(
+        positions::NTuple{3, SVector{3, Float64}},
+        weights::NTuple{3, Float64};
+        maximum_iterations::Int=32)
+    maximum_iterations >= 1 || error(
+        "weighted geometric-median iteration count must be positive")
+    all(point -> all(isfinite, point), positions) || error(
+        "weighted geometric-median positions must be finite")
+    all(weight -> isfinite(weight) && weight > 0.0, weights) || error(
+        "weighted geometric-median weights must be finite and positive")
+    geometric_scale_cm = maximum(norm(positions[i] - positions[j])
+        for i in 1:3 for j in (i + 1):3; init=0.0)
+    tolerance_cm = max(1.0e-12, 64eps(Float64) *
+        max(geometric_scale_cm, 1.0))
+
+    # Convex subgradient test for a minimizer at an incident endpoint:
+    # ||sum(j != i) w_j (p_j-p_i)/||p_j-p_i|||| <= w_i.  Coincident
+    # incident points contribute their combined subgradient ball.
+    for index in 1:3
+        residual = zero(SVector{3, Float64})
+        coincident_weight = weights[index]
+        for other in 1:3
+            other == index && continue
+            displacement = positions[other] - positions[index]
+            distance_cm = norm(displacement)
+            if distance_cm <= tolerance_cm
+                coincident_weight += weights[other]
+            else
+                residual += weights[other] * displacement / distance_cm
+            end
+        end
+        norm(residual) <= coincident_weight * (1.0 + 64eps(Float64)) &&
+            return positions[index]
+    end
+
+    # The three points define a two-dimensional convex problem. Solving in
+    # that plane removes the Hessian's null normal direction.
+    first_axis_vector = positions[2] - positions[1]
+    first_axis_length = norm(first_axis_vector)
+    first_axis_length > tolerance_cm || error(
+        "non-endpoint weighted geometric median has coincident defining points")
+    first_axis = first_axis_vector / first_axis_length
+    third_offset = positions[3] - positions[1]
+    orthogonal = third_offset - dot(third_offset, first_axis) * first_axis
+    orthogonal_length = norm(orthogonal)
+    if orthogonal_length <= tolerance_cm
+        objectives = ntuple(index -> sum(
+            weights[other] * norm(positions[index] - positions[other])
+            for other in 1:3), 3)
+        return positions[argmin(objectives)]
+    end
+    second_axis = orthogonal / orthogonal_length
+    planar = ntuple(index -> SVector(
+        dot(positions[index] - positions[1], first_axis),
+        dot(positions[index] - positions[1], second_axis)), 3)
+    weight_sum = sum(weights)
+    point = sum(weights[index] * planar[index] for index in 1:3) /
+        weight_sum
+    objective_at(candidate) = sum(
+        weights[index] * norm(candidate - planar[index]) for index in 1:3)
+    gradient_tolerance = 256eps(Float64) * weight_sum
+
+    for _ in 1:maximum_iterations
+        gradient = zero(SVector{2, Float64})
+        h11 = 0.0
+        h12 = 0.0
+        h22 = 0.0
+        denominator = 0.0
+        weiszfeld_numerator = zero(SVector{2, Float64})
+        for index in 1:3
+            displacement = point - planar[index]
+            distance_cm = norm(displacement)
+            distance_cm > tolerance_cm || error(
+                "safeguarded weighted geometric-median solve reached a " *
+                "nonoptimal endpoint")
+            inverse_distance = inv(distance_cm)
+            unit = displacement * inverse_distance
+            weight = weights[index]
+            gradient += weight * unit
+            curvature = weight * inverse_distance
+            h11 += curvature * (1.0 - unit[1] * unit[1])
+            h12 -= curvature * unit[1] * unit[2]
+            h22 += curvature * (1.0 - unit[2] * unit[2])
+            denominator += curvature
+            weiszfeld_numerator += curvature * planar[index]
+        end
+        norm(gradient) <= gradient_tolerance && break
+        determinant = h11 * h22 - h12 * h12
+        newton_step = if determinant >
+                256eps(Float64) * max(h11 * h22, 1.0)
+            SVector(
+                (-h22 * gradient[1] + h12 * gradient[2]) / determinant,
+                (h12 * gradient[1] - h11 * gradient[2]) / determinant)
+        else
+            weiszfeld_numerator / denominator - point
+        end
+        directional_derivative = dot(gradient, newton_step)
+        if !(directional_derivative < 0.0)
+            newton_step = weiszfeld_numerator / denominator - point
+            directional_derivative = dot(gradient, newton_step)
+        end
+        current_objective = objective_at(point)
+        step_scale = 1.0
+        accepted = false
+        next_point = point
+        for _ in 1:24
+            trial = point + step_scale * newton_step
+            away_from_singularities = all(
+                norm(trial - planar[index]) > tolerance_cm for index in 1:3)
+            if away_from_singularities && objective_at(trial) <=
+                    current_objective +
+                    1.0e-4 * step_scale * directional_derivative
+                next_point = trial
+                accepted = true
+                break
+            end
+            step_scale *= 0.5
+        end
+        accepted || (next_point = weiszfeld_numerator / denominator)
+        # A small position step is not by itself an optimality certificate.
+        # Near a weighted endpoint the objective can be ill-conditioned, so a
+        # 1e-12 cm step may still leave a measurable KKT residual. Continue
+        # until the subgradient test above passes, the iterate is unchanged in
+        # Float64, or the declared finite iteration bound is reached.
+        next_point == point && break
+        point = next_point
+    end
+    world_point = positions[1] +
+        point[1] * first_axis + point[2] * second_axis
+
+    # Reconstructing a very well-conditioned planar solution at organ-scale
+    # world coordinates can lose a few bits through the affine basis transform.
+    # Polish in the stored Float64 world coordinates so the value that will
+    # actually enter collision and flow calculations—not an unexported planar
+    # surrogate—satisfies the convex KKT condition.
+    world_objective_at(candidate) = sum(
+        weights[index] * norm(candidate - positions[index]) for index in 1:3)
+    for _ in 1:maximum_iterations
+        gradient = zero(SVector{3, Float64})
+        h11 = 0.0
+        h12 = 0.0
+        h22 = 0.0
+        numerator = zero(SVector{3, Float64})
+        denominator = 0.0
+        singular = false
+        for index in 1:3
+            displacement = world_point - positions[index]
+            distance_cm = norm(displacement)
+            if distance_cm <= tolerance_cm
+                singular = true
+                break
+            end
+            inverse_distance = inv(distance_cm)
+            unit = displacement * inverse_distance
+            weight = weights[index]
+            gradient += weight * unit
+            curvature = weight * inverse_distance
+            first_component = dot(unit, first_axis)
+            second_component = dot(unit, second_axis)
+            h11 += curvature * (1.0 - first_component^2)
+            h12 -= curvature * first_component * second_component
+            h22 += curvature * (1.0 - second_component^2)
+            numerator += curvature * positions[index]
+            denominator += curvature
+        end
+        singular && break
+        norm(gradient) <= gradient_tolerance && return world_point
+        planar_gradient = SVector(
+            dot(gradient, first_axis), dot(gradient, second_axis))
+        determinant = h11 * h22 - h12 * h12
+        planar_step = if determinant >
+                256eps(Float64) * max(h11 * h22, 1.0)
+            SVector(
+                (-h22 * planar_gradient[1] +
+                    h12 * planar_gradient[2]) / determinant,
+                (h12 * planar_gradient[1] -
+                    h11 * planar_gradient[2]) / determinant)
+        else
+            weiszfeld = numerator / denominator - world_point
+            SVector(dot(weiszfeld, first_axis),
+                    dot(weiszfeld, second_axis))
+        end
+        world_step = planar_step[1] * first_axis +
+            planar_step[2] * second_axis
+        directional_derivative = dot(gradient, world_step)
+        if !(directional_derivative < 0.0)
+            world_step = numerator / denominator - world_point
+            directional_derivative = dot(gradient, world_step)
+        end
+        current_objective = world_objective_at(world_point)
+        next_world_point = world_point
+        step_scale = 1.0
+        accepted = false
+        for _ in 1:24
+            trial = world_point + step_scale * world_step
+            away_from_singularities = all(
+                norm(trial - positions[index]) > tolerance_cm for index in 1:3)
+            if away_from_singularities && world_objective_at(trial) <=
+                    current_objective +
+                    1.0e-4 * step_scale * directional_derivative
+                next_world_point = trial
+                accepted = true
+                break
+            end
+            step_scale *= 0.5
+        end
+        accepted || (next_world_point = numerator / denominator)
+        next_world_point == world_point && break
+        world_point = next_world_point
+    end
+    # If the safeguarded Newton line search reaches a Float64 objective
+    # plateau before the gradient does, finish with a fixed-point iteration
+    # and retain the representable iterate having the smallest KKT residual.
+    # This is still the same Weiszfeld map and the same convex objective.
+    best_world_point = world_point
+    best_gradient_norm = Inf
+    for _ in 1:maximum_iterations
+        gradient = zero(SVector{3, Float64})
+        numerator = zero(SVector{3, Float64})
+        denominator = 0.0
+        singular = false
+        for index in 1:3
+            displacement = world_point - positions[index]
+            distance_cm = norm(displacement)
+            if distance_cm <= tolerance_cm
+                singular = true
+                break
+            end
+            coefficient = weights[index] / distance_cm
+            gradient += coefficient * displacement
+            numerator += coefficient * positions[index]
+            denominator += coefficient
+        end
+        singular && break
+        gradient_norm = norm(gradient)
+        if gradient_norm < best_gradient_norm
+            best_gradient_norm = gradient_norm
+            best_world_point = world_point
+        end
+        gradient_norm <= gradient_tolerance && return world_point
+        next_world_point = numerator / denominator
+        next_world_point == world_point && break
+        world_point = next_world_point
+    end
+    return best_world_point
+end
+
+"""
+High-precision authority for the rare three-point median that remains
+uncertified after the Float64 solve.
+
+All input values are exact promotions of the stored Float64 coordinates and
+weights. The convex problem is solved in its two-dimensional affine hull with
+256-bit safeguarded Newton arithmetic, then rounded once to the representation
+used by the tree. This is a numerical fallback, not a different objective.
+"""
+function _weighted_geometric_median3_high_precision(
+        positions::NTuple{3, SVector{3, Float64}},
+        weights::NTuple{3, Float64};
+        precision_bits::Int=256,
+        maximum_iterations::Int=256)
+    precision_bits >= 128 || error(
+        "high-precision geometric median requires at least 128 bits")
+    maximum_iterations >= 1 || error(
+        "high-precision geometric-median iteration count must be positive")
+    return setprecision(BigFloat, precision_bits) do
+        points = ntuple(index -> ntuple(axis ->
+            BigFloat(positions[index][axis]), 3), 3)
+        big_weights = ntuple(index -> BigFloat(weights[index]), 3)
+        norm3(x, y, z) = sqrt(x * x + y * y + z * z)
+        distance(first, second) = norm3(
+            first[1] - second[1], first[2] - second[2],
+            first[3] - second[3])
+        scale = max(distance(points[1], points[2]),
+            distance(points[1], points[3]),
+            distance(points[2], points[3]))
+        tolerance = sqrt(eps(BigFloat)) * max(scale, one(BigFloat))
+
+        # Exact high-precision endpoint/subgradient cases.
+        for index in 1:3
+            residual_x = zero(BigFloat)
+            residual_y = zero(BigFloat)
+            residual_z = zero(BigFloat)
+            coincident_weight = big_weights[index]
+            for other in 1:3
+                other == index && continue
+                dx = points[other][1] - points[index][1]
+                dy = points[other][2] - points[index][2]
+                dz = points[other][3] - points[index][3]
+                r = norm3(dx, dy, dz)
+                if r <= tolerance
+                    coincident_weight += big_weights[other]
+                else
+                    coefficient = big_weights[other] / r
+                    residual_x += coefficient * dx
+                    residual_y += coefficient * dy
+                    residual_z += coefficient * dz
+                end
+            end
+            norm3(residual_x, residual_y, residual_z) <=
+                    coincident_weight &&
+                return positions[index]
+        end
+
+        v1 = ntuple(axis -> points[2][axis] - points[1][axis], 3)
+        v1_length = norm3(v1...)
+        v1_length > tolerance || error(
+            "high-precision non-endpoint median has coincident points")
+        first_axis = ntuple(axis -> v1[axis] / v1_length, 3)
+        v2 = ntuple(axis -> points[3][axis] - points[1][axis], 3)
+        first_coordinate = sum(v2[axis] * first_axis[axis] for axis in 1:3)
+        orthogonal = ntuple(axis ->
+            v2[axis] - first_coordinate * first_axis[axis], 3)
+        orthogonal_length = norm3(orthogonal...)
+        if orthogonal_length <= tolerance
+            objectives = ntuple(index -> sum(
+                big_weights[other] * distance(points[index], points[other])
+                for other in 1:3), 3)
+            return positions[argmin(objectives)]
+        end
+        second_axis = ntuple(axis ->
+            orthogonal[axis] / orthogonal_length, 3)
+        planar_x = (zero(BigFloat), v1_length, first_coordinate)
+        planar_y = (zero(BigFloat), zero(BigFloat), orthogonal_length)
+        weight_sum = sum(big_weights)
+        x = sum(big_weights[index] * planar_x[index] for index in 1:3) /
+            weight_sum
+        y = sum(big_weights[index] * planar_y[index] for index in 1:3) /
+            weight_sum
+        objective(candidate_x, candidate_y) = sum(
+            big_weights[index] * hypot(
+                candidate_x - planar_x[index],
+                candidate_y - planar_y[index]) for index in 1:3)
+        gradient_tolerance = sqrt(eps(BigFloat)) * weight_sum
+
+        for _ in 1:maximum_iterations
+            gradient_x = zero(BigFloat)
+            gradient_y = zero(BigFloat)
+            h11 = zero(BigFloat)
+            h12 = zero(BigFloat)
+            h22 = zero(BigFloat)
+            numerator_x = zero(BigFloat)
+            numerator_y = zero(BigFloat)
+            denominator = zero(BigFloat)
+            singular = false
+            for index in 1:3
+                dx = x - planar_x[index]
+                dy = y - planar_y[index]
+                r = hypot(dx, dy)
+                if r <= tolerance
+                    singular = true
+                    break
+                end
+                inverse_r = inv(r)
+                ux = dx * inverse_r
+                uy = dy * inverse_r
+                weight = big_weights[index]
+                gradient_x += weight * ux
+                gradient_y += weight * uy
+                curvature = weight * inverse_r
+                h11 += curvature * (1 - ux * ux)
+                h12 -= curvature * ux * uy
+                h22 += curvature * (1 - uy * uy)
+                numerator_x += curvature * planar_x[index]
+                numerator_y += curvature * planar_y[index]
+                denominator += curvature
+            end
+            singular && break
+            hypot(gradient_x, gradient_y) <= gradient_tolerance && break
+            determinant = h11 * h22 - h12 * h12
+            step_x, step_y = if determinant >
+                    sqrt(eps(BigFloat)) * max(h11 * h22, one(BigFloat))
+                ((-h22 * gradient_x + h12 * gradient_y) / determinant,
+                 (h12 * gradient_x - h11 * gradient_y) / determinant)
+            else
+                (numerator_x / denominator - x,
+                 numerator_y / denominator - y)
+            end
+            directional_derivative = gradient_x * step_x +
+                gradient_y * step_y
+            if !(directional_derivative < 0)
+                step_x = numerator_x / denominator - x
+                step_y = numerator_y / denominator - y
+                directional_derivative = gradient_x * step_x +
+                    gradient_y * step_y
+            end
+            current_objective = objective(x, y)
+            next_x = x
+            next_y = y
+            accepted = false
+            step_scale = one(BigFloat)
+            for _ in 1:96
+                trial_x = x + step_scale * step_x
+                trial_y = y + step_scale * step_y
+                away = all(hypot(
+                    trial_x - planar_x[index],
+                    trial_y - planar_y[index]) > tolerance for index in 1:3)
+                if away && objective(trial_x, trial_y) <=
+                        current_objective + BigFloat("1e-4") *
+                        step_scale * directional_derivative
+                    next_x = trial_x
+                    next_y = trial_y
+                    accepted = true
+                    break
+                end
+                step_scale *= BigFloat(0.5)
+            end
+            if !accepted
+                next_x = numerator_x / denominator
+                next_y = numerator_y / denominator
+            end
+            next_x == x && next_y == y && break
+            x = next_x
+            y = next_y
+        end
+        world = ntuple(axis -> points[1][axis] +
+            x * first_axis[axis] + y * second_axis[axis], 3)
+        return SVector{3, Float64}(Float64.(world))
+    end
+end
+
 @inline function _minimum_work_density_delta(
         old_terminal_count::Int, added::Int,
         old_diameter_cm::Float64, new_diameter_cm::Float64,

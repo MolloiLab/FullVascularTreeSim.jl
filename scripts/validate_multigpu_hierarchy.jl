@@ -1,11 +1,14 @@
 using CUDA
 using LinearAlgebra
+using Random
 using StaticArrays
 using VascularTreeSim
 
 CUDA.functional() || error("CUDA is not functional")
-length(collect(CUDA.devices())) == 4 || error(
-    "validation requires exactly four visible CUDA devices")
+const GPU_DEVICE_COUNT = parse(Int, get(ENV, "VTS_GPU_DEVICE_COUNT", "1"))
+GPU_DEVICE_COUNT >= 1 || error("VTS_GPU_DEVICE_COUNT must be positive")
+length(collect(CUDA.devices())) == GPU_DEVICE_COUNT || error(
+    "validation requires exactly $(GPU_DEVICE_COUNT) visible CUDA devices")
 
 spacing = SVector(0.1, 0.1, 0.1)
 origin = SVector(0.0, 0.0, 0.0)
@@ -78,7 +81,7 @@ function construct(use_gpu::Bool)
         max_anchor_gap_cm=Inf,
         max_terminal_snap_cm=0.2,
         use_gpu=use_gpu,
-        gpu_device_count=use_gpu ? 4 : 1,
+        gpu_device_count=use_gpu ? GPU_DEVICE_COUNT : 1,
         speculative_batch_size=8,
         gpu_collision_min_pairs=1,
         external_collision_obstacles=(external_obstacle,))
@@ -102,6 +105,29 @@ gpu_stats.coverage_goal_reached || error(
     "GPU hierarchy failed its exact coverage gate")
 gpu_stats.gpu_collision_pairs > 0 || error(
     "GPU hierarchy did not exercise route-edge capsule screening")
+gpu_stats.gpu_epoch_sync_calls > 0 || error(
+    "GPU hierarchy did not synchronize a committed construction epoch")
+gpu_stats.gpu_epoch_sync_calls <= gpu_stats.planned_construction_batches + 1 ||
+    error("GPU hierarchy synchronized more than once per construction epoch")
+
+# Variable-radius speculative screening now receives only the complete sparse
+# AABB candidate list. Pair shards use every explicitly visible GPU; device
+# positives are advisory and exact CPU precommit remains authoritative.
+variable_pair_conflicts =
+    VascularTreeSim._gpu_variable_radius_conflict_pairs(
+        Int32[1, 1, 2, 3], Int32[2, 3, 3, 4],
+        Int32[1, 2, 3, 4, 5],
+        Float64[0.0, 0.5, 0.0, 0.5],
+        Float64[0.0, -0.5, 2.0, 1.5],
+        Float64[0.0, 0.0, 0.0, 0.0],
+        Float64[1.0, 0.5, 1.0, 0.5],
+        Float64[0.0, 0.5, 2.0, 2.5],
+        Float64[0.0, 0.0, 0.0, 0.0],
+        Float64[0.1, 0.1, 0.1, 0.1];
+        gpu_device_count=GPU_DEVICE_COUNT)
+variable_pair_conflicts == Bool[true, false, false, true] || error(
+    "distributed sparse variable-radius GPU decisions are incorrect: " *
+    string(variable_pair_conflicts))
 
 # Exercise the terminal-local stride-1 fallback itself. The direct coarse
 # portal-to-target chord intersects this arterial capsule, while a bounded
@@ -149,15 +175,16 @@ cpu_refinement = VascularTreeSim._planned_refined_terminal_graph_goals(
 
 gpu_collision_state = VascularTreeSim.GrowthCollisionState(
     refinement_tree; use_gpu=true, segment_index=refinement_index,
-    gpu_device_count=4, gpu_min_pairs=1, gpu_source_mode=:always)
+    gpu_device_count=GPU_DEVICE_COUNT, gpu_min_pairs=1,
+    gpu_source_mode=:always)
 gpu_obstacles = VascularTreeSim._planned_attach_external_gpu_screens(
-    (blocking_obstacle,), 4)
+    (blocking_obstacle,), GPU_DEVICE_COUNT)
 gpu_refinement = Ref{Any}(nothing)
 try
-    # Four identical calls advance the replicated same-tree and external pools
-    # through every visible device. Every replica must return the same exact
-    # connector as the CPU reference; construction still chooses one result.
-    for replica_trial in 1:4
+    # One identical call per configured replica advances the same-tree and
+    # external pools through every visible device. Every replica must return
+    # the same exact connector as the CPU reference.
+    for replica_trial in 1:GPU_DEVICE_COUNT
         trial = VascularTreeSim._planned_refined_terminal_graph_goals(
             refinement_tree, refinement_index, gpu_collision_state,
             terminal_graph, terminal_sgrid, domain, target, 0.01, 0.25;
@@ -184,9 +211,120 @@ finally
 end
 gpu_refinement[] === nothing && error("GPU terminal refinement did not run")
 
-println("MULTIGPU_HIERARCHY_PASS segments=$(length(gpu_tree.segment_start)) " *
+# Randomized completeness test for the append-only swept-cell grid.  A CUDA
+# negative is allowed to eliminate work only when the exact CPU capsule test is
+# also negative.  Inflated CUDA positives are intentionally permitted because
+# authoritative rejection remains on the CPU. One call per configured device
+# traverses the round-robin replicas, and the later endpoint motion exercises the monotone
+# occupied-cell-union proof rather than only the initial index geometry.
+rng = MersenneTwister(20260728)
+obstacle_count = 512
+query_count = 256
+starts = [SVector{3, Float64}(10.0 .* rand(rng, 3))
+          for _ in 1:obstacle_count]
+stops = [start + SVector{3, Float64}(0.35 .* (rand(rng, 3) .- 0.5))
+         for start in starts]
+radii = 0.002 .+ 0.028 .* rand(rng, obstacle_count)
+query_starts = [SVector{3, Float64}(10.0 .* rand(rng, 3))
+                for _ in 1:query_count]
+query_stops = [start + SVector{3, Float64}(0.35 .* (rand(rng, 3) .- 0.5))
+               for start in query_starts]
+query_radii = 0.002 .+ 0.028 .* rand(rng, query_count)
+for query in 1:32
+    query_starts[query] = starts[query]
+    query_stops[query] = stops[query]
+    query_radii[query] = radii[query]
+end
+excluded = Int[500, 501]
+
+function exact_query_collisions(query_starts, query_stops, query_radii,
+                                starts, stops, radii, excluded)
+    excluded_set = Set(excluded)
+    return BitVector([
+        any(obstacle -> !(obstacle in excluded_set) &&
+            VascularTreeSim._distance_segment_segment_cm(
+                query_starts[query], query_stops[query],
+                starts[obstacle], stops[obstacle]) <
+            (query_radii[query] + radii[obstacle]) * (1.0 - 1.0e-9),
+            eachindex(starts))
+        for query in eachindex(query_starts)])
+end
+
+ax = getindex.(starts, 1); ay = getindex.(starts, 2)
+az = getindex.(starts, 3)
+bx = getindex.(stops, 1); by = getindex.(stops, 2)
+bz = getindex.(stops, 3)
+grid_pool = VascularTreeSim._gpu_init_growth_collision_state_pool(
+    ax, ay, az, bx, by, bz, radii, GPU_DEVICE_COUNT;
+    grid_cell_size_cm=0.25,
+    grid_origin_cm=(-1.0, -1.0, -1.0),
+    grid_dims=(52, 52, 52))
+try
+    exact = exact_query_collisions(
+        query_starts, query_stops, query_radii,
+        starts, stops, radii, excluded)
+    for replica_trial in 1:GPU_DEVICE_COUNT
+        screened = VascularTreeSim._gpu_growth_queries_maybe_collide_nonlocal(
+            grid_pool, query_starts, query_stops, query_radii, excluded)
+        all(screened.maybe_collisions[exact]) || error(
+            "swept-cell GPU screen produced a false-negative capsule " *
+            "decision on replica trial $(replica_trial)")
+        any(screened.maybe_collisions) && any(.!screened.maybe_collisions) ||
+            error("randomized swept-cell test did not span both outcomes")
+        screened.candidate_pairs < screened.exhaustive_pairs || error(
+            "swept-cell grid did not prune any obstacle pairs")
+    end
+
+    # Move one endpoint far from its original cells.  Expanding the monotone
+    # occupied-cell union must keep a collision near the moved endpoint in the
+    # search, without deleting any historical entries.
+    stops[1] = SVector(9.25, 9.25, 9.25)
+    bx[1], by[1], bz[1] = stops[1]
+    VascularTreeSim._gpu_update_growth_collision_state!(
+        grid_pool, ax, ay, az, bx, by, bz, radii, Int[1])
+    moved_queries_a = SVector{3, Float64}[SVector(9.20, 9.20, 9.20)]
+    moved_queries_b = SVector{3, Float64}[SVector(9.30, 9.30, 9.30)]
+    moved_radii = Float64[0.01]
+    moved_exact = exact_query_collisions(
+        moved_queries_a, moved_queries_b, moved_radii,
+        starts, stops, radii, Int[])
+    only(moved_exact) || error(
+        "endpoint-motion validator did not create its intended collision")
+    for replica_trial in 1:GPU_DEVICE_COUNT
+        screened = VascularTreeSim._gpu_growth_queries_maybe_collide_nonlocal(
+            grid_pool, moved_queries_a, moved_queries_b, moved_radii, Int[])
+        only(screened.maybe_collisions) || error(
+            "swept-cell update missed moved endpoint on replica " *
+            string(replica_trial))
+    end
+finally
+    VascularTreeSim._gpu_free_growth_collision_state!(grid_pool)
+end
+
+# The production linear hierarchy performs one globally unique integer sort.
+# Sort disjoint runs on every configured GPU, merge deterministically, and
+# require the exact same UInt64 order as the CPU reference.
+spatial_keys = UInt64[
+    UInt64(index) * UInt64(0x9e3779b97f4a7c15)
+    for index in 1:250_000]
+shuffle!(rng, spatial_keys)
+cpu_spatial_keys = sort(copy(spatial_keys))
+gpu_spatial_sort = VascularTreeSim._gpu_sort_unique_spatial_keys(
+    spatial_keys, GPU_DEVICE_COUNT)
+gpu_spatial_sort.keys == cpu_spatial_keys || error(
+    "distributed GPU spatial-key sort differs from exact CPU UInt64 order")
+expected_sort_backend = GPU_DEVICE_COUNT == 1 ?
+    :gpu_quicksort_cpu_verify :
+    :multigpu_quicksort_deterministic_cpu_merge
+gpu_spatial_sort.backend === expected_sort_backend || error(
+    "spatial-key validation used $(gpu_spatial_sort.backend), expected " *
+    string(expected_sort_backend))
+
+println("GPU_HIERARCHY_PASS devices=$(GPU_DEVICE_COUNT) " *
+        "segments=$(length(gpu_tree.segment_start)) " *
         "terminals=$(gpu_stats.predicted_terminal_count) " *
         "batches=$(gpu_stats.planned_construction_batches) " *
+        "gpu_epoch_sync_calls=$(gpu_stats.gpu_epoch_sync_calls) " *
         "gpu_pairs=$(gpu_stats.gpu_collision_pairs) " *
         "terminal_refinement_pairs=" *
         "$(gpu_refinement[].refinement_diagnostic.gpu_screen_pairs) " *

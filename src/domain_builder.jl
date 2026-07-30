@@ -57,6 +57,18 @@ interval intersected by the segment is visited, independent of segment length
 or sampling phase. Simultaneous face crossings are advanced together so a
 voxel touched only at an edge or corner is not treated as traversed tissue.
 """
+@inline function _voxel_interior_cell_index(
+        value::Float64, direction::Float64, at_start::Bool)
+    direction == 0.0 && return floor(Int, value) + 1
+    nearest_boundary = round(Int, value)
+    boundary_tolerance = 512.0 * eps(Float64) * max(abs(value), 1.0)
+    if abs(value - nearest_boundary) <= boundary_tolerance
+        interior_direction = at_start ? direction : -direction
+        return nearest_boundary + (interior_direction > 0.0 ? 1 : 0)
+    end
+    return floor(Int, value) + 1
+end
+
 function _segment_stays_in_voxel_domain(
         domain,
         a::SVector{3, Float64},
@@ -90,51 +102,58 @@ function _segment_stays_in_voxel_domain(
     if all(iszero, delta)
         return _point_in_domain(domain, a)
     end
-    function interior_cell_index(value::Float64, direction::Float64,
-                                 at_start::Bool)
-        direction == 0.0 && return floor(Int, value) + 1
-        nearest_boundary = round(Int, value)
-        boundary_tolerance = 512.0 * eps(Float64) * max(abs(value), 1.0)
-        if abs(value - nearest_boundary) <= boundary_tolerance
-            interior_direction = at_start ? direction : -direction
-            return nearest_boundary + (interior_direction > 0.0 ? 1 : 0)
-        end
-        return floor(Int, value) + 1
-    end
-    cell = [interior_cell_index(start[axis], delta[axis], true)
-            for axis in 1:3]
-    final_cell = [interior_cell_index(stop[axis], delta[axis], false)
-                  for axis in 1:3]
-    (1 <= cell[1] <= dims[1] &&
-     1 <= cell[2] <= dims[2] &&
-     1 <= cell[3] <= dims[3]) || return false
-    domain.mask[cell[1], cell[2], cell[3]] || return false
-    cell == final_cell && return true
+    cell_x = _voxel_interior_cell_index(start[1], delta[1], true)
+    cell_y = _voxel_interior_cell_index(start[2], delta[2], true)
+    cell_z = _voxel_interior_cell_index(start[3], delta[3], true)
+    final_x = _voxel_interior_cell_index(stop[1], delta[1], false)
+    final_y = _voxel_interior_cell_index(stop[2], delta[2], false)
+    final_z = _voxel_interior_cell_index(stop[3], delta[3], false)
+    (1 <= cell_x <= dims[1] &&
+     1 <= cell_y <= dims[2] &&
+     1 <= cell_z <= dims[3]) || return false
+    domain.mask[cell_x, cell_y, cell_z] || return false
+    cell_x == final_x && cell_y == final_y && cell_z == final_z &&
+        return true
 
-    step = [delta[axis] > 0.0 ? 1 : delta[axis] < 0.0 ? -1 : 0
-            for axis in 1:3]
-    t_delta = [step[axis] == 0 ? Inf : 1.0 / abs(delta[axis])
-               for axis in 1:3]
-    t_max = Vector{Float64}(undef, 3)
-    for axis in 1:3
-        if step[axis] > 0
-            upper_boundary = cell[axis]
-            t_max[axis] = (upper_boundary - start[axis]) / delta[axis]
-        elseif step[axis] < 0
-            lower_boundary = cell[axis] - 1
-            t_max[axis] = (lower_boundary - start[axis]) / delta[axis]
-        else
-            t_max[axis] = Inf
-        end
-        t_max[axis] = max(t_max[axis], 0.0)
+    step_x = delta[1] > 0.0 ? 1 : delta[1] < 0.0 ? -1 : 0
+    step_y = delta[2] > 0.0 ? 1 : delta[2] < 0.0 ? -1 : 0
+    step_z = delta[3] > 0.0 ? 1 : delta[3] < 0.0 ? -1 : 0
+    t_delta_x = step_x == 0 ? Inf : 1.0 / abs(delta[1])
+    t_delta_y = step_y == 0 ? Inf : 1.0 / abs(delta[2])
+    t_delta_z = step_z == 0 ? Inf : 1.0 / abs(delta[3])
+    t_max_x = if step_x > 0
+        (cell_x - start[1]) / delta[1]
+    elseif step_x < 0
+        (cell_x - 1 - start[1]) / delta[1]
+    else
+        Inf
     end
+    t_max_y = if step_y > 0
+        (cell_y - start[2]) / delta[2]
+    elseif step_y < 0
+        (cell_y - 1 - start[2]) / delta[2]
+    else
+        Inf
+    end
+    t_max_z = if step_z > 0
+        (cell_z - start[3]) / delta[3]
+    elseif step_z < 0
+        (cell_z - 1 - start[3]) / delta[3]
+    else
+        Inf
+    end
+    t_max_x = max(t_max_x, 0.0)
+    t_max_y = max(t_max_y, 0.0)
+    t_max_z = max(t_max_z, 0.0)
 
-    maximum_steps = sum(abs(final_cell[axis] - cell[axis]) for axis in 1:3) + 3
+    maximum_steps = abs(final_x - cell_x) + abs(final_y - cell_y) +
+        abs(final_z - cell_z) + 3
     steps = 0
-    while cell != final_cell
+    while cell_x != final_x || cell_y != final_y || cell_z != final_z
         steps += 1
-        steps <= maximum_steps || error("voxel traversal exceeded its exact step bound")
-        crossing = minimum(t_max)
+        steps <= maximum_steps || error(
+            "voxel traversal exceeded its exact step bound")
+        crossing = min(t_max_x, t_max_y, t_max_z)
         isfinite(crossing) || return false
         # Separate subsegments can accumulate a few ulps of cancellation when
         # an on-line branchpoint is inserted. Keep mathematically simultaneous
@@ -142,15 +161,22 @@ function _segment_stays_in_voxel_domain(
         # under splitting. This remains far below any physical or voxel scale.
         tolerance = crossing_parameter_tolerance
         crossing <= 1.0 + tolerance || return false
-        for axis in 1:3
-            abs(t_max[axis] - crossing) <= tolerance || continue
-            cell[axis] += step[axis]
-            t_max[axis] += t_delta[axis]
+        if abs(t_max_x - crossing) <= tolerance
+            cell_x += step_x
+            t_max_x += t_delta_x
         end
-        (1 <= cell[1] <= dims[1] &&
-         1 <= cell[2] <= dims[2] &&
-         1 <= cell[3] <= dims[3]) || return false
-        domain.mask[cell[1], cell[2], cell[3]] || return false
+        if abs(t_max_y - crossing) <= tolerance
+            cell_y += step_y
+            t_max_y += t_delta_y
+        end
+        if abs(t_max_z - crossing) <= tolerance
+            cell_z += step_z
+            t_max_z += t_delta_z
+        end
+        (1 <= cell_x <= dims[1] &&
+         1 <= cell_y <= dims[2] &&
+         1 <= cell_z <= dims[3]) || return false
+        domain.mask[cell_x, cell_y, cell_z] || return false
     end
     return true
 end
@@ -280,16 +306,28 @@ function _domain_sampling_method(method)
 end
 
 function _mask_foreground_indices(mask::BitArray{3})
+    length(mask) <= typemax(UInt32) || error(
+        "foreground mask exceeds UInt32 linear indexing")
     foreground = Vector{UInt32}(undef, count(mask))
-    idx = 0
-    lin = UInt32(0)
-    for k in axes(mask, 3), j in axes(mask, 2), i in axes(mask, 1)
-        lin += UInt32(1)
-        mask[i, j, k] || continue
-        idx += 1
-        foreground[idx] = lin
+    output = 0
+    # BitArray already stores 64 voxel predicates per machine word. Walking
+    # set bits avoids expanding and testing the mostly empty 172-million-voxel
+    # heart bounding box one Bool at a time. The resulting order is identical
+    # to Julia linear order and costs O(mask_words + foreground_voxels).
+    for (chunk_index, stored_chunk) in pairs(mask.chunks)
+        chunk = stored_chunk
+        chunk_base = (chunk_index - 1) * 64
+        while chunk != 0
+            bit = trailing_zeros(chunk)
+            linear = chunk_base + bit + 1
+            linear <= length(mask) || break
+            output += 1
+            foreground[output] = UInt32(linear)
+            chunk &= chunk - one(chunk)
+        end
     end
-    idx == length(foreground) || resize!(foreground, idx)
+    output == length(foreground) || error(
+        "BitArray foreground count changed during compact extraction")
     return foreground
 end
 
@@ -326,6 +364,32 @@ function _mask_foreground_bounds(mask::BitArray{3})
     end
     hi[1] > 0 || error("Cannot sample from an empty domain mask")
     return (lo=(lo[1], lo[2], lo[3]), hi=(hi[1], hi[2], hi[3]))
+end
+
+function _mask_foreground_bounds(
+        mask::BitArray{3}, foreground::Vector{UInt32})
+    isempty(foreground) && error("Cannot bound an empty domain mask")
+    dims = size(mask)
+    lo_i = typemax(Int)
+    lo_j = typemax(Int)
+    lo_k = typemax(Int)
+    hi_i = 0
+    hi_j = 0
+    hi_k = 0
+    @inbounds for linear in foreground
+        idx0 = Int(linear) - 1
+        i, j, k = _linear_index_to_subscripts(idx0, dims)
+        lo_i = min(lo_i, i)
+        lo_j = min(lo_j, j)
+        lo_k = min(lo_k, k)
+        hi_i = max(hi_i, i)
+        hi_j = max(hi_j, j)
+        hi_k = max(hi_k, k)
+    end
+    lo = (lo_i, lo_j, lo_k)
+    hi = (hi_i, hi_j, hi_k)
+    all(>(0), hi) || error("Cannot bound an empty domain mask")
+    return (lo=lo, hi=hi)
 end
 
 @inline function _point_in_mask(mask::BitArray{3}, origin, voxel_spacing,
@@ -477,7 +541,9 @@ end
 
 function _complete_bcc_sites_farthest!(points::Matrix{Float64}, base_count::Int,
                                        candidate_points::Matrix{Float64},
-                                       nearest_site_distance2::Vector{Float64})
+                                       nearest_site_distance2::Vector{Float64};
+                                       use_gpu::Bool=false,
+                                       gpu_device_count::Int=1)
     size(candidate_points, 2) == 3 || error(
         "BCC completion candidates must have three coordinate columns")
     size(candidate_points, 1) == length(nearest_site_distance2) || error(
@@ -488,8 +554,31 @@ function _complete_bcc_sites_farthest!(points::Matrix{Float64}, base_count::Int,
         "BCC completion distances must be finite")
     all(>=(0.0), nearest_site_distance2) || error(
         "BCC completion distances must be nonnegative")
+    gpu_device_count == 1 || error(
+        "BCC farthest-point completion requires exactly one visible GPU")
+    _require_gpu_backend(use_gpu)
 
     deficit = size(points, 1) - base_count
+    if use_gpu && deficit > 0
+        result = _gpu_complete_bcc_farthest_points(
+            candidate_points, nearest_site_distance2, deficit)
+        length(result.selected_indices) == deficit &&
+            length(result.insertion_distance2) == deficit || error(
+            "GPU BCC completion returned the wrong selection count")
+        all(index -> 1 <= index <= size(candidate_points, 1),
+            result.selected_indices) || error(
+            "GPU BCC completion returned an invalid candidate index")
+        length(unique(result.selected_indices)) == deficit || error(
+            "GPU BCC completion selected a candidate more than once")
+        all(distance2 -> isfinite(distance2) && distance2 > 0.0,
+            result.insertion_distance2) || error(
+            "GPU BCC completion returned an invalid insertion distance")
+        for (offset, selected) in enumerate(result.selected_indices)
+            @inbounds points[base_count + offset, :] .=
+                @view candidate_points[selected, :]
+        end
+        return result.insertion_distance2
+    end
     insertion_distance2 = Vector{Float64}(undef, deficit)
     for offset in 1:deficit
         best_distance2, selected = findmax(nearest_site_distance2)
@@ -521,54 +610,149 @@ function _complete_bcc_sites_farthest!(points::Matrix{Float64}, base_count::Int,
 end
 
 function _sample_domain_points_bcc(domain::VoxelShellDomain, n::Int,
-                                   foreground::Vector{UInt32})
-    bounds = _mask_foreground_bounds(domain.mask)
+                                   foreground::Vector{UInt32};
+                                   use_gpu::Bool=false,
+                                   gpu_device_count::Int=1,
+                                   return_audit::Bool=false)
+    bounds = _mask_foreground_bounds(domain.mask, foreground)
     lattice_spacing_cm, base_count, ideal_spacing_cm =
         _bcc_spacing_at_or_below_count(domain, n, bounds)
     deficit = n - base_count
     if base_count == 0 || deficit > length(foreground)
         @warn "BCC exact-count completion is not supported for this sparse request; using systematic quadrature" n base_count foreground_voxels=length(foreground)
-        return sample_domain_points(domain, n; method=:deterministic)
+        return sample_domain_points(
+            domain, n; method=:deterministic,
+            return_audit=return_audit)
     end
 
     points = Matrix{Float64}(undef, n, 3)
-    _fill_bcc_lattice_points!(points, domain, lattice_spacing_cm, bounds, base_count)
+    _fill_bcc_lattice_points!(
+        points, domain, lattice_spacing_cm, bounds, base_count)
+    minimum_site_separation2 = 3.0 * lattice_spacing_cm^2 / 4.0
+    completion_backend = use_gpu ?
+        :cuda_resident_compact_foreground : :cpu_exact
     if deficit > 0
         dims = size(domain.mask)
-        candidate_points = Matrix{Float64}(undef, length(foreground), 3)
-        scores = Vector{Float64}(undef, length(foreground))
         lo, hi = _bcc_physical_bounds(domain, bounds)
         max_extent_cm = maximum(hi[d] - lo[d] for d in 1:3)
         max_ring = ceil(Int, max_extent_cm / lattice_spacing_cm) + 2
-        Threads.@threads for position in eachindex(foreground)
-            idx0 = Int(foreground[position]) - 1
-            i, j, k = _linear_index_to_subscripts(idx0, dims)
-            point = voxel_center_cm(domain, i, j, k)
-            candidate_points[position, 1] = point[1]
-            candidate_points[position, 2] = point[2]
-            candidate_points[position, 3] = point[3]
-            scores[position] = _nearest_retained_bcc_distance2(
-                domain, point, lattice_spacing_cm, max_ring)
+        insertion_distance2 = if use_gpu
+            result = _gpu_complete_bcc_from_foreground(
+                domain, foreground, lattice_spacing_cm, max_ring, deficit)
+            length(result.selected_indices) == deficit &&
+                length(result.insertion_distance2) == deficit || error(
+                "resident GPU BCC completion returned the wrong count")
+            length(unique(result.selected_indices)) == deficit || error(
+                "resident GPU BCC completion selected a voxel twice")
+            all(index -> 1 <= index <= length(foreground),
+                result.selected_indices) || error(
+                "resident GPU BCC completion returned an invalid voxel")
+            all(distance2 -> isfinite(distance2) && distance2 > 0.0,
+                result.insertion_distance2) || error(
+                "resident GPU BCC completion returned an invalid distance")
+            all(index -> result.insertion_distance2[index] <=
+                    result.insertion_distance2[index - 1] *
+                        (1.0 + 64eps(Float64)),
+                2:deficit) || error(
+                "resident GPU BCC farthest scores are not monotone")
+            selected_subscripts = Vector{NTuple{3, Int}}(undef, deficit)
+            for (offset, selected) in enumerate(result.selected_indices)
+                idx0 = Int(foreground[selected]) - 1
+                i, j, k = _linear_index_to_subscripts(idx0, dims)
+                selected_subscripts[offset] = (i, j, k)
+                point = voxel_center_cm(domain, i, j, k)
+                @inbounds begin
+                    points[base_count + offset, 1] = point[1]
+                    points[base_count + offset, 2] = point[2]
+                    points[base_count + offset, 3] = point[3]
+                end
+                expected_distance2 = _nearest_retained_bcc_distance2(
+                    domain, point, lattice_spacing_cm, max_ring)
+                for previous in 1:(offset - 1)
+                    pi, pj, pk = selected_subscripts[previous]
+                    previous_point = voxel_center_cm(domain, pi, pj, pk)
+                    dx = point[1] - previous_point[1]
+                    dy = point[2] - previous_point[2]
+                    dz = point[3] - previous_point[3]
+                    expected_distance2 = min(expected_distance2,
+                        muladd(dx, dx, muladd(dy, dy, dz * dz)))
+                end
+                isapprox(result.insertion_distance2[offset],
+                    expected_distance2; rtol=256eps(Float64),
+                    atol=256eps(Float64) * max(expected_distance2, 1.0)) ||
+                    error("resident GPU BCC selected-score certificate " *
+                          "failed at supplement $(offset)")
+            end
+            result.insertion_distance2
+        else
+            candidate_points = Matrix{Float64}(
+                undef, length(foreground), 3)
+            Threads.@threads for position in eachindex(foreground)
+                idx0 = Int(foreground[position]) - 1
+                i, j, k = _linear_index_to_subscripts(idx0, dims)
+                point = voxel_center_cm(domain, i, j, k)
+                candidate_points[position, 1] = point[1]
+                candidate_points[position, 2] = point[2]
+                candidate_points[position, 3] = point[3]
+            end
+            cpu_scores = Vector{Float64}(undef, length(foreground))
+            Threads.@threads for position in eachindex(foreground)
+                point = SVector{3, Float64}(
+                    candidate_points[position, 1],
+                    candidate_points[position, 2],
+                    candidate_points[position, 3])
+                cpu_scores[position] = _nearest_retained_bcc_distance2(
+                    domain, point, lattice_spacing_cm, max_ring)
+            end
+            _complete_bcc_sites_farthest!(
+                points, base_count, candidate_points, cpu_scores;
+                use_gpu=false, gpu_device_count=gpu_device_count)
         end
-        insertion_distance2 = _complete_bcc_sites_farthest!(
-            points, base_count, candidate_points, scores)
         minimum_site_separation2 = min(
             3.0 * lattice_spacing_cm^2 / 4.0,
             minimum(insertion_distance2))
         println("[sampling-bcc] requested=$n base=$base_count supplements=$deficit " *
             "spacing_mm=$(round(10lattice_spacing_cm; digits=6)) " *
             "ideal_spacing_mm=$(round(10ideal_spacing_cm; digits=6)) " *
-            "completion=greedy_farthest_voxel_centers " *
+            "lattice_backend=cpu_bit_compact_bounds " *
+            "completion=$(completion_backend) " *
             "minimum_site_separation_mm=$(round(10sqrt(minimum_site_separation2); digits=6)) " *
             "insertion_distance_mm=$(round(10sqrt(minimum(insertion_distance2)); digits=6)):" *
             "$(round(10sqrt(maximum(insertion_distance2)); digits=6))")
     else
         println("[sampling-bcc] requested=$n base=$base_count supplements=0 " *
             "spacing_mm=$(round(10lattice_spacing_cm; digits=6)) " *
-            "ideal_spacing_mm=$(round(10ideal_spacing_cm; digits=6))")
+            "ideal_spacing_mm=$(round(10ideal_spacing_cm; digits=6)) " *
+            "lattice_backend=cpu_bit_compact_bounds")
     end
     flush(stdout)
-    return points
+    # `minimum_site_separation2` is obtained from Float64 lattice arithmetic
+    # and certified insertion scores. Convert it to a one-sided lower bound,
+    # rather than reporting a rounded value as an exact metric. The guard is
+    # the same scale used by the selected-score certificate above and is many
+    # orders of magnitude below a modeled terminal lumen.
+    distance2_roundoff_guard_cm2 =
+        1024eps(Float64) * max(minimum_site_separation2, 1.0)
+    certified_minimum_site_separation_cm = sqrt(max(
+        minimum_site_separation2 - distance2_roundoff_guard_cm2, 0.0))
+    audit = (
+        valid=true,
+        method=:bcc,
+        requested_count=n,
+        base_count=base_count,
+        supplement_count=deficit,
+        lattice_spacing_cm=lattice_spacing_cm,
+        ideal_spacing_cm=ideal_spacing_cm,
+        minimum_site_separation_cm=
+            certified_minimum_site_separation_cm,
+        raw_minimum_site_separation_cm=sqrt(minimum_site_separation2),
+        distance2_roundoff_guard_cm2=
+            distance2_roundoff_guard_cm2,
+        minimum_site_separation_certificate=
+            :bcc_lattice_plus_greedy_insertion_distance,
+        completion_backend=completion_backend,
+    )
+    return return_audit ? (points=points, audit=audit) : points
 end
 
 """
@@ -588,15 +772,32 @@ deficit is completed by deterministic greedy farthest-point sampling over
 foreground voxel centers. Each added site maximizes its current minimum
 distance from the base lattice and every earlier completion site.
 """
-function sample_domain_points(domain::VoxelShellDomain, n::Int; method=:deterministic, rng_seed::Int=42)
+function sample_domain_points(domain::VoxelShellDomain, n::Int;
+                              method=:deterministic, rng_seed::Int=42,
+                              use_gpu::Bool=false,
+                              gpu_device_count::Int=1,
+                              return_audit::Bool=false)
     n >= 0 || error("sample count must be nonnegative")
-    n == 0 && return Matrix{Float64}(undef, 0, 3)
+    if n == 0
+        points = Matrix{Float64}(undef, 0, 3)
+        return return_audit ? (
+            points=points,
+            audit=(valid=true, method=_domain_sampling_method(method),
+                requested_count=0,
+                minimum_site_separation_cm=Inf,
+                minimum_site_separation_certificate=:empty)) : points
+    end
     foreground = _mask_foreground_indices(domain.mask)
     m = length(foreground)
     m > 0 || error("Cannot sample from an empty domain mask")
     mode = _domain_sampling_method(method)
     dims = size(domain.mask)
-    mode == :bcc && return _sample_domain_points_bcc(domain, n, foreground)
+    use_gpu && mode != :bcc && error(
+        "GPU domain sampling is currently defined only for BCC completion")
+    mode == :bcc && return _sample_domain_points_bcc(
+        domain, n, foreground;
+        use_gpu=use_gpu, gpu_device_count=gpu_device_count,
+        return_audit=return_audit)
     pts = Matrix{Float64}(undef, n, 3)
     if mode == :random
         rng = MersenneTwister(rng_seed)
@@ -652,7 +853,15 @@ function sample_domain_points(domain::VoxelShellDomain, n::Int; method=:determin
             row = last_row + 1
         end
     end
-    return pts
+    return return_audit ? (
+        points=pts,
+        audit=(
+            valid=true,
+            method=mode,
+            requested_count=n,
+            minimum_site_separation_cm=nothing,
+            minimum_site_separation_certificate=:not_available,
+        )) : pts
 end
 
 function coverage_target_points_blockwise(domain::VoxelShellDomain; block_size::Int=3)

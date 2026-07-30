@@ -1,5 +1,10 @@
 # Concurrent Multi-GPU Validation — 2026-07-24
 
+> **Historical validation only:** this experiment intentionally exercised the
+> portable multi-device implementation. It is not authorization for current
+> shared-host jobs. The operative rule is exactly one immediately checked idle
+> GPU per run, bound by PCI-bus index and UUID.
+
 ## Status
 
 The concurrent prospective-construction implementation passed bounded CPU and

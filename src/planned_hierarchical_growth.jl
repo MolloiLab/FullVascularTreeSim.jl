@@ -7,11 +7,21 @@ final Murray radii at first collision evaluation and never expand into geometry
 that was routed under a smaller clearance envelope.
 """
 
+struct _PlannedCompensatedRangeSums
+    origin_cm::SVector{3, Float64}
+    leaf_count::Int
+    leaf_base::Int
+    sums_cm::NTuple{3, Vector{Float64}}
+end
+
 struct _PlannedPerfusionCluster
     site_order::Vector{Int}
     first_position::Int
     last_position::Int
     centroid_cm::SVector{3, Float64}
+    prefix_sums_cm::Union{Nothing, _PlannedCompensatedRangeSums}
+    partition_method::Symbol
+    ordering_backend::Symbol
 end
 
 """
@@ -20,7 +30,10 @@ Compact view of the prescribed sites owned by one hierarchy node.
 Every source territory owns one shared permutation. Descendants retain only a
 pair of inclusive positions into that permutation, so the live hierarchy uses
 O(N) site-index storage instead of copying every subtree's members into an
-eager O(N log N) schedule. Splitting reorders only the node's disjoint slice.
+eager O(N log N) schedule. Recursive PCA nodes reorder only their disjoint
+slice. Balanced linear-Morton nodes share a pairwise compensated range tree.
+Its O(log N) query avoids subtracting two heart-scale global prefix sums,
+which can erase the small coordinate differences of distal ranges.
 """
 @inline function Base.getproperty(cluster::_PlannedPerfusionCluster,
                                   name::Symbol)
@@ -35,8 +48,10 @@ end
 
 Base.propertynames(::_PlannedPerfusionCluster, private::Bool=false) =
     private ? (:site_order, :first_position, :last_position, :centroid_cm,
+               :prefix_sums_cm, :partition_method, :ordering_backend,
                :site_indices) :
-              (:first_position, :last_position, :centroid_cm, :site_indices)
+              (:first_position, :last_position, :centroid_cm,
+               :partition_method, :ordering_backend, :site_indices)
 
 struct _PlannedPerfusionTask
     anchor::GrowthAnchor
@@ -139,6 +154,72 @@ struct _PlannedRootCandidate
     fixed_ancestor_segments::Vector{Int}
 end
 
+"""
+Resumable nearest-source search for a prospective daughter connector.
+
+The state retains the exact nearest-prefix order, conservative GPU screening
+results for the current page, and the already certified source prefix. Raising
+the requested source limit therefore continues the finite proof instead of
+repeating every graph query and collision predicate from the beginning.
+"""
+mutable struct _ProspectiveJunctionSourceSearch
+    nearest_indices::Vector{Int}
+    candidate_count::Int
+    pending_indices::Vector{Int}
+    pending_tree_maybe::Any
+    pending_external_maybe::Any
+    pending_position::Int
+    sources::Vector{Int}
+    examined::Int
+    eligible::Int
+    used_gpu_tree_screen::Bool
+    used_gpu_external_screen::Bool
+    complete::Bool
+end
+
+_ProspectiveJunctionSourceSearch() =
+    _ProspectiveJunctionSourceSearch(
+        Int[], 0, Int[], nothing, nothing, 1, Int[], 0, 0,
+        false, false, false)
+
+"""
+One worker-private exact state for prospective root feasibility audits.
+
+The accepted fixed tree is immutable throughout root planning. Reusing one
+private clone per logical route worker is therefore equivalent to cloning for
+each branchpoint, provided every append is transactionally rolled back before
+the next audit. `in_use` makes accidental aliasing a hard error even when Julia
+tasks migrate between scheduler threads.
+"""
+mutable struct _ProspectiveRootAuditScratch
+    tree::GrowthTree
+    segment_index::SegmentSpatialIndex
+    collision_state::GrowthCollisionState
+    in_use::Bool
+    audit_count::Int
+    rebuild_count::Int
+end
+
+"""
+Exact cache contract for immutable root-planning graph searches.
+
+During the root-planning phase the accepted tree, external obstacles, and
+completed-outlet ledger do not change.  A graph edge rejected at a given
+finite radius and outlet exemption is therefore rejected for every anchor
+under the same contract.  The raw Float64 radius bits prevent accidental
+aliasing between Murray radii, while singleton outlets receive independent
+contracts because their access-clearance exemption is site-specific.
+"""
+@inline function _planned_root_route_cache_contract(
+        candidate_radius_cm::Float64,
+        exact_site::Int)
+    isfinite(candidate_radius_cm) && candidate_radius_cm > 0.0 || error(
+        "root route-cache radius must be finite and positive")
+    exact_site >= 0 || error(
+        "root route-cache outlet identifier must be nonnegative")
+    return (reinterpret(UInt64, candidate_radius_cm), exact_site)
+end
+
 function _planned_root_fixed_ancestors(
         tree::GrowthTree, anchor::GrowthAnchor)
     fixed_segments = Int[]
@@ -157,12 +238,45 @@ function _planned_root_fixed_ancestors(
     return fixed_segments
 end
 
+"""
+Select the certificate that is allowed to authorize a planned root route.
+
+Serial speculative descendants need the local depth-one look-ahead because
+that constructor has no later complete-epoch feasibility proof.  The global
+routed backend instead treats the accepted roots as immutable obstacles and
+certifies every descendant capsule together before materialization; applying
+the local sufficient preflight as an additional necessary condition can reject
+a hierarchy that the complete solver can route.
+"""
+function _planned_root_exit_certificate_mode(
+        descendant_construction_backend::Symbol)
+    descendant_construction_backend === :serial_speculative &&
+        return :local_depth1_preflight
+    descendant_construction_backend === :gpu_global_routed &&
+        return :complete_global_routed_hierarchy
+    error("unsupported descendant construction backend " *
+          "$(descendant_construction_backend)")
+end
+
 function _planned_root_candidates_overlap(
         first::_PlannedRootCandidate,
         second::_PlannedRootCandidate;
-        relative_tolerance::Float64=1.0e-9)
-    _growth_proposals_share_mutable_anchor(
-        first.anchor, second.anchor) && return true
+        relative_tolerance::Float64=1.0e-9,
+        allow_shared_fixed_xcat_rebase::Bool=false)
+    if _growth_proposals_share_mutable_anchor(
+            first.anchor, second.anchor)
+        rebasable_fixed_segment =
+            allow_shared_fixed_xcat_rebase &&
+            first.anchor.segment != 0 &&
+            first.anchor.segment == second.anchor.segment &&
+            first.anchor.segment in first.fixed_ancestor_segments &&
+            second.anchor.segment in second.fixed_ancestor_segments
+        if !rebasable_fixed_segment ||
+                norm(first.anchor.point - second.anchor.point) <=
+                    DEGENERATE_SEGMENT_LENGTH_CM
+            return true
+        end
+    end
     first_positions = _growth_proposal_positions(
         first.anchor, first.path_points)
     second_positions = _growth_proposal_positions(
@@ -192,30 +306,1280 @@ function _planned_root_candidates_overlap(
     return false
 end
 
-"""
-Choose one root route per supplied arterial territory before mutating the tree.
+"""Assign globally unique deterministic serials after parallel root planning."""
+function _reserial_planned_root_candidate_groups!(
+        candidate_groups::Vector{Vector{_PlannedRootCandidate}},
+        previous_serial::Int=0)
+    serial = previous_serial
+    for candidates in candidate_groups
+        for position in eachindex(candidates)
+            candidate = candidates[position]
+            serial += 1
+            candidates[position] = _PlannedRootCandidate(
+                serial,
+                candidate.anchor,
+                candidate.path_points,
+                candidate.radius_cm,
+                candidate.objective,
+                candidate.terminal_count,
+                candidate.fixed_ancestor_segments)
+        end
+    end
+    return serial
+end
 
-The search is an exact, deterministic branch-and-bound over the small set of
-anatomical source territories. It minimizes the summed normalized minimum-work
-objective subject to pairwise finite-radius capsule exclusion. Consequently,
-whether a source can be connected does not depend on dictionary or insertion
-order.
 """
+Choose one root route per supplied vascular territory before mutating the tree.
+
+The candidate conflict graph is constructed once from radius-inflated AABB
+broad-phase pairs. CUDA may conservatively screen that sparse pair list, but
+every positive is rechecked by the exact Float64 capsule predicate. With no
+choice-dependent fixed-capacity constraint, connected components of the exact
+territory conflict graph are independent optimization problems. Deterministic
+branch-and-bound is therefore exact on each component instead of exponential
+in the total number of anatomical source territories.
+"""
+function _planned_root_candidate_conflict_graph(
+        candidate_groups::Vector{Vector{_PlannedRootCandidate}};
+        use_gpu::Bool=false,
+        gpu_device_count::Int=1,
+        gpu_minimum_pairs::Int=512,
+        relative_tolerance::Float64=1.0e-9,
+        allow_shared_fixed_xcat_rebase::Bool=false)
+    group_count = length(candidate_groups)
+    candidate_ids_by_group = [Int[] for _ in 1:group_count]
+    candidates = _PlannedRootCandidate[]
+    candidate_group = Int[]
+    for group in eachindex(candidate_groups)
+        for candidate in candidate_groups[group]
+            push!(candidates, candidate)
+            push!(candidate_group, group)
+            push!(candidate_ids_by_group[group], length(candidates))
+        end
+    end
+    candidate_count = length(candidates)
+    adjacency = [BitSet() for _ in 1:candidate_count]
+    candidate_count <= 1 && return (
+        candidates=candidates,
+        candidate_ids_by_group=candidate_ids_by_group,
+        candidate_group=candidate_group,
+        adjacency=adjacency,
+        group_adjacency=[BitSet() for _ in 1:group_count],
+        audit=(valid=true, candidate_count=candidate_count,
+            broad_phase_pairs=0, gpu_screened_pairs=0,
+            gpu_positive_pairs=0, cpu_exact_pairs=0,
+            exact_conflict_pairs=0, direct_anchor_conflict_pairs=0,
+            rebasable_shared_fixed_pairs=0, backend=:trivial))
+
+    bounds = Vector{NamedTuple{(:lo, :hi), Tuple{
+        SVector{3, Float64}, SVector{3, Float64}}}}(
+            undef, candidate_count)
+    for candidate_id in 1:candidate_count
+        candidate = candidates[candidate_id]
+        lo, hi = _growth_proposal_aabb(
+            candidate.anchor, candidate.path_points, candidate.radius_cm)
+        bounds[candidate_id] = (lo=lo, hi=hi)
+    end
+
+    pair_first = Int32[]
+    pair_second = Int32[]
+    direct_anchor_conflict_pairs = 0
+    rebasable_shared_fixed_pairs = 0
+
+    # Mutable-anchor identity is a topological constraint, not a geometric
+    # broad-phase condition. Continuous ports on one segment can have disjoint
+    # AABBs, so enumerate shared segment/vertex buckets before the sweep.
+    mutable_anchor_buckets = Dict{Tuple{Symbol, Int}, Vector{Int}}()
+    for candidate_id in eachindex(candidates)
+        anchor = candidates[candidate_id].anchor
+        key = anchor.segment == 0 ?
+            (:vertex, anchor.vertex) : (:segment, anchor.segment)
+        push!(get!(mutable_anchor_buckets, key, Int[]), candidate_id)
+    end
+    for candidate_ids in values(mutable_anchor_buckets)
+        length(candidate_ids) <= 1 && continue
+        for first_position in 1:(length(candidate_ids) - 1)
+            first = candidate_ids[first_position]
+            for second_position in (first_position + 1):length(candidate_ids)
+                second = candidate_ids[second_position]
+                candidate_group[first] == candidate_group[second] && continue
+                segment = candidates[first].anchor.segment
+                rebasable_fixed_segment =
+                    allow_shared_fixed_xcat_rebase && segment != 0 &&
+                    segment in candidates[first].fixed_ancestor_segments &&
+                    segment in candidates[second].fixed_ancestor_segments &&
+                    norm(candidates[first].anchor.point -
+                         candidates[second].anchor.point) >
+                        DEGENERATE_SEGMENT_LENGTH_CM
+                if rebasable_fixed_segment
+                    rebasable_shared_fixed_pairs += 1
+                else
+                    push!(adjacency[first], second)
+                    push!(adjacency[second], first)
+                    direct_anchor_conflict_pairs += 1
+                end
+            end
+        end
+    end
+
+    order = sort(collect(1:candidate_count); by=candidate_id ->
+        (bounds[candidate_id].lo[1], candidate_id))
+    for first_position in 1:(candidate_count - 1)
+        first = order[first_position]
+        first_bounds = bounds[first]
+        for second_position in (first_position + 1):candidate_count
+            second = order[second_position]
+            second_bounds = bounds[second]
+            second_bounds.lo[1] > first_bounds.hi[1] && break
+            candidate_group[first] == candidate_group[second] && continue
+            second in adjacency[first] && continue
+            (second_bounds.lo[2] > first_bounds.hi[2] ||
+             first_bounds.lo[2] > second_bounds.hi[2] ||
+             second_bounds.lo[3] > first_bounds.hi[3] ||
+             first_bounds.lo[3] > second_bounds.hi[3]) && continue
+            ordered_first, ordered_second = minmax(first, second)
+            push!(pair_first, Int32(ordered_first))
+            push!(pair_second, Int32(ordered_second))
+        end
+    end
+    geometry_pair_count = length(pair_first)
+    use_sparse_gpu = use_gpu && gpu_available() &&
+        geometry_pair_count >= gpu_minimum_pairs
+    gpu_flags = if use_sparse_gpu
+        components = [[(
+            start=candidate.anchor.point,
+            path=candidate.path_points,
+            radius=candidate.radius_cm,
+        )] for candidate in candidates]
+        inputs = _planned_variable_radius_gpu_inputs(components)
+        _gpu_variable_radius_conflict_pairs(
+            pair_first, pair_second, inputs...;
+            relative_tolerance=relative_tolerance,
+            gpu_device_count=gpu_device_count)
+    else
+        trues(geometry_pair_count)
+    end
+    gpu_positive_pairs = use_sparse_gpu ? count(gpu_flags) : 0
+    cpu_exact_pairs = 0
+    exact_geometry_conflicts = 0
+    for pair in eachindex(pair_first)
+        gpu_flags[pair] || continue
+        first = Int(pair_first[pair])
+        second = Int(pair_second[pair])
+        cpu_exact_pairs += 1
+        _planned_root_candidates_overlap(
+            candidates[first], candidates[second];
+            relative_tolerance=relative_tolerance,
+            allow_shared_fixed_xcat_rebase=
+                allow_shared_fixed_xcat_rebase) || continue
+        push!(adjacency[first], second)
+        push!(adjacency[second], first)
+        exact_geometry_conflicts += 1
+    end
+
+    group_adjacency = [BitSet() for _ in 1:group_count]
+    for first in 1:candidate_count
+        first_group = candidate_group[first]
+        for second in adjacency[first]
+            second <= first && continue
+            second_group = candidate_group[second]
+            first_group == second_group && continue
+            push!(group_adjacency[first_group], second_group)
+            push!(group_adjacency[second_group], first_group)
+        end
+    end
+    return (
+        candidates=candidates,
+        candidate_ids_by_group=candidate_ids_by_group,
+        candidate_group=candidate_group,
+        adjacency=adjacency,
+        group_adjacency=group_adjacency,
+        audit=(
+            valid=true,
+            candidate_count=candidate_count,
+            broad_phase_pairs=
+                direct_anchor_conflict_pairs + geometry_pair_count,
+            gpu_screened_pairs=use_sparse_gpu ? geometry_pair_count : 0,
+            gpu_positive_pairs=gpu_positive_pairs,
+            cpu_exact_pairs=cpu_exact_pairs,
+            exact_conflict_pairs=
+                direct_anchor_conflict_pairs + exact_geometry_conflicts,
+            direct_anchor_conflict_pairs=direct_anchor_conflict_pairs,
+            rebasable_shared_fixed_pairs=rebasable_shared_fixed_pairs,
+            backend=use_sparse_gpu ?
+                :single_gpu_sparse_pair_screen_cpu_exact_positive :
+                :cpu_sweep_exact,
+        ),
+    )
+end
+
+function _planned_root_group_components(group_adjacency::Vector{BitSet})
+    group_count = length(group_adjacency)
+    seen = falses(group_count)
+    components = Vector{Vector{Int}}()
+    for seed in 1:group_count
+        seen[seed] && continue
+        component = Int[]
+        stack = Int[seed]
+        seen[seed] = true
+        while !isempty(stack)
+            group = pop!(stack)
+            push!(component, group)
+            for neighbor in group_adjacency[group]
+                seen[neighbor] && continue
+                seen[neighbor] = true
+                push!(stack, neighbor)
+            end
+        end
+        sort!(component)
+        push!(components, component)
+    end
+    sort!(components; by=first)
+    return components
+end
+
+"""Find one pairwise-feasible assignment without optimizing its objective."""
+function _planned_first_feasible_root_component!(
+        selected_ids::Vector{Int}, component::Vector{Int},
+        conflict_graph, active::BitVector)
+    group_count = length(conflict_graph.candidate_ids_by_group)
+    candidate_count = length(conflict_graph.candidates)
+    assigned = falses(group_count)
+    blocked_count = zeros(Int, candidate_count)
+    available_count = zeros(Int, group_count)
+    constraint_weight = zeros(Int, group_count)
+    for group in component
+        for candidate_id in conflict_graph.candidate_ids_by_group[group]
+            active[candidate_id] || continue
+            available_count[group] += 1
+            for neighbor in conflict_graph.adjacency[candidate_id]
+                active[neighbor] && (constraint_weight[group] += 1)
+            end
+        end
+        available_count[group] > 0 || return (
+            valid=false, search_nodes=0, conflict_prunes=0,
+            forward_prunes=0)
+    end
+
+    search_nodes = Ref(0)
+    conflict_prunes = Ref(0)
+    forward_prunes = Ref(0)
+    function search(depth::Int)
+        search_nodes[] += 1
+        depth > length(component) && return true
+        group = 0
+        best_available = typemax(Int)
+        best_weight = typemin(Int)
+        for possible_group in component
+            assigned[possible_group] && continue
+            available = available_count[possible_group]
+            weight = constraint_weight[possible_group]
+            if group == 0 || available < best_available ||
+                    (available == best_available && weight > best_weight) ||
+                    (available == best_available && weight == best_weight &&
+                     possible_group < group)
+                group = possible_group
+                best_available = available
+                best_weight = weight
+            end
+        end
+        group != 0 || error(
+            "feasible root search lost an unassigned group")
+        for candidate_id in conflict_graph.candidate_ids_by_group[group]
+            active[candidate_id] || continue
+            if blocked_count[candidate_id] != 0
+                conflict_prunes[] += 1
+                continue
+            end
+            selected_ids[group] = candidate_id
+            assigned[group] = true
+            forward_ok = true
+            for neighbor in conflict_graph.adjacency[candidate_id]
+                active[neighbor] || continue
+                neighbor_group = conflict_graph.candidate_group[neighbor]
+                if blocked_count[neighbor] == 0
+                    available_count[neighbor_group] -= 1
+                    !assigned[neighbor_group] &&
+                        available_count[neighbor_group] == 0 &&
+                        (forward_ok = false)
+                end
+                blocked_count[neighbor] += 1
+            end
+            found = forward_ok && search(depth + 1)
+            !forward_ok && (forward_prunes[] += 1)
+            for neighbor in conflict_graph.adjacency[candidate_id]
+                active[neighbor] || continue
+                blocked_count[neighbor] -= 1
+                if blocked_count[neighbor] == 0
+                    available_count[
+                        conflict_graph.candidate_group[neighbor]] += 1
+                end
+            end
+            assigned[group] = false
+            found && return true
+            selected_ids[group] = 0
+        end
+        return false
+    end
+    valid = search(1)
+    return (valid=valid, search_nodes=search_nodes[],
+        conflict_prunes=conflict_prunes[],
+        forward_prunes=forward_prunes[])
+end
+
+@inline function _planned_root_component_objective(
+        selected_ids::Vector{Int}, component::Vector{Int},
+        objective_units::Vector{T}) where {T<:Integer}
+    total = zero(T)
+    for group in component
+        candidate_id = selected_ids[group]
+        candidate_id != 0 || error(
+            "root objective received an unassigned territory")
+        total += objective_units[candidate_id]
+    end
+    return total
+end
+
+"""Deterministic feasible 1- and 2-territory objective descent."""
+function _planned_improve_feasible_root_assignment!(
+        selected_ids::Vector{Int}, conflict_graph, active::BitVector,
+        objective_units::Vector{T}, group_adjacency::Vector{BitSet}) where
+        {T<:Integer}
+    selected = falses(length(conflict_graph.candidates))
+    for candidate_id in selected_ids
+        candidate_id != 0 || error(
+            "root local descent requires a complete feasible assignment")
+        selected[candidate_id] = true
+    end
+    compatible_with_selected(candidate_id::Int) = all(
+        neighbor -> !selected[neighbor],
+        conflict_graph.adjacency[candidate_id])
+
+    single_switches = 0
+    changed = true
+    while changed
+        changed = false
+        for group in eachindex(selected_ids)
+            current = selected_ids[group]
+            selected[current] = false
+            replacement = current
+            for candidate_id in conflict_graph.candidate_ids_by_group[group]
+                active[candidate_id] || continue
+                objective_units[candidate_id] <
+                    objective_units[replacement] || continue
+                compatible_with_selected(candidate_id) || continue
+                replacement = candidate_id
+            end
+            selected_ids[group] = replacement
+            selected[replacement] = true
+            if replacement != current
+                single_switches += 1
+                changed = true
+            end
+        end
+    end
+
+    pair_switches = 0
+    changed = true
+    while changed
+        changed = false
+        for first_group in eachindex(selected_ids)
+            for second_group in group_adjacency[first_group]
+                second_group > first_group || continue
+                first_current = selected_ids[first_group]
+                second_current = selected_ids[second_group]
+                current_sum = objective_units[first_current] +
+                    objective_units[second_current]
+                selected[first_current] = false
+                selected[second_current] = false
+                best_first = first_current
+                best_second = second_current
+                best_sum = current_sum
+                for first_id in
+                        conflict_graph.candidate_ids_by_group[first_group]
+                    active[first_id] || continue
+                    compatible_with_selected(first_id) || continue
+                    objective_units[first_id] < best_sum || continue
+                    for second_id in
+                            conflict_graph.candidate_ids_by_group[second_group]
+                        active[second_id] || continue
+                        trial_sum = objective_units[first_id] +
+                            objective_units[second_id]
+                        trial_sum < best_sum || continue
+                        second_id in conflict_graph.adjacency[first_id] &&
+                            continue
+                        compatible_with_selected(second_id) || continue
+                        best_first = first_id
+                        best_second = second_id
+                        best_sum = trial_sum
+                    end
+                end
+                selected_ids[first_group] = best_first
+                selected_ids[second_group] = best_second
+                selected[best_first] = true
+                selected[best_second] = true
+                if best_sum < current_sum
+                    pair_switches += 1
+                    changed = true
+                end
+            end
+        end
+    end
+    return (single_switches=single_switches,
+        pair_switches=pair_switches)
+end
+
+"""
+Optimize a component by branching on conflicting cheapest alternatives.
+
+If two current group minima conflict, every feasible descendant must exclude
+at least one. The two exclusion branches are exhaustive. A deterministic node
+limit makes this an anytime upper-bound improver; `truncated=false` certifies
+the exact component optimum.
+"""
+function _planned_conflict_branch_root_component!(
+        seed_ids::Vector{Int}, component::Vector{Int}, conflict_graph,
+        active::BitVector, objective_units::Vector{T};
+        maximum_nodes::Int=typemax(Int)) where {T<:Integer}
+    maximum_nodes >= 1 || error(
+        "maximum root conflict-branch nodes must be positive")
+    allowed = copy(active)
+    group_count = length(conflict_graph.candidate_ids_by_group)
+    minimum_id = zeros(Int, group_count)
+    replacement_delta = fill(zero(T), group_count)
+    missing_replacement = falses(group_count)
+    forward_residual = fill(zero(T), group_count)
+    reverse_residual = fill(zero(T), group_count)
+    best_ids = copy(seed_ids)
+    best_objective = Ref(_planned_root_component_objective(
+        seed_ids, component, objective_units))
+    search_nodes = Ref(0)
+    objective_prunes = Ref(0)
+    infeasible_prunes = Ref(0)
+    truncated = Ref(false)
+
+    function search()
+        search_nodes[] += 1
+        if search_nodes[] > maximum_nodes
+            truncated[] = true
+            return
+        end
+        floor = zero(T)
+        for group in component
+            first_id = 0
+            second_id = 0
+            for candidate_id in conflict_graph.candidate_ids_by_group[group]
+                allowed[candidate_id] || continue
+                if first_id == 0
+                    first_id = candidate_id
+                else
+                    second_id = candidate_id
+                    break
+                end
+            end
+            if first_id == 0
+                infeasible_prunes[] += 1
+                return
+            end
+            minimum_id[group] = first_id
+            floor += objective_units[first_id]
+            missing_replacement[group] = second_id == 0
+            replacement_delta[group] = second_id == 0 ? zero(T) :
+                objective_units[second_id] - objective_units[first_id]
+        end
+        if floor >= best_objective[]
+            objective_prunes[] += 1
+            return
+        end
+        slack = best_objective[] - floor
+        for group in component
+            missing_replacement[group] &&
+                (replacement_delta[group] = slack)
+            forward_residual[group] = replacement_delta[group]
+            reverse_residual[group] = replacement_delta[group]
+        end
+
+        conflict_count = 0
+        branch_first = 0
+        branch_second = 0
+        branch_penalty = zero(T)
+        forward_penalty = zero(T)
+        for first_position in 1:(length(component) - 1)
+            first_group = component[first_position]
+            first_id = minimum_id[first_group]
+            for second_position in (first_position + 1):length(component)
+                second_group = component[second_position]
+                second_id = minimum_id[second_group]
+                second_id in conflict_graph.adjacency[first_id] || continue
+                conflict_count += 1
+                penalty = min(replacement_delta[first_group],
+                    replacement_delta[second_group])
+                if branch_first == 0 || penalty > branch_penalty ||
+                        (penalty == branch_penalty &&
+                         (first_group, second_group) <
+                         (branch_first, branch_second))
+                    branch_first = first_group
+                    branch_second = second_group
+                    branch_penalty = penalty
+                end
+                allocation = min(forward_residual[first_group],
+                    forward_residual[second_group])
+                forward_penalty += allocation
+                forward_residual[first_group] -= allocation
+                forward_residual[second_group] -= allocation
+            end
+        end
+        if conflict_count == 0
+            best_objective[] = floor
+            for group in component
+                best_ids[group] = minimum_id[group]
+            end
+            return
+        end
+
+        reverse_penalty = zero(T)
+        for first_position in length(component):-1:2
+            first_group = component[first_position]
+            first_id = minimum_id[first_group]
+            for second_position in (first_position - 1):-1:1
+                second_group = component[second_position]
+                second_id = minimum_id[second_group]
+                second_id in conflict_graph.adjacency[first_id] || continue
+                allocation = min(reverse_residual[first_group],
+                    reverse_residual[second_group])
+                reverse_penalty += allocation
+                reverse_residual[first_group] -= allocation
+                reverse_residual[second_group] -= allocation
+            end
+        end
+        floor + max(forward_penalty, reverse_penalty) < best_objective[] ||
+            begin
+                objective_prunes[] += 1
+                return
+            end
+
+        first_id = minimum_id[branch_first]
+        second_id = minimum_id[branch_second]
+        first_delta = replacement_delta[branch_first]
+        second_delta = replacement_delta[branch_second]
+        if (second_delta, branch_second) < (first_delta, branch_first)
+            first_id, second_id = second_id, first_id
+        end
+        allowed[first_id] = false
+        search()
+        allowed[first_id] = true
+        truncated[] && return
+        allowed[second_id] = false
+        search()
+        allowed[second_id] = true
+    end
+
+    search()
+    return (best_ids=best_ids, best_objective=best_objective[],
+        search_nodes=search_nodes[], objective_prunes=objective_prunes[],
+        infeasible_prunes=infeasible_prunes[], truncated=truncated[])
+end
+
+"""Improve a feasible assignment with deterministic exact local subproblems."""
+function _planned_root_neighborhood_descent!(
+        selected_ids::Vector{Int}, components::Vector{Vector{Int}},
+        group_adjacency::Vector{BitSet}, conflict_graph,
+        active::BitVector, objective_units::Vector{T};
+        passes::Int=2, maximum_nodes_per_neighborhood::Int=65_536) where
+        {T<:Integer}
+    passes >= 0 || error("root neighborhood passes must be nonnegative")
+    maximum_nodes_per_neighborhood >= 1 || error(
+        "root neighborhood node limit must be positive")
+    improvements = 0
+    truncated_neighborhoods = 0
+    search_nodes = 0
+    for _ in 1:passes
+        changed = false
+        for component in components, center in component
+            neighborhood = sort!(collect(union(
+                BitSet((center,)), group_adjacency[center])))
+            neighborhood_set = BitSet(neighborhood)
+            local_active = copy(active)
+            for group in neighborhood
+                for candidate_id in
+                        conflict_graph.candidate_ids_by_group[group]
+                    local_active[candidate_id] || continue
+                    blocked_outside = false
+                    for neighbor in conflict_graph.adjacency[candidate_id]
+                        neighbor_group =
+                            conflict_graph.candidate_group[neighbor]
+                        neighbor_group in neighborhood_set && continue
+                        if selected_ids[neighbor_group] == neighbor
+                            blocked_outside = true
+                            break
+                        end
+                    end
+                    blocked_outside && (local_active[candidate_id] = false)
+                end
+            end
+            all(group -> any(candidate_id -> local_active[candidate_id],
+                    conflict_graph.candidate_ids_by_group[group]),
+                neighborhood) || error(
+                "feasible root assignment lost a local candidate domain")
+            old_objective = _planned_root_component_objective(
+                selected_ids, neighborhood, objective_units)
+            result = _planned_conflict_branch_root_component!(
+                selected_ids, neighborhood, conflict_graph, local_active,
+                objective_units;
+                maximum_nodes=maximum_nodes_per_neighborhood)
+            search_nodes += result.search_nodes
+            result.truncated && (truncated_neighborhoods += 1)
+            result.best_objective < old_objective || continue
+            for group in neighborhood
+                selected_ids[group] = result.best_ids[group]
+            end
+            improvements += 1
+            changed = true
+        end
+        changed || break
+    end
+    return (improvements=improvements,
+        truncated_neighborhoods=truncated_neighborhoods,
+        search_nodes=search_nodes)
+end
+
+"""
+Lower-bound a root component with two independently valid packing duals.
+
+The cheapest active candidate of each group defines a baseline. Every conflict
+between two baseline candidates forces at least one endpoint group to change.
+The fractional packing uses per-group replacement costs as dual capacities.
+The pair packing uses exact two-group compatible minima on vertex-disjoint
+baseline-conflict edges. Either construction is an admissible lower bound;
+their maximum is therefore admissible too.
+"""
+function _planned_root_component_packing_lower_bound(
+        selected_ids::Vector{Int}, component::Vector{Int},
+        conflict_graph, active::BitVector,
+        objective_units::Vector{T}) where {T<:Integer}
+    group_count = length(conflict_graph.candidate_ids_by_group)
+    baseline_id = zeros(Int, group_count)
+    replacement_delta = fill(zero(T), group_count)
+    missing_replacement = falses(group_count)
+    floor = zero(T)
+    for group in component
+        first_id = 0
+        second_id = 0
+        for candidate_id in conflict_graph.candidate_ids_by_group[group]
+            active[candidate_id] || continue
+            if first_id == 0
+                first_id = candidate_id
+            else
+                second_id = candidate_id
+                break
+            end
+        end
+        first_id != 0 || error(
+            "root lower bound received an empty active domain")
+        baseline_id[group] = first_id
+        floor += objective_units[first_id]
+        missing_replacement[group] = second_id == 0
+        replacement_delta[group] = second_id == 0 ? zero(T) :
+            objective_units[second_id] - objective_units[first_id]
+    end
+    upper = _planned_root_component_objective(
+        selected_ids, component, objective_units)
+    upper >= floor || error(
+        "feasible root objective is below its unconstrained floor")
+    cap = upper - floor
+    for group in component
+        missing_replacement[group] && (replacement_delta[group] = cap)
+    end
+
+    baseline_pairs = Tuple{Int, Int}[]
+    pair_penalty_edges = Tuple{T, Int, Int}[]
+    for first_position in 1:(length(component) - 1)
+        first_group = component[first_position]
+        first_id = baseline_id[first_group]
+        for second_position in (first_position + 1):length(component)
+            second_group = component[second_position]
+            second_id = baseline_id[second_group]
+            second_id in conflict_graph.adjacency[first_id] || continue
+            push!(baseline_pairs, (first_group, second_group))
+            pair_found = false
+            pair_minimum = zero(T)
+            for first_candidate in
+                    conflict_graph.candidate_ids_by_group[first_group]
+                active[first_candidate] || continue
+                for second_candidate in
+                        conflict_graph.candidate_ids_by_group[second_group]
+                    active[second_candidate] || continue
+                    second_candidate in
+                        conflict_graph.adjacency[first_candidate] && continue
+                    pair_sum = objective_units[first_candidate] +
+                        objective_units[second_candidate]
+                    if !pair_found || pair_sum < pair_minimum
+                        pair_minimum = pair_sum
+                        pair_found = true
+                    end
+                end
+            end
+            pair_found || error(
+                "arc-consistent root groups have no compatible pair")
+            pair_penalty = pair_minimum -
+                objective_units[first_id] - objective_units[second_id]
+            push!(pair_penalty_edges,
+                (pair_penalty, first_group, second_group))
+        end
+    end
+
+    forward_residual = copy(replacement_delta)
+    forward_penalty = zero(T)
+    for (first_group, second_group) in baseline_pairs
+        allocation = min(forward_residual[first_group],
+            forward_residual[second_group])
+        forward_penalty += allocation
+        forward_residual[first_group] -= allocation
+        forward_residual[second_group] -= allocation
+    end
+    reverse_residual = copy(replacement_delta)
+    reverse_penalty = zero(T)
+    for (first_group, second_group) in Iterators.reverse(baseline_pairs)
+        allocation = min(reverse_residual[first_group],
+            reverse_residual[second_group])
+        reverse_penalty += allocation
+        reverse_residual[first_group] -= allocation
+        reverse_residual[second_group] -= allocation
+    end
+    fractional_bound = floor + max(forward_penalty, reverse_penalty)
+
+    sort!(pair_penalty_edges; by=edge ->
+        (edge[1], -edge[2], -edge[3]), rev=true)
+    matched = falses(group_count)
+    pair_penalty = zero(T)
+    pair_matching_edges = 0
+    for (penalty, first_group, second_group) in pair_penalty_edges
+        matched[first_group] && continue
+        matched[second_group] && continue
+        matched[first_group] = true
+        matched[second_group] = true
+        pair_penalty += penalty
+        pair_matching_edges += 1
+    end
+    pair_bound = floor + pair_penalty
+    lower_bound = max(fractional_bound, pair_bound)
+    lower_bound <= upper || error(
+        "root packing lower bound exceeds a feasible upper bound")
+    return (lower_bound=lower_bound, upper_bound=upper,
+        unconstrained_floor=floor,
+        baseline_conflicts=length(baseline_pairs),
+        pair_matching_edges=pair_matching_edges,
+        fractional_bound=fractional_bound,
+        pair_bound=pair_bound)
+end
+
+function _planned_integer_relative_gap_ppm(
+        upper::Integer, lower::Integer)
+    upper >= lower || error(
+        "root objective upper bound must not be below its lower bound")
+    upper == lower && return 0
+    lower > 0 || return typemax(Int)
+    gap = cld((BigInt(upper) - BigInt(lower)) * BigInt(1_000_000),
+        BigInt(lower))
+    return gap > typemax(Int) ? typemax(Int) : Int(gap)
+end
+
+"""Construct and certify a bounded-gap exact-geometry root assignment."""
+function _planned_solve_root_components_with_certified_gap!(
+        selected_ids::Vector{Int}, components::Vector{Vector{Int}},
+        conflict_graph, active::BitVector,
+        objective_units::Vector{T}, group_adjacency::Vector{BitSet};
+        maximum_relative_gap_ppm::Int,
+        neighborhood_passes::Int,
+        neighborhood_node_limit::Int,
+        global_node_limit::Int) where {T<:Integer}
+    maximum_relative_gap_ppm > 0 || error(
+        "certified root gap must be positive in bounded mode")
+    first_feasible_nodes = 0
+    conflict_prunes = 0
+    forward_prunes = 0
+    for component in components
+        result = _planned_first_feasible_root_component!(
+            selected_ids, component, conflict_graph, active)
+        first_feasible_nodes += result.search_nodes
+        conflict_prunes += result.conflict_prunes
+        forward_prunes += result.forward_prunes
+        result.valid || return (valid=false, certified=false,
+            search_nodes=first_feasible_nodes, objective_prunes=0,
+            conflict_prunes=conflict_prunes,
+            forward_prunes=forward_prunes)
+    end
+
+    improvement = _planned_improve_feasible_root_assignment!(
+        selected_ids, conflict_graph, active, objective_units,
+        group_adjacency)
+    neighborhood = _planned_root_neighborhood_descent!(
+        selected_ids, components, group_adjacency, conflict_graph,
+        active, objective_units;
+        passes=neighborhood_passes,
+        maximum_nodes_per_neighborhood=neighborhood_node_limit)
+    post_neighborhood_improvement =
+        _planned_improve_feasible_root_assignment!(
+            selected_ids, conflict_graph, active, objective_units,
+            group_adjacency)
+
+    function bounds()
+        lower = zero(T)
+        upper = zero(T)
+        unconstrained_floor = zero(T)
+        baseline_conflicts = 0
+        pair_matching_edges = 0
+        fractional_bound = zero(T)
+        pair_bound = zero(T)
+        for component in components
+            component_bound =
+                _planned_root_component_packing_lower_bound(
+                    selected_ids, component, conflict_graph, active,
+                    objective_units)
+            lower += component_bound.lower_bound
+            upper += component_bound.upper_bound
+            unconstrained_floor += component_bound.unconstrained_floor
+            baseline_conflicts += component_bound.baseline_conflicts
+            pair_matching_edges += component_bound.pair_matching_edges
+            fractional_bound += component_bound.fractional_bound
+            pair_bound += component_bound.pair_bound
+        end
+        return (lower=lower, upper=upper,
+            unconstrained_floor=unconstrained_floor,
+            baseline_conflicts=baseline_conflicts,
+            pair_matching_edges=pair_matching_edges,
+            fractional_bound=fractional_bound,
+            pair_bound=pair_bound,
+            gap_ppm=_planned_integer_relative_gap_ppm(upper, lower))
+    end
+    certificate = bounds()
+    global_search_nodes = 0
+    global_objective_prunes = 0
+    global_infeasible_prunes = 0
+    global_search_truncated = false
+    exact_minimum = certificate.upper == certificate.lower
+    if certificate.gap_ppm > maximum_relative_gap_ppm
+        exact_minimum = true
+        for component in components
+            result = _planned_conflict_branch_root_component!(
+                selected_ids, component, conflict_graph, active,
+                objective_units; maximum_nodes=global_node_limit)
+            for group in component
+                selected_ids[group] = result.best_ids[group]
+            end
+            global_search_nodes += result.search_nodes
+            global_objective_prunes += result.objective_prunes
+            global_infeasible_prunes += result.infeasible_prunes
+            global_search_truncated |= result.truncated
+            exact_minimum &= !result.truncated
+        end
+        certificate = bounds()
+        if exact_minimum
+            certificate = merge(certificate, (
+                lower=certificate.upper, gap_ppm=0))
+        end
+    end
+    return (valid=true,
+        certified=certificate.gap_ppm <= maximum_relative_gap_ppm,
+        exact_minimum=exact_minimum,
+        search_nodes=first_feasible_nodes + neighborhood.search_nodes +
+            global_search_nodes,
+        first_feasible_nodes=first_feasible_nodes,
+        conflict_prunes=conflict_prunes,
+        forward_prunes=forward_prunes,
+        objective_prunes=global_objective_prunes,
+        infeasible_prunes=global_infeasible_prunes,
+        single_switches=improvement.single_switches +
+            post_neighborhood_improvement.single_switches,
+        pair_switches=improvement.pair_switches +
+            post_neighborhood_improvement.pair_switches,
+        neighborhood_improvements=neighborhood.improvements,
+        neighborhood_search_nodes=neighborhood.search_nodes,
+        truncated_neighborhoods=neighborhood.truncated_neighborhoods,
+        global_search_nodes=global_search_nodes,
+        global_search_truncated=global_search_truncated,
+        objective_lower_bound_units=certificate.lower,
+        objective_upper_bound_units=certificate.upper,
+        unconstrained_floor_units=certificate.unconstrained_floor,
+        fractional_packing_bound_units=certificate.fractional_bound,
+        pair_packing_bound_units=certificate.pair_bound,
+        baseline_conflicts=certificate.baseline_conflicts,
+        pair_matching_edges=certificate.pair_matching_edges,
+        certified_relative_gap_ppm=certificate.gap_ppm)
+end
+
+@inline function _planned_float64_binary_integer(value::Float64)
+    value == 0.0 && return (mantissa=UInt64(0), exponent=0)
+    bits = reinterpret(UInt64, value)
+    fraction_mask = (UInt64(1) << 52) - UInt64(1)
+    fraction = bits & fraction_mask
+    exponent_bits = (bits >> 52) & UInt64(0x7ff)
+    if exponent_bits == 0
+        return (mantissa=fraction, exponent=-1074)
+    end
+    return (
+        mantissa=(UInt64(1) << 52) | fraction,
+        exponent=Int(exponent_bits) - 1023 - 52,
+    )
+end
+
+"""Represent every Float64 root objective as an exact common-scale integer."""
+function _planned_exact_root_objective_units(conflict_graph)
+    terms = [_planned_float64_binary_integer(candidate.objective)
+             for candidate in conflict_graph.candidates]
+    nonzero_exponents = [term.exponent for term in terms
+                         if term.mantissa != 0]
+    common_exponent = isempty(nonzero_exponents) ? 0 :
+        minimum(nonzero_exponents)
+    big_units = Vector{BigInt}(undef, length(terms))
+    for index in eachindex(terms)
+        term = terms[index]
+        big_units[index] = term.mantissa == 0 ? BigInt(0) :
+            BigInt(term.mantissa) << (term.exponent - common_exponent)
+    end
+    maximum_total = BigInt(0)
+    for candidate_ids in conflict_graph.candidate_ids_by_group
+        group_maximum = BigInt(0)
+        for candidate_id in candidate_ids
+            big_units[candidate_id] > group_maximum &&
+                (group_maximum = big_units[candidate_id])
+        end
+        maximum_total += group_maximum
+    end
+    if maximum_total <= BigInt(typemax(UInt128))
+        return (
+            units=UInt128[UInt128(value) for value in big_units],
+            common_exponent=common_exponent,
+            backend=:exact_binary_uint128,
+        )
+    end
+    return (
+        units=big_units,
+        common_exponent=common_exponent,
+        backend=:exact_binary_bigint,
+    )
+end
+
+function _planned_active_conflicts_subset(
+        first_id::Int, second_id::Int,
+        adjacency::Vector{BitSet}, active::BitVector)
+    for neighbor in adjacency[first_id]
+        active[neighbor] || continue
+        neighbor in adjacency[second_id] || return false
+    end
+    return true
+end
+
+"""
+Delete only alternatives proved irrelevant by binary-constraint logic.
+
+Dominance replaces a route by a no-more-expensive route with a subset of its
+active conflicts. Arc consistency deletes a route that has no compatible
+alternative in one neighboring territory. Both transformations preserve the
+exact feasible optimum and are iterated because one deletion may prove
+another.
+"""
+function _planned_reduce_root_candidates!(
+        active::BitVector, conflict_graph, objective_units;
+        capacity_sensitive::Bool=false)
+    dominated = 0
+    arc_inconsistent = 0
+    changed = true
+    while changed
+        changed = false
+        for candidate_ids in conflict_graph.candidate_ids_by_group
+            for second_id in candidate_ids
+                active[second_id] || continue
+                second = conflict_graph.candidates[second_id]
+                for first_id in candidate_ids
+                    first_id == second_id && continue
+                    active[first_id] || continue
+                    first = conflict_graph.candidates[first_id]
+                    objective_units[first_id] <=
+                        objective_units[second_id] || continue
+                    (objective_units[first_id] <
+                            objective_units[second_id] ||
+                     first.serial < second.serial) || continue
+                    capacity_sensitive &&
+                        first.fixed_ancestor_segments !=
+                            second.fixed_ancestor_segments && continue
+                    _planned_active_conflicts_subset(
+                        first_id, second_id,
+                        conflict_graph.adjacency, active) || continue
+                    active[second_id] = false
+                    dominated += 1
+                    changed = true
+                    break
+                end
+            end
+        end
+        for candidate_ids in conflict_graph.candidate_ids_by_group
+            any(candidate_id -> active[candidate_id], candidate_ids) ||
+                return (valid=false, dominated=dominated,
+                    arc_inconsistent=arc_inconsistent)
+        end
+        for (group, candidate_ids) in
+                enumerate(conflict_graph.candidate_ids_by_group)
+            for candidate_id in candidate_ids
+                active[candidate_id] || continue
+                supported_everywhere = true
+                for other_group in conflict_graph.group_adjacency[group]
+                    supported = false
+                    for other_id in
+                            conflict_graph.candidate_ids_by_group[other_group]
+                        active[other_id] || continue
+                        other_id in conflict_graph.adjacency[candidate_id] &&
+                            continue
+                        supported = true
+                        break
+                    end
+                    if !supported
+                        supported_everywhere = false
+                        break
+                    end
+                end
+                supported_everywhere && continue
+                active[candidate_id] = false
+                arc_inconsistent += 1
+                changed = true
+            end
+            any(candidate_id -> active[candidate_id], candidate_ids) ||
+                return (valid=false, dominated=dominated,
+                    arc_inconsistent=arc_inconsistent)
+        end
+    end
+    return (valid=true, dominated=dominated,
+        arc_inconsistent=arc_inconsistent)
+end
+
+function _planned_active_root_group_adjacency(
+        conflict_graph, active::BitVector)
+    group_adjacency = [BitSet() for _ in
+                       conflict_graph.candidate_ids_by_group]
+    for first_id in eachindex(conflict_graph.candidates)
+        active[first_id] || continue
+        first_group = conflict_graph.candidate_group[first_id]
+        for second_id in conflict_graph.adjacency[first_id]
+            second_id <= first_id && continue
+            active[second_id] || continue
+            second_group = conflict_graph.candidate_group[second_id]
+            first_group == second_group && continue
+            push!(group_adjacency[first_group], second_group)
+            push!(group_adjacency[second_group], first_group)
+        end
+    end
+    return group_adjacency
+end
+
+"""Solve one exact root-conflict component without per-node allocations."""
+function _planned_solve_root_component!(
+        selected_ids::Vector{Int}, component::Vector{Int},
+        conflict_graph, active::BitVector,
+        objective_units::Vector{T},
+        fixed_capacity_remaining::Union{Nothing, Vector{Int}},
+        fixed_load::Vector{Int}) where {T<:Integer}
+    group_count = length(conflict_graph.candidate_ids_by_group)
+    candidate_count = length(conflict_graph.candidates)
+    assigned = falses(group_count)
+    blocked_count = zeros(Int, candidate_count)
+    available_count = zeros(Int, group_count)
+    constraint_weight = zeros(Int, group_count)
+    for group in component
+        for candidate_id in conflict_graph.candidate_ids_by_group[group]
+            active[candidate_id] || continue
+            available_count[group] += 1
+            for neighbor in conflict_graph.adjacency[candidate_id]
+                active[neighbor] && (constraint_weight[group] += 1)
+            end
+        end
+        available_count[group] > 0 || return (
+            valid=false, search_nodes=0, objective_prunes=0,
+            conflict_prunes=0, capacity_prunes=0, forward_prunes=0)
+    end
+
+    best_ids = zeros(Int, group_count)
+    best_found = Ref(false)
+    best_objective = Ref(zero(T))
+    search_nodes = Ref(0)
+    objective_prunes = Ref(0)
+    conflict_prunes = Ref(0)
+    capacity_prunes = Ref(0)
+    forward_prunes = Ref(0)
+
+    function objective_lower_bound()
+        total = zero(T)
+        for group in component
+            candidate_id = selected_ids[group]
+            if candidate_id == 0
+                for possible_id in
+                        conflict_graph.candidate_ids_by_group[group]
+                    active[possible_id] || continue
+                    blocked_count[possible_id] == 0 || continue
+                    candidate_id = possible_id
+                    break
+                end
+            end
+            candidate_id != 0 || error(
+                "root forward-check count lost an available candidate")
+            total += objective_units[candidate_id]
+        end
+        return total
+    end
+
+    absolute_floor = objective_lower_bound()
+    function search(depth::Int)
+        search_nodes[] += 1
+        lower_bound = objective_lower_bound()
+        if best_found[] && lower_bound >= best_objective[]
+            objective_prunes[] += 1
+            return
+        end
+        if depth > length(component)
+            best_found[] = true
+            best_objective[] = lower_bound
+            for group in component
+                best_ids[group] = selected_ids[group]
+            end
+            return
+        end
+
+        group = 0
+        best_available = typemax(Int)
+        best_weight = typemin(Int)
+        for possible_group in component
+            assigned[possible_group] && continue
+            available = available_count[possible_group]
+            weight = constraint_weight[possible_group]
+            if group == 0 || available < best_available ||
+                    (available == best_available && weight > best_weight) ||
+                    (available == best_available && weight == best_weight &&
+                     possible_group < group)
+                group = possible_group
+                best_available = available
+                best_weight = weight
+            end
+        end
+        group != 0 || error("root component search lost an unassigned group")
+
+        for candidate_id in conflict_graph.candidate_ids_by_group[group]
+            active[candidate_id] || continue
+            if blocked_count[candidate_id] != 0
+                conflict_prunes[] += 1
+                continue
+            end
+            candidate = conflict_graph.candidates[candidate_id]
+            capacity_ok = true
+            if fixed_capacity_remaining !== nothing
+                for segment in candidate.fixed_ancestor_segments
+                    if fixed_load[segment] + candidate.terminal_count >
+                            fixed_capacity_remaining[segment]
+                        capacity_ok = false
+                        break
+                    end
+                end
+            end
+            if !capacity_ok
+                capacity_prunes[] += 1
+                continue
+            end
+
+            selected_ids[group] = candidate_id
+            assigned[group] = true
+            if fixed_capacity_remaining !== nothing
+                for segment in candidate.fixed_ancestor_segments
+                    fixed_load[segment] += candidate.terminal_count
+                end
+            end
+            forward_ok = true
+            for neighbor in conflict_graph.adjacency[candidate_id]
+                active[neighbor] || continue
+                neighbor_group = conflict_graph.candidate_group[neighbor]
+                if blocked_count[neighbor] == 0
+                    available_count[neighbor_group] -= 1
+                    !assigned[neighbor_group] &&
+                        available_count[neighbor_group] == 0 &&
+                        (forward_ok = false)
+                end
+                blocked_count[neighbor] += 1
+            end
+            if forward_ok
+                search(depth + 1)
+            else
+                forward_prunes[] += 1
+            end
+            for neighbor in conflict_graph.adjacency[candidate_id]
+                active[neighbor] || continue
+                blocked_count[neighbor] -= 1
+                if blocked_count[neighbor] == 0
+                    neighbor_group = conflict_graph.candidate_group[neighbor]
+                    available_count[neighbor_group] += 1
+                end
+            end
+            if fixed_capacity_remaining !== nothing
+                for segment in candidate.fixed_ancestor_segments
+                    fixed_load[segment] -= candidate.terminal_count
+                end
+            end
+            assigned[group] = false
+            selected_ids[group] = 0
+            best_found[] && best_objective[] == absolute_floor && break
+        end
+    end
+    search(1)
+    if best_found[]
+        for group in component
+            selected_ids[group] = best_ids[group]
+        end
+    end
+    return (
+        valid=best_found[],
+        search_nodes=search_nodes[],
+        objective_prunes=objective_prunes[],
+        conflict_prunes=conflict_prunes[],
+        capacity_prunes=capacity_prunes[],
+        forward_prunes=forward_prunes[],
+    )
+end
+
 function _select_compatible_planned_roots(
         candidate_groups::Vector{Vector{_PlannedRootCandidate}};
         fixed_capacity_remaining::Union{Nothing, Vector{Int}}=nothing,
-        root_capacity_remaining::Int=typemax(Int))
+        root_capacity_remaining::Int=typemax(Int),
+        return_nothing_on_infeasible::Bool=false,
+        use_gpu::Bool=false,
+        gpu_device_count::Int=1,
+        gpu_minimum_pairs::Int=512,
+        maximum_relative_objective_gap_ppm::Int=0,
+        neighborhood_passes::Int=2,
+        neighborhood_node_limit::Int=65_536,
+        global_conflict_branch_node_limit::Int=500_000,
+        diagnostic_ref::Union{Nothing, Base.RefValue}=nothing)
     isempty(candidate_groups) && return _PlannedRootCandidate[]
     all(!isempty, candidate_groups) || error(
         "every planned root territory must have at least one candidate")
     root_capacity_remaining >= 0 || error(
         "planned-root remaining root capacity must be nonnegative")
+    maximum_relative_objective_gap_ppm >= 0 || error(
+        "planned-root objective gap must be nonnegative")
+    neighborhood_passes >= 0 || error(
+        "planned-root neighborhood passes must be nonnegative")
+    neighborhood_node_limit >= 1 || error(
+        "planned-root neighborhood node limit must be positive")
+    global_conflict_branch_node_limit >= 1 || error(
+        "planned-root global conflict-branch node limit must be positive")
+    maximum_relative_objective_gap_ppm > 0 &&
+        fixed_capacity_remaining !== nothing && error(
+        "certified-gap root selection is unavailable with coupled fixed " *
+        "segment capacities; request the exact objective instead")
     group_terminal_counts = Int[]
     for candidates in candidate_groups
         terminal_count = first(candidates).terminal_count
         all(candidate.terminal_count == terminal_count
             for candidate in candidates) || error(
             "root alternatives in one territory must carry equal demand")
+        all(isfinite(candidate.objective) && candidate.objective >= 0.0
+            for candidate in candidates) || error(
+            "planned-root objectives must be finite and nonnegative")
         push!(group_terminal_counts, terminal_count)
         sort!(candidates; by=candidate ->
             (candidate.objective, candidate.serial))
@@ -230,73 +1594,271 @@ function _select_compatible_planned_roots(
             checkbounds(fixed_capacity_remaining, segment)
         end
     end
-    group_order = sort(collect(eachindex(candidate_groups)); by=group -> (
-        length(candidate_groups[group]),
-        -maximum(candidate.radius_cm for candidate in candidate_groups[group]),
-        group))
-    lower_bound = zeros(Float64, length(group_order) + 1)
-    for position in reverse(eachindex(group_order))
-        lower_bound[position] = lower_bound[position + 1] +
-            first(candidate_groups[group_order[position]]).objective
-    end
-    conflict_cache = Dict{Tuple{Int, Int}, Bool}()
-    function conflicts(first::_PlannedRootCandidate,
-                       second::_PlannedRootCandidate)
-        key = minmax(first.serial, second.serial)
-        return get!(conflict_cache, key) do
-            _planned_root_candidates_overlap(first, second)
-        end
-    end
-
-    selected = Union{Nothing, _PlannedRootCandidate}[
-        nothing for _ in eachindex(candidate_groups)]
-    best = copy(selected)
-    best_objective = Ref(Inf)
+    conflict_graph = _planned_root_candidate_conflict_graph(
+        candidate_groups;
+        use_gpu=use_gpu,
+        gpu_device_count=gpu_device_count,
+        gpu_minimum_pairs=gpu_minimum_pairs,
+        allow_shared_fixed_xcat_rebase=
+            fixed_capacity_remaining === nothing)
+    exact_objective = _planned_exact_root_objective_units(conflict_graph)
+    active = trues(length(conflict_graph.candidates))
+    reduction = _planned_reduce_root_candidates!(
+        active, conflict_graph, exact_objective.units;
+        capacity_sensitive=fixed_capacity_remaining !== nothing)
+    active_group_adjacency = _planned_active_root_group_adjacency(
+        conflict_graph, active)
+    components = fixed_capacity_remaining === nothing ?
+        _planned_root_group_components(active_group_adjacency) :
+        [collect(eachindex(candidate_groups))]
+    selected_ids = zeros(Int, length(candidate_groups))
     fixed_load = fixed_capacity_remaining === nothing ? Int[] :
         zeros(Int, length(fixed_capacity_remaining))
-    function search(position::Int, objective::Float64)
-        objective + lower_bound[position] >=
-            best_objective[] * (1.0 - 1.0e-14) && return
-        if position > length(group_order)
-            best_objective[] = objective
-            best .= selected
-            return
+    search_nodes = 0
+    objective_prunes = 0
+    conflict_prunes = 0
+    capacity_prunes = 0
+    forward_prunes = 0
+    bounded_result = nothing
+    if reduction.valid && maximum_relative_objective_gap_ppm > 0
+        bounded_result =
+            _planned_solve_root_components_with_certified_gap!(
+                selected_ids, components, conflict_graph, active,
+                exact_objective.units, active_group_adjacency;
+                maximum_relative_gap_ppm=
+                    maximum_relative_objective_gap_ppm,
+                neighborhood_passes=neighborhood_passes,
+                neighborhood_node_limit=neighborhood_node_limit,
+                global_node_limit=global_conflict_branch_node_limit)
+        search_nodes = bounded_result.search_nodes
+        objective_prunes = bounded_result.objective_prunes
+        conflict_prunes = bounded_result.conflict_prunes
+        forward_prunes = bounded_result.forward_prunes
+        if !bounded_result.valid
+            audit = merge(conflict_graph.audit, (
+                valid=false,
+                territory_count=length(candidate_groups),
+                component_count=length(components),
+                largest_component_groups=
+                    maximum(length, components; init=0),
+                candidate_count_after_reduction=count(active),
+                dominated_candidates=reduction.dominated,
+                arc_inconsistent_candidates=reduction.arc_inconsistent,
+                capacity_factorization=:independent_components,
+                search_nodes=search_nodes,
+                objective_prunes=objective_prunes,
+                conflict_prunes=conflict_prunes,
+                capacity_prunes=capacity_prunes,
+                forward_prunes=forward_prunes,
+                objective_semantics=
+                    :exact_binary_sum_of_float64_candidate_objectives,
+                exact_objective_backend=exact_objective.backend,
+                objective_common_binary_exponent=
+                    exact_objective.common_exponent,
+                optimality_policy=:certified_relative_gap,
+                requested_relative_gap_ppm=
+                    maximum_relative_objective_gap_ppm,
+                certified_relative_gap_ppm=typemax(Int),
+                objective_certificate_valid=false,
+                physical_constraints_exact=true,
+                exact_float64_minimum=false,
+            ))
+            diagnostic_ref === nothing || (diagnostic_ref[] = audit)
+            return_nothing_on_infeasible && return nothing
+            error("no pairwise-clear root-route assignment exists for all " *
+                  "supplied vascular territories")
         end
-        group = group_order[position]
-        for candidate in candidate_groups[group]
-            next_objective = objective + candidate.objective
-            next_objective + lower_bound[position + 1] >=
-                best_objective[] * (1.0 - 1.0e-14) && break
-            any(existing !== nothing && conflicts(
-                    candidate, existing::_PlannedRootCandidate)
-                for existing in selected) && continue
-            if fixed_capacity_remaining !== nothing && any(
-                    fixed_load[segment] + candidate.terminal_count >
-                        fixed_capacity_remaining[segment]
-                    for segment in candidate.fixed_ancestor_segments)
-                continue
-            end
-            selected[group] = candidate
+    else
+    for component in components
+        result = reduction.valid ?
+            _planned_solve_root_component!(
+                selected_ids, component, conflict_graph, active,
+                exact_objective.units,
+                fixed_capacity_remaining, fixed_load) :
+            (valid=false, search_nodes=0, objective_prunes=0,
+             conflict_prunes=0, capacity_prunes=0, forward_prunes=0)
+        search_nodes += result.search_nodes
+        objective_prunes += result.objective_prunes
+        conflict_prunes += result.conflict_prunes
+        capacity_prunes += result.capacity_prunes
+        forward_prunes += result.forward_prunes
+        if !result.valid
+            audit = merge(conflict_graph.audit, (
+                valid=false,
+                territory_count=length(candidate_groups),
+                component_count=length(components),
+                largest_component_groups=maximum(length, components; init=0),
+                candidate_count_after_reduction=count(active),
+                dominated_candidates=reduction.dominated,
+                arc_inconsistent_candidates=reduction.arc_inconsistent,
+                capacity_factorization=
+                    fixed_capacity_remaining === nothing ?
+                    :independent_components : :disabled_global_capacity,
+                search_nodes=search_nodes,
+                objective_prunes=objective_prunes,
+                conflict_prunes=conflict_prunes,
+                capacity_prunes=capacity_prunes,
+                forward_prunes=forward_prunes,
+                objective_semantics=
+                    :exact_binary_sum_of_float64_candidate_objectives,
+                exact_objective_backend=exact_objective.backend,
+                objective_common_binary_exponent=
+                    exact_objective.common_exponent,
+                exact_float64_minimum=false,
+            ))
+            diagnostic_ref === nothing || (diagnostic_ref[] = audit)
+            return_nothing_on_infeasible && return nothing
+            error("no pairwise-clear root-route assignment exists for all " *
+                  "supplied vascular territories")
+        end
+        for group in component
             if fixed_capacity_remaining !== nothing
+                candidate = conflict_graph.candidates[selected_ids[group]]
                 for segment in candidate.fixed_ancestor_segments
                     fixed_load[segment] += candidate.terminal_count
                 end
             end
-            search(position + 1, next_objective)
-            if fixed_capacity_remaining !== nothing
-                for segment in candidate.fixed_ancestor_segments
-                    fixed_load[segment] -= candidate.terminal_count
-                end
-            end
-            selected[group] = nothing
         end
     end
-    search(1, 0.0)
-    all(candidate -> candidate !== nothing, best) || error(
-        "no pairwise-clear root-route assignment exists for all supplied " *
-        "arterial territories")
-    return _PlannedRootCandidate[candidate::_PlannedRootCandidate
-        for candidate in best]
+    end
+    all(!=(0), selected_ids) || error(
+        "component root selector omitted a supplied territory")
+    selected_objective_units = zero(eltype(exact_objective.units))
+    for candidate_id in selected_ids
+        selected_objective_units += exact_objective.units[candidate_id]
+    end
+    objective_lower_bound_units = bounded_result === nothing ?
+        selected_objective_units :
+        bounded_result.objective_lower_bound_units
+    objective_upper_bound_units = bounded_result === nothing ?
+        selected_objective_units :
+        bounded_result.objective_upper_bound_units
+    certified_relative_gap_ppm = bounded_result === nothing ? 0 :
+        bounded_result.certified_relative_gap_ppm
+    exact_float64_minimum = bounded_result === nothing ? true :
+        bounded_result.exact_minimum
+    objective_certificate_valid = bounded_result === nothing ? true :
+        bounded_result.certified
+    audit = merge(conflict_graph.audit, (
+        valid=true,
+        territory_count=length(candidate_groups),
+        component_count=length(components),
+        largest_component_groups=maximum(length, components; init=0),
+        candidate_count_after_reduction=count(active),
+        dominated_candidates=reduction.dominated,
+        arc_inconsistent_candidates=reduction.arc_inconsistent,
+        capacity_factorization=fixed_capacity_remaining === nothing ?
+            :independent_components : :disabled_global_capacity,
+        search_nodes=search_nodes,
+        objective_prunes=objective_prunes,
+        conflict_prunes=conflict_prunes,
+        capacity_prunes=capacity_prunes,
+        forward_prunes=forward_prunes,
+        objective_semantics=
+            :exact_binary_sum_of_float64_candidate_objectives,
+        exact_objective_backend=exact_objective.backend,
+        objective_common_binary_exponent=
+            exact_objective.common_exponent,
+        optimality_policy=bounded_result === nothing ?
+            :exact_global_minimum : :certified_relative_gap,
+        requested_relative_gap_ppm=
+            maximum_relative_objective_gap_ppm,
+        certified_relative_gap_ppm=certified_relative_gap_ppm,
+        objective_certificate_valid=objective_certificate_valid,
+        objective_lower_bound_units=string(objective_lower_bound_units),
+        objective_upper_bound_units=string(objective_upper_bound_units),
+        unconstrained_floor_units=bounded_result === nothing ?
+            string(selected_objective_units) :
+            string(bounded_result.unconstrained_floor_units),
+        fractional_packing_bound_units=bounded_result === nothing ?
+            string(selected_objective_units) :
+            string(bounded_result.fractional_packing_bound_units),
+        pair_packing_bound_units=bounded_result === nothing ?
+            string(selected_objective_units) :
+            string(bounded_result.pair_packing_bound_units),
+        baseline_minimum_conflicts=bounded_result === nothing ? 0 :
+            bounded_result.baseline_conflicts,
+        pair_matching_edges=bounded_result === nothing ? 0 :
+            bounded_result.pair_matching_edges,
+        first_feasible_nodes=bounded_result === nothing ? search_nodes :
+            bounded_result.first_feasible_nodes,
+        single_switches=bounded_result === nothing ? 0 :
+            bounded_result.single_switches,
+        pair_switches=bounded_result === nothing ? 0 :
+            bounded_result.pair_switches,
+        neighborhood_improvements=bounded_result === nothing ? 0 :
+            bounded_result.neighborhood_improvements,
+        neighborhood_search_nodes=bounded_result === nothing ? 0 :
+            bounded_result.neighborhood_search_nodes,
+        truncated_neighborhoods=bounded_result === nothing ? 0 :
+            bounded_result.truncated_neighborhoods,
+        global_conflict_branch_search_nodes=
+            bounded_result === nothing ? 0 :
+            bounded_result.global_search_nodes,
+        global_conflict_branch_truncated=
+            bounded_result === nothing ? false :
+            bounded_result.global_search_truncated,
+        physical_constraints_exact=true,
+        exact_float64_minimum=exact_float64_minimum,
+    ))
+    diagnostic_ref === nothing || (diagnostic_ref[] = audit)
+    if !objective_certificate_valid
+        error("planned-root feasible assignment failed its configured exact " *
+              "integer objective-gap certificate: certified=" *
+              "$(certified_relative_gap_ppm) ppm requested=" *
+              "$(maximum_relative_objective_gap_ppm) ppm")
+    end
+    return _PlannedRootCandidate[
+        conflict_graph.candidates[candidate_id]
+        for candidate_id in selected_ids]
+end
+
+"""
+Count pairwise-infeasible root-territory relationships.
+
+Two groups are pairwise feasible if at least one alternative pair is both
+capsule-disjoint and within every shared fixed-segment capacity. A positive
+pressure is therefore a deterministic certificate that the current coarse
+territory cannot participate in any global assignment without refinement.
+Zero pressure does not prove global feasibility because three or more loads
+may jointly saturate a cut; the exact selector remains the authority.
+"""
+function _planned_root_group_incompatibility_pressure(
+        candidate_groups::Vector{Vector{_PlannedRootCandidate}},
+        fixed_capacity_remaining::Union{Nothing, Vector{Int}})
+    pressure = zeros(Int, length(candidate_groups))
+    for first_group in 1:(length(candidate_groups) - 1)
+        for second_group in (first_group + 1):length(candidate_groups)
+            pair_feasible = false
+            for first in candidate_groups[first_group]
+                for second in candidate_groups[second_group]
+                    _planned_root_candidates_overlap(
+                        first, second;
+                        allow_shared_fixed_xcat_rebase=
+                            fixed_capacity_remaining === nothing) && continue
+                    if fixed_capacity_remaining !== nothing
+                        shared_capacity_ok = true
+                        for segment in first.fixed_ancestor_segments
+                            segment in second.fixed_ancestor_segments || continue
+                            if first.terminal_count + second.terminal_count >
+                                    fixed_capacity_remaining[segment]
+                                shared_capacity_ok = false
+                                break
+                            end
+                        end
+                        shared_capacity_ok || continue
+                    end
+                    pair_feasible = true
+                    break
+                end
+                pair_feasible && break
+            end
+            pair_feasible && continue
+            pressure[first_group] += 1
+            pressure[second_group] += 1
+        end
+    end
+    return pressure
 end
 
 function _planned_bifurcation_weights(
@@ -306,45 +1868,256 @@ function _planned_bifurcation_weights(
         gamma::Float64,
         proximal_gamma::Float64,
         transition_diameter_cm::Float64)
-    counts = (
-        length(first.site_indices) + length(second.site_indices),
-        length(first.site_indices),
-        length(second.site_indices),
-    )
-    return ntuple(3) do position
-        diameter_cm = murray_diameter_from_terminals(
-            counts[position], terminal_diameter_cm;
-            gamma=gamma,
-            proximal_gamma=proximal_gamma,
-            transition_diameter_cm=transition_diameter_cm)
-        _normalized_minimum_work_density(
-            counts[position], diameter_cm, terminal_diameter_cm)
-    end
+    return _murray_junction_weights(
+        length(first.site_indices), length(second.site_indices),
+        terminal_diameter_cm;
+        gamma=gamma,
+        proximal_gamma=proximal_gamma,
+        transition_diameter_cm=transition_diameter_cm)
 end
 
-function _planned_cluster_range(points_cm::Matrix{Float64},
-                                site_order::Vector{Int},
-                                first_position::Int,
-                                last_position::Int)
+function _planned_cluster_range(
+        points_cm::Matrix{Float64}, site_order::Vector{Int},
+        first_position::Int, last_position::Int;
+        prefix_sums_cm::Union{Nothing, _PlannedCompensatedRangeSums}=nothing,
+        partition_method::Symbol=:pca_median,
+        ordering_backend::Symbol=:recursive_cpu_pca)
     1 <= first_position <= last_position <= length(site_order) || error(
         "planned perfusion cluster range is invalid")
-    centroid = zeros(Float64, 3)
-    for position in first_position:last_position
-        index = site_order[position]
-        @inbounds for axis in 1:3
-            centroid[axis] += points_cm[index, axis]
+    count = last_position - first_position + 1
+    centroid = if count == 1
+        index = site_order[first_position]
+        SVector{3, Float64}(
+            points_cm[index, 1], points_cm[index, 2], points_cm[index, 3])
+    elseif prefix_sums_cm === nothing
+        total = zeros(Float64, 3)
+        for position in first_position:last_position
+            index = site_order[position]
+            @inbounds for axis in 1:3
+                total[axis] += points_cm[index, axis]
+            end
         end
+        SVector{3, Float64}(total ./ count)
+    else
+        _planned_compensated_range_centroid(
+            prefix_sums_cm, first_position, last_position)
     end
-    centroid ./= last_position - first_position + 1
     return _PlannedPerfusionCluster(
-        site_order, first_position, last_position,
-        SVector{3, Float64}(centroid))
+        site_order, first_position, last_position, centroid,
+        prefix_sums_cm, partition_method, ordering_backend)
 end
 
-function _planned_cluster(points_cm::Matrix{Float64}, indices::Vector{Int})
+@inline function _planned_morton_code(
+        x::UInt64, y::UInt64, z::UInt64, coordinate_bits::Int)
+    result = UInt64(0)
+    @inbounds for bit in 0:(coordinate_bits - 1)
+        result |= ((x >> bit) & UInt64(1)) << (3bit)
+        result |= ((y >> bit) & UInt64(1)) << (3bit + 1)
+        result |= ((z >> bit) & UInt64(1)) << (3bit + 2)
+    end
+    return result
+end
+
+@inline function _planned_quantized_coordinate(
+        value::Float64, lower::Float64, upper::Float64,
+        coordinate_mask::UInt64)
+    upper > lower || return UInt64(0)
+    normalized = clamp((value - lower) / (upper - lower), 0.0, 1.0)
+    return min(UInt64(floor(normalized * Float64(coordinate_mask))),
+               coordinate_mask)
+end
+
+function _planned_balanced_morton_order(
+        points_cm::Matrix{Float64}, indices::Vector{Int};
+        use_gpu::Bool=false, gpu_device_count::Int=1)
+    isempty(indices) && error("Morton hierarchy cannot order an empty site set")
+    maximum_site = maximum(indices)
+    maximum_site >= 1 || error("Morton hierarchy site ids must be positive")
+    index_bits = max(1, 64 - leading_zeros(UInt64(maximum_site)))
+    coordinate_bits = (64 - index_bits) ÷ 3
+    coordinate_bits >= 10 || error(
+        "site ids leave fewer than ten spatial bits per axis in the UInt64 " *
+        "hierarchy key")
+    coordinate_bits = min(coordinate_bits, 20)
+    coordinate_mask = (UInt64(1) << coordinate_bits) - UInt64(1)
+    index_mask = (UInt64(1) << index_bits) - UInt64(1)
+    lower = ntuple(axis -> minimum(points_cm[index, axis]
+        for index in indices), 3)
+    upper = ntuple(axis -> maximum(points_cm[index, axis]
+        for index in indices), 3)
+    keys = Vector{UInt64}(undef, length(indices))
+    Threads.@threads for position in eachindex(indices)
+        @inbounds begin
+            site = indices[position]
+            qx = _planned_quantized_coordinate(
+                points_cm[site, 1], lower[1], upper[1], coordinate_mask)
+            qy = _planned_quantized_coordinate(
+                points_cm[site, 2], lower[2], upper[2], coordinate_mask)
+            qz = _planned_quantized_coordinate(
+                points_cm[site, 3], lower[3], upper[3], coordinate_mask)
+            spatial_code = _planned_morton_code(
+                qx, qy, qz, coordinate_bits)
+            keys[position] = (spatial_code << index_bits) | UInt64(site)
+        end
+    end
+    sorted_result = nothing
+    if use_gpu && gpu_available() && length(keys) >= 4096
+        sorted_result = try
+            _gpu_sort_unique_spatial_keys(keys, gpu_device_count)
+        catch exception
+            @warn "multi-GPU spatial hierarchy sort failed; using the bit-identical CPU integer sort" exception=exception
+            nothing
+        end
+    end
+    sorted_keys = if sorted_result === nothing
+        sort!(keys)
+    else
+        result = sorted_result.keys
+        length(result) == length(keys) || error(
+            "GPU spatial-key sort returned the wrong number of keys")
+        issorted(result) || error("GPU spatial-key sort is not ordered")
+        result
+    end
+    backend = sorted_result === nothing ? :cpu_uint64_sort :
+        Symbol(sorted_result.backend)
+    ordered_indices = Vector{Int}(undef, length(sorted_keys))
+    seen = falses(size(points_cm, 1))
+    @inbounds for position in eachindex(sorted_keys)
+        key = sorted_keys[position]
+        site = Int(key & index_mask)
+        1 <= site <= size(points_cm, 1) || error(
+            "spatial hierarchy key decoded an invalid site id")
+        seen[site] && error("spatial hierarchy sort duplicated site $(site)")
+        qx = _planned_quantized_coordinate(
+            points_cm[site, 1], lower[1], upper[1], coordinate_mask)
+        qy = _planned_quantized_coordinate(
+            points_cm[site, 2], lower[2], upper[2], coordinate_mask)
+        qz = _planned_quantized_coordinate(
+            points_cm[site, 3], lower[3], upper[3], coordinate_mask)
+        expected_key = (_planned_morton_code(
+            qx, qy, qz, coordinate_bits) << index_bits) | UInt64(site)
+        key == expected_key || error(
+            "spatial hierarchy sort corrupted the key for site $(site)")
+        seen[site] = true
+        ordered_indices[position] = site
+    end
+    all(seen[index] for index in indices) || error(
+        "spatial hierarchy sort omitted an input site")
+    return ordered_indices, backend, coordinate_bits
+end
+
+function _planned_compensated_range_centroid(
+        tree::_PlannedCompensatedRangeSums,
+        first_position::Int, last_position::Int)
+    1 <= first_position <= last_position <= tree.leaf_count || error(
+        "planned compensated centroid range is invalid")
+    left = tree.leaf_base + first_position - 1
+    right = tree.leaf_base + last_position - 1
+    left_total = MVector{3, Float64}(0.0, 0.0, 0.0)
+    left_correction = MVector{3, Float64}(0.0, 0.0, 0.0)
+    right_total = MVector{3, Float64}(0.0, 0.0, 0.0)
+    right_correction = MVector{3, Float64}(0.0, 0.0, 0.0)
+    while left <= right
+        if isodd(left)
+            @inbounds for axis in 1:3
+                left_total[axis], left_correction[axis] = _neumaier_add(
+                    left_total[axis], left_correction[axis],
+                    tree.sums_cm[axis][left])
+            end
+            left += 1
+        end
+        if iseven(right)
+            @inbounds for axis in 1:3
+                # Right-side segment-tree nodes are discovered in reverse
+                # spatial order, so keep their compensation independent.
+                right_total[axis], right_correction[axis] = _neumaier_add(
+                    right_total[axis], right_correction[axis],
+                    tree.sums_cm[axis][right])
+            end
+            right -= 1
+        end
+        left >>= 1
+        right >>= 1
+    end
+    count = last_position - first_position + 1
+    return SVector{3, Float64}(ntuple(axis -> begin
+        total, correction = _neumaier_add(
+            left_total[axis], left_correction[axis],
+            right_total[axis] + right_correction[axis])
+        tree.origin_cm[axis] + (total + correction) / count
+    end, 3))
+end
+
+"""
+Build a pairwise range-sum tree around a local coordinate origin.
+
+The historical name is retained for checkpoint field compatibility. This is
+not an ordinary prefix sum: no query subtracts two O(N)-magnitude totals.
+"""
+function _planned_prefix_sums(
+        points_cm::Matrix{Float64}, site_order::Vector{Int})
+    isempty(site_order) && error(
+        "planned compensated range tree cannot be empty")
+    lower = ntuple(axis -> minimum(
+        points_cm[site, axis] for site in site_order), 3)
+    upper = ntuple(axis -> maximum(
+        points_cm[site, axis] for site in site_order), 3)
+    origin = SVector{3, Float64}(ntuple(
+        axis -> lower[axis] + 0.5 * (upper[axis] - lower[axis]), 3))
+    leaf_count = length(site_order)
+    leaf_base = nextpow(2, leaf_count)
+    sums = ntuple(_ -> zeros(Float64, 2leaf_base), 3)
+    Threads.@threads for position in eachindex(site_order)
+        site = site_order[position]
+        leaf = leaf_base + position - 1
+        @inbounds for axis in 1:3
+            sums[axis][leaf] = points_cm[site, axis] - origin[axis]
+        end
+    end
+    level_first = leaf_base >> 1
+    level_last = leaf_base - 1
+    while level_first >= 1
+        Threads.@threads for node in level_first:level_last
+            @inbounds for axis in 1:3
+                sums[axis][node] =
+                    sums[axis][node << 1] + sums[axis][(node << 1) + 1]
+            end
+        end
+        level_first == 1 && break
+        level_last = level_first - 1
+        level_first >>= 1
+    end
+    return _PlannedCompensatedRangeSums(
+        origin, leaf_count, leaf_base, sums)
+end
+
+function _planned_cluster(
+        points_cm::Matrix{Float64}, indices::Vector{Int};
+        partition_method::Symbol=:pca_median,
+        use_gpu::Bool=false, gpu_device_count::Int=1)
     isempty(indices) && error("planned perfusion cluster cannot be empty")
+    partition_method in (:pca_median, :balanced_morton) || error(
+        "planned hierarchy partition method must be pca_median or " *
+        "balanced_morton")
+    site_order = indices
+    prefix_sums = nothing
+    backend = :recursive_cpu_pca
+    if partition_method === :balanced_morton
+        site_order, backend, coordinate_bits =
+            _planned_balanced_morton_order(
+                points_cm, indices;
+                use_gpu=use_gpu, gpu_device_count=gpu_device_count)
+        prefix_sums = _planned_prefix_sums(points_cm, site_order)
+        println("[planned-hierarchy-order] method=balanced_morton " *
+                "sites=$(length(site_order)) coordinate_bits=$(coordinate_bits) " *
+                "backend=$(backend)")
+        flush(stdout)
+    end
     return _planned_cluster_range(
-        points_cm, indices, firstindex(indices), lastindex(indices))
+        points_cm, site_order, firstindex(site_order), lastindex(site_order);
+        prefix_sums_cm=prefix_sums,
+        partition_method=partition_method,
+        ordering_backend=backend)
 end
 
 function _planned_outlet_point_grid(points_cm::Matrix{Float64})
@@ -441,29 +2214,49 @@ function _split_planned_cluster(
         points_cm::Matrix{Float64}, cluster::_PlannedPerfusionCluster)
     count = length(cluster.site_indices)
     count >= 2 || error("a singleton planned cluster cannot be split")
-    covariance = zeros(Float64, 3, 3)
-    for index in cluster.site_indices
-        point = SVector(
-            points_cm[index, 1], points_cm[index, 2], points_cm[index, 3])
-        offset = point - cluster.centroid_cm
-        covariance .+= offset * transpose(offset)
+    if cluster.partition_method === :pca_median
+        covariance = zeros(Float64, 3, 3)
+        for index in cluster.site_indices
+            point = SVector(
+                points_cm[index, 1], points_cm[index, 2], points_cm[index, 3])
+            offset = point - cluster.centroid_cm
+            covariance .+= offset * transpose(offset)
+        end
+        principal = SVector{3, Float64}(
+            eigen(Symmetric(covariance)).vectors[:, end])
+        ordered = cluster.site_indices
+        # Preserve the complete deterministic projection order, not merely the
+        # two median daughter sets. Descendant reductions depend on summation
+        # order, so PCA mode retains its established numerical contract.
+        sort!(ordered; by=index -> (
+            dot(SVector(points_cm[index, 1], points_cm[index, 2],
+                        points_cm[index, 3]) - cluster.centroid_cm, principal),
+            index))
+    elseif cluster.partition_method === :balanced_morton
+        cluster.prefix_sums_cm === nothing && error(
+            "balanced Morton cluster is missing its shared prefix sums")
+        # The one-time linear spatial order is already locality preserving.
+        # A median range split conserves equal terminal demand, has depth
+        # ceil(log2(N)), and requires no descendant sort or reduction.
+    else
+        error("unknown planned hierarchy partition method " *
+              string(cluster.partition_method))
     end
-    principal = SVector{3, Float64}(
-        eigen(Symmetric(covariance)).vectors[:, end])
-    ordered = cluster.site_indices
-    sort!(ordered; by=index -> (
-        dot(SVector(points_cm[index, 1], points_cm[index, 2],
-                    points_cm[index, 3]) - cluster.centroid_cm, principal),
-        index))
     midpoint = count ÷ 2
     midpoint >= 1 || error("planned cluster split produced an empty daughter")
     first_position = cluster.first_position
     split_position = first_position + midpoint - 1
     left = _planned_cluster_range(
-        points_cm, cluster.site_order, first_position, split_position)
+        points_cm, cluster.site_order, first_position, split_position;
+        prefix_sums_cm=cluster.prefix_sums_cm,
+        partition_method=cluster.partition_method,
+        ordering_backend=cluster.ordering_backend)
     right = _planned_cluster_range(
         points_cm, cluster.site_order, split_position + 1,
-        cluster.last_position)
+        cluster.last_position;
+        prefix_sums_cm=cluster.prefix_sums_cm,
+        partition_method=cluster.partition_method,
+        ordering_backend=cluster.ordering_backend)
     return left, right
 end
 
@@ -475,27 +2268,76 @@ function _minimum_work_bifurcation_point(
         gamma::Float64=3.0,
         proximal_gamma::Float64=gamma,
         transition_diameter_cm::Float64=Inf,
-        maximum_iterations::Int=64)
+        maximum_iterations::Int=32)
+    maximum_iterations >= 1 || error(
+        "minimum-work bifurcation iteration count must be positive")
     positions = (anchor_cm, first.centroid_cm, second.centroid_cm)
     weights = _planned_bifurcation_weights(
         first, second, terminal_diameter_cm;
         gamma=gamma,
         proximal_gamma=proximal_gamma,
         transition_diameter_cm=transition_diameter_cm)
-    point = sum(weights[i] * positions[i] for i in 1:3) / sum(weights)
-    tolerance_cm = 1.0e-10
-    for _ in 1:maximum_iterations
-        coincident = findfirst(i ->
-            norm(point - positions[i]) <= tolerance_cm, 1:3)
-        coincident === nothing || return positions[coincident]
-        denominator = sum(weights[i] / norm(point - positions[i]) for i in 1:3)
-        next_point = sum(
-            (weights[i] / norm(point - positions[i])) * positions[i]
-            for i in 1:3) / denominator
-        norm(next_point - point) <= tolerance_cm && return next_point
-        point = next_point
-    end
-    return point
+    return _weighted_geometric_median3(
+        positions, weights; maximum_iterations=maximum_iterations)
+end
+
+function _planned_bifurcation_target_problem(
+        anchor_cm::SVector{3, Float64},
+        first_cluster::_PlannedPerfusionCluster,
+        second_cluster::_PlannedPerfusionCluster,
+        terminal_diameter_cm::Float64;
+        gamma::Float64,
+        proximal_gamma::Float64,
+        transition_diameter_cm::Float64)
+    positions = (anchor_cm, first_cluster.centroid_cm,
+                 second_cluster.centroid_cm)
+    weights = _planned_bifurcation_weights(
+        first_cluster, second_cluster, terminal_diameter_cm;
+        gamma=gamma,
+        proximal_gamma=proximal_gamma,
+        transition_diameter_cm=transition_diameter_cm)
+    desired = _minimum_work_bifurcation_point(
+        anchor_cm, first_cluster, second_cluster, terminal_diameter_cm;
+        gamma=gamma,
+        proximal_gamma=proximal_gamma,
+        transition_diameter_cm=transition_diameter_cm)
+    return positions, weights, desired
+end
+
+"""
+Return the unconstrained Murray minimum-work bifurcation before route-grid
+quantization.  The caller may accept this point only through the ordinary exact
+domain, outlet-access, and finite-radius predicates.  `nothing` denotes the
+weighted-geometric-median degeneracy in which the optimum coincides too closely
+with an incident endpoint and a graph fallback is required.
+"""
+function _planned_continuous_target_candidate(
+        sgrid::GraphSpatialGrid,
+        anchor_cm::SVector{3, Float64},
+        first_cluster::_PlannedPerfusionCluster,
+        second_cluster::_PlannedPerfusionCluster,
+        terminal_diameter_cm::Float64;
+        gamma::Float64,
+        proximal_gamma::Float64,
+        transition_diameter_cm::Float64,
+        minimum_branch_length_cm::Float64)
+    minimum_branch_length_cm > DEGENERATE_SEGMENT_LENGTH_CM || error(
+        "planned minimum branch length must exceed the degenerate-edge guard")
+    positions, weights, desired = _planned_bifurcation_target_problem(
+        anchor_cm, first_cluster, second_cluster, terminal_diameter_cm;
+        gamma=gamma,
+        proximal_gamma=proximal_gamma,
+        transition_diameter_cm=transition_diameter_cm)
+    all(norm(desired - position) >= minimum_branch_length_cm *
+        (1.0 - 1.0e-9) for position in positions) || return nothing
+    objective_cm = sum(
+        weights[index] * norm(desired - positions[index]) for index in 1:3)
+    return (
+        point=desired,
+        graph_index=first(_nearest_graph_index(sgrid, desired)),
+        straight_objective=objective_cm,
+        direct_only=true,
+    )
 end
 
 function _planned_cluster_target_candidates(
@@ -517,14 +2359,7 @@ function _planned_cluster_target_candidates(
         "planned bifurcation graph-search hops must be nonnegative")
     maximum_candidates >= 1 || error(
         "planned bifurcation candidate count must be positive")
-    positions = (anchor_cm, first_cluster.centroid_cm,
-                 second_cluster.centroid_cm)
-    weights = _planned_bifurcation_weights(
-        first_cluster, second_cluster, terminal_diameter_cm;
-        gamma=gamma,
-        proximal_gamma=proximal_gamma,
-        transition_diameter_cm=transition_diameter_cm)
-    desired = _minimum_work_bifurcation_point(
+    positions, weights, desired = _planned_bifurcation_target_problem(
         anchor_cm, first_cluster, second_cluster, terminal_diameter_cm;
         gamma=gamma,
         proximal_gamma=proximal_gamma,
@@ -547,6 +2382,7 @@ function _planned_cluster_target_candidates(
                 point=point,
                 graph_index=graph_index,
                 straight_objective=objective_cm,
+                direct_only=false,
             ))
         end
         depth >= search_hops && continue
@@ -580,28 +2416,132 @@ end
 Audit the exact piecewise-linear representation that will be committed.
 
 Construction stores every path after `_densify_path`; therefore admissibility
-of only the unsplit chord is insufficient.  The audit deliberately applies the
-same exact voxel predicate to every final subsegment before any tree mutation.
+of only the unsplit chord is insufficient. Ordinary predicted geometry is
+checked edge-by-edge with the exact voxel predicate. A fixed-XCAT anchor may
+instead contribute one straight, explicitly labelled ingress prefix ending at
+the first in-domain path point. That prefix is accepted only when its free
+length beyond the connected union of finite-radius XCAT capsules is within the
+declared anchor-gap contract. No later edge receives this exception.
 """
 function _planned_commit_path_domain_audit(
         domain::VoxelShellDomain,
         start_cm::SVector{3, Float64},
         path_points::Vector{SVector{3, Float64}},
-        max_segment_length_cm::Float64)
+        max_segment_length_cm::Float64;
+        tree::Union{Nothing, GrowthTree}=nothing,
+        anchor::Union{Nothing, GrowthAnchor}=nothing,
+        candidate_radius_cm::Float64=0.0,
+        max_anchor_gap_cm::Float64=0.0,
+        segment_index=nothing,
+        obstacle_radii_cm=nothing,
+        maximum_xcat_radius_cm=nothing)
     max_segment_length_cm > 0.0 || error(
         "planned commit segment length must be positive")
+    isempty(path_points) && return (
+        valid=false,
+        invalid_edge=0,
+        edge_start=start_cm,
+        edge_stop=start_cm,
+        committed_points=SVector{3, Float64}[start_cm],
+        xcat_ingress_segment_count=0,
+        xcat_exit_excess_cm=Inf,
+    )
     committed = _densify_path(
         vcat(SVector{3, Float64}[start_cm], path_points),
         max_segment_length_cm)
     for edge in 1:(length(committed) - 1)
         _segment_stays_in_voxel_domain(
             domain, committed[edge], committed[edge + 1]) && continue
+        # The only non-myocardial representation admitted by the planned
+        # constructor is the one connected exit from supplied XCAT anatomy.
+        # Its endpoint is the first original route point, not an arbitrary
+        # densified point; all original route geometry after that endpoint is
+        # audited normally below.
+        special_entry = tree !== nothing && anchor !== nothing &&
+            !_point_in_domain(domain, start_cm) &&
+            _growth_anchor_matches_tree(tree, anchor) &&
+            norm(anchor.point - start_cm) <= DEGENERATE_SEGMENT_LENGTH_CM &&
+            _anchor_touches_xcat(tree, anchor) &&
+            isfinite(candidate_radius_cm) && candidate_radius_cm > 0.0 &&
+            (isfinite(max_anchor_gap_cm) && max_anchor_gap_cm >= 0.0 ||
+             max_anchor_gap_cm == Inf) &&
+            _point_in_domain(domain, first(path_points))
+        if !special_entry
+            return (
+                valid=false,
+                invalid_edge=edge,
+                edge_start=committed[edge],
+                edge_stop=committed[edge + 1],
+                committed_points=committed,
+                xcat_ingress_segment_count=0,
+                xcat_exit_excess_cm=Inf,
+            )
+        end
+
+        ingress_endpoint = first(path_points)
+        exit_excess_cm = _growth_xcat_exit_excess_length_cm(
+            tree, anchor, ingress_endpoint, candidate_radius_cm;
+            segment_index=segment_index,
+            obstacle_radii_cm=obstacle_radii_cm,
+            maximum_xcat_radius_cm=maximum_xcat_radius_cm)
+        if exit_excess_cm > max_anchor_gap_cm * (1.0 + 1.0e-9)
+            return (
+                valid=false,
+                invalid_edge=edge,
+                edge_start=committed[edge],
+                edge_stop=committed[edge + 1],
+                committed_points=committed,
+                xcat_ingress_segment_count=0,
+                xcat_exit_excess_cm=exit_excess_cm,
+            )
+        end
+
+        ingress_points = _densify_path(
+            SVector{3, Float64}[start_cm, ingress_endpoint],
+            max_segment_length_cm)
+        entered_domain = false
+        for ingress_edge in 1:(length(ingress_points) - 1)
+            edge_in_domain = _segment_stays_in_voxel_domain(
+                domain, ingress_points[ingress_edge],
+                ingress_points[ingress_edge + 1])
+            if entered_domain && !edge_in_domain
+                return (
+                    valid=false,
+                    invalid_edge=ingress_edge,
+                    edge_start=ingress_points[ingress_edge],
+                    edge_stop=ingress_points[ingress_edge + 1],
+                    committed_points=committed,
+                    xcat_ingress_segment_count=0,
+                    xcat_exit_excess_cm=exit_excess_cm,
+                )
+            end
+            entered_domain |= edge_in_domain
+        end
+        tail_points = _densify_path(path_points, max_segment_length_cm)
+        committed = vcat(ingress_points, tail_points[2:end])
+        ingress_segment_count = length(ingress_points) - 1
+        for tail_edge in ingress_segment_count + 1:(length(committed) - 1)
+            _segment_stays_in_voxel_domain(
+                domain, committed[tail_edge],
+                committed[tail_edge + 1]) && continue
+            return (
+                valid=false,
+                invalid_edge=tail_edge,
+                edge_start=committed[tail_edge],
+                edge_stop=committed[tail_edge + 1],
+                committed_points=committed,
+                xcat_ingress_segment_count=ingress_segment_count,
+                xcat_exit_excess_cm=exit_excess_cm,
+            )
+        end
         return (
-            valid=false,
-            invalid_edge=edge,
-            edge_start=committed[edge],
-            edge_stop=committed[edge + 1],
+            valid=true,
+            invalid_edge=0,
+            edge_start=start_cm,
+            edge_stop=start_cm,
             committed_points=committed,
+            xcat_ingress_segment_count=ingress_segment_count,
+            xcat_exit_excess_cm=exit_excess_cm,
         )
     end
     return (
@@ -610,6 +2550,8 @@ function _planned_commit_path_domain_audit(
         edge_start=start_cm,
         edge_stop=start_cm,
         committed_points=committed,
+        xcat_ingress_segment_count=0,
+        xcat_exit_excess_cm=0.0,
     )
 end
 
@@ -628,7 +2570,14 @@ function _planned_domain_admissible_prefix_trim(
         domain::VoxelShellDomain,
         start_cm::SVector{3, Float64},
         path_points::Vector{SVector{3, Float64}},
-        max_segment_length_cm::Float64)
+        max_segment_length_cm::Float64;
+        tree::Union{Nothing, GrowthTree}=nothing,
+        anchor::Union{Nothing, GrowthAnchor}=nothing,
+        candidate_radius_cm::Float64=0.0,
+        max_anchor_gap_cm::Float64=0.0,
+        segment_index=nothing,
+        obstacle_radii_cm=nothing,
+        maximum_xcat_radius_cm=nothing)
     original = _remove_degenerate_path_edges(start_cm, path_points)
     isempty(original) && return original
     trimmed = _remove_degenerate_path_edges(
@@ -636,10 +2585,22 @@ function _planned_domain_admissible_prefix_trim(
     isempty(trimmed) && return trimmed
     trimmed == original && return original
     trimmed_audit = _planned_commit_path_domain_audit(
-        domain, start_cm, trimmed, max_segment_length_cm)
+        domain, start_cm, trimmed, max_segment_length_cm;
+        tree=tree, anchor=anchor,
+        candidate_radius_cm=candidate_radius_cm,
+        max_anchor_gap_cm=max_anchor_gap_cm,
+        segment_index=segment_index,
+        obstacle_radii_cm=obstacle_radii_cm,
+        maximum_xcat_radius_cm=maximum_xcat_radius_cm)
     trimmed_audit.valid && return trimmed
     original_audit = _planned_commit_path_domain_audit(
-        domain, start_cm, original, max_segment_length_cm)
+        domain, start_cm, original, max_segment_length_cm;
+        tree=tree, anchor=anchor,
+        candidate_radius_cm=candidate_radius_cm,
+        max_anchor_gap_cm=max_anchor_gap_cm,
+        segment_index=segment_index,
+        obstacle_radii_cm=obstacle_radii_cm,
+        maximum_xcat_radius_cm=maximum_xcat_radius_cm)
     return original_audit.valid ? original : trimmed
 end
 
@@ -656,15 +2617,19 @@ function _route_hierarchical_branch(
         candidate_radius_cm::Float64;
         target_graph_index::Union{Nothing, Int}=nothing,
         exact_target::Bool=false,
+        allow_graph_routing::Bool=true,
         max_anchor_gap_cm::Float64=Inf,
         max_terminal_snap_cm::Float64=Inf,
         max_path_nodes::Int=64,
         max_segment_length_cm::Float64=0.05,
         smooth_passes::Int=0,
         spline_density::Int=1,
+        self_clearance_conflict_state_limit::Int=256,
         external_collision_obstacles=(),
         additional_edge_clearance=(edge_start, edge_stop) -> true,
         routing_cache::Union{Nothing, GrowthRoutingCache}=nothing,
+        route_field_csr::Union{Nothing, _DomainGraphCSR}=nothing,
+        route_source_cache::Union{Nothing,Base.RefValue{Any}}=nothing,
         diagnostic_ref=nothing)
     reject(reason) = begin
         diagnostic_ref === nothing || (diagnostic_ref[] = reason)
@@ -683,43 +2648,210 @@ function _route_hierarchical_branch(
     path_points = if direct
         SVector{3, Float64}[target_cm]
     else
-        graph_index = target_graph_index === nothing ?
-            first(_nearest_graph_index(sgrid, target_cm)) : target_graph_index
-        active_routing_cache = routing_cache === nothing ?
-            GrowthRoutingCache() : routing_cache
-        path_ids = _growth_shortest_path_astar_compact!(
-            route_workspace, graph, sgrid, domain, tree, segment_index,
-            anchor, graph_index;
-            candidate_radius_cm=candidate_radius_cm,
-            max_anchor_gap_cm=max_anchor_gap_cm,
-            collision_state=collision_state,
-            routing_cache=active_routing_cache,
-            allow_route_failure_cache=true,
-            external_collision_obstacles=external_collision_obstacles,
-            additional_edge_clearance=additional_edge_clearance)
-        isempty(path_ids) && return reject((
-            reason=:route_empty,
+        allow_graph_routing || return reject((
+            reason=:continuous_minimum_inadmissible,
             anchor=anchor,
             target_cm=target_cm,
             candidate_radius_cm=candidate_radius_cm,
         ))
-        raw = SVector{3, Float64}[graph.points[index] for index in path_ids]
-        prepared = _prepare_branch_path(raw, domain;
-            max_nodes=max_path_nodes,
-            smooth_passes=smooth_passes,
-            spline_density=spline_density)
-        prepared = _planned_domain_admissible_prefix_trim(
-            domain, anchor.point, prepared, max_segment_length_cm)
-        if exact_target
-            _snap_growth_path_terminal!(
-                prepared, anchor.point, target_cm, domain,
-                max_terminal_snap_cm) === :rejected && return reject((
-                    reason=:terminal_snap_rejected,
-                    anchor=anchor,
-                    target_cm=target_cm,
+        active_routing_cache = routing_cache === nothing ?
+            GrowthRoutingCache() : routing_cache
+        graph_route_diagnostic = Ref{Any}(nothing)
+        connector_paths = nothing
+        terminal_refinement_diagnostic = nothing
+        path_ids = if exact_target
+            # A nearest-node snap is not a complete terminal routing method:
+            # its one connector can be blocked by the paired venous/arterial
+            # outlet even when another portal within the declared snap ball is
+            # admissible.  Optimize jointly over every exact anchor connector
+            # and every exact terminal connector.  This changes only the
+            # discretization of the search, never a physical predicate.
+            source_contract = (
+                anchor=anchor,
+                candidate_radius_cm=candidate_radius_cm,
+                max_anchor_gap_cm=max_anchor_gap_cm,
+                tree_segment_count=length(tree.segment_start),
+                graph_node_count=length(graph.points),
+            )
+            cached_sources = route_source_cache === nothing ? nothing :
+                route_source_cache[]
+            if cached_sources !== nothing &&
+                    cached_sources.contract != source_contract
+                error("growth graph-source cache was reused under a different " *
+                      "exact-terminal route contract")
+            end
+            source_diagnostic = Ref{Any}(nothing)
+            if cached_sources === nothing
+                sources = _growth_free_graph_sources(
+                    graph, domain, tree, segment_index, anchor,
+                    candidate_radius_cm,
+                    collision_state.obstacle_radii_cm,
+                    collision_state.maximum_obstacle_radius_cm,
+                    collision_state.maximum_xcat_radius_cm;
+                    max_anchor_gap_cm=max_anchor_gap_cm,
+                    sgrid=sgrid,
+                    collision_state=collision_state,
+                    routing_cache=active_routing_cache,
+                    external_collision_obstacles=
+                        external_collision_obstacles,
+                    additional_edge_clearance=additional_edge_clearance,
+                    diagnostic_ref=source_diagnostic)
+                source_connector_costs_cm = [
+                    norm(graph.points[source] - anchor.point)
+                    for source in sources]
+                route_source_cache === nothing || (route_source_cache[] = (
+                    contract=source_contract,
+                    sources=sources,
+                    connector_costs_cm=source_connector_costs_cm,
+                    diagnostic=source_diagnostic[],
                 ))
+            else
+                sources = cached_sources.sources
+                source_connector_costs_cm =
+                    cached_sources.connector_costs_cm
+                source_diagnostic[] = get(
+                    cached_sources, :diagnostic, nothing)
+            end
+            isempty(sources) && return reject((
+                reason=:no_free_graph_sources,
+                anchor=anchor,
+                target_cm=target_cm,
+                candidate_radius_cm=candidate_radius_cm,
+                source_search=source_diagnostic[],
+            ))
+
+            coarse_goals = _planned_terminal_graph_goals(
+                tree, segment_index, collision_state,
+                graph, sgrid, domain, target_cm,
+                candidate_radius_cm, max_terminal_snap_cm;
+                external_collision_obstacles=
+                    external_collision_obstacles,
+                additional_edge_clearance=additional_edge_clearance)
+            coarse_route_diagnostic = Ref{Any}(nothing)
+            exact_path_ids =
+                _planned_shortest_self_clear_path_multi_connector_compact!(
+                    route_workspace, graph,
+                    sources, source_connector_costs_cm,
+                    coarse_goals.indices,
+                    coarse_goals.connector_costs_cm,
+                    coarse_goals.connector_paths,
+                    anchor.point, target_cm,
+                    tree, segment_index, collision_state,
+                    candidate_radius_cm;
+                    external_collision_obstacles=
+                        external_collision_obstacles,
+                    diagnostic_ref=coarse_route_diagnostic,
+                    additional_edge_clearance=additional_edge_clearance,
+                    routing_cache=active_routing_cache,
+                    route_field_csr=route_field_csr,
+                    maximum_conflict_states=
+                        self_clearance_conflict_state_limit)
+            goals = coarse_goals
+            refined_route_diagnostic = Ref{Any}(nothing)
+            if isempty(exact_path_ids)
+                goals = _planned_refined_terminal_graph_goals(
+                    tree, segment_index, collision_state,
+                    graph, sgrid, domain, target_cm,
+                    candidate_radius_cm, max_terminal_snap_cm;
+                    external_collision_obstacles=
+                        external_collision_obstacles,
+                    additional_edge_clearance=additional_edge_clearance,
+                    routing_cache=active_routing_cache)
+                terminal_refinement_diagnostic =
+                    goals.refinement_diagnostic
+                if !isempty(goals.indices)
+                    exact_path_ids =
+                        _planned_shortest_self_clear_path_multi_connector_compact!(
+                            route_workspace, graph,
+                            sources, source_connector_costs_cm,
+                            goals.indices, goals.connector_costs_cm,
+                            goals.connector_paths,
+                            anchor.point, target_cm, tree, segment_index,
+                            collision_state, candidate_radius_cm;
+                            external_collision_obstacles=
+                                external_collision_obstacles,
+                            diagnostic_ref=refined_route_diagnostic,
+                            additional_edge_clearance=
+                                additional_edge_clearance,
+                            routing_cache=active_routing_cache,
+                            route_field_csr=route_field_csr,
+                            maximum_conflict_states=
+                                self_clearance_conflict_state_limit)
+                end
+            end
+            isempty(exact_path_ids) && return reject((
+                reason=:route_empty,
+                anchor=anchor,
+                target_cm=target_cm,
+                candidate_radius_cm=candidate_radius_cm,
+                source_search=source_diagnostic[],
+                coarse_goal_count=length(coarse_goals.indices),
+                refined_goal_count=goals.refinement ?
+                    length(goals.indices) : 0,
+                coarse_route_diagnostic=coarse_route_diagnostic[],
+                refinement_diagnostic=goals.refinement_diagnostic,
+                refined_route_diagnostic=refined_route_diagnostic[],
+            ))
+            connector_paths = goals.connector_paths
+            graph_route_diagnostic[] = (
+                reason=:ready,
+                source_search=source_diagnostic[],
+                terminal_refinement=goals.refinement,
+                refinement_diagnostic=goals.refinement_diagnostic,
+            )
+            exact_path_ids
+        else
+            graph_index = target_graph_index === nothing ?
+                first(_nearest_graph_index(sgrid, target_cm)) :
+                target_graph_index
+            ordinary_path_ids = _growth_shortest_path_astar_compact!(
+                route_workspace, graph, sgrid, domain, tree, segment_index,
+                anchor, graph_index;
+                candidate_radius_cm=candidate_radius_cm,
+                max_anchor_gap_cm=max_anchor_gap_cm,
+                collision_state=collision_state,
+                routing_cache=active_routing_cache,
+                source_cache=route_source_cache,
+                allow_route_failure_cache=true,
+                external_collision_obstacles=external_collision_obstacles,
+                additional_edge_clearance=additional_edge_clearance,
+                diagnostic_ref=graph_route_diagnostic)
+            isempty(ordinary_path_ids) && return reject((
+                reason=:route_empty,
+                anchor=anchor,
+                target_cm=target_cm,
+                candidate_radius_cm=candidate_radius_cm,
+                graph_route_diagnostic=graph_route_diagnostic[],
+            ))
+            ordinary_path_ids
         end
-        prepared
+        if exact_target
+            selected_portal = last(path_ids)
+            connector_paths === nothing && error(
+                "exact terminal route did not retain connector paths")
+            haskey(connector_paths, selected_portal) || error(
+                "exact terminal route ended at an unregistered connector portal")
+            exact_path = SVector{3, Float64}[
+                graph.points[index] for index in path_ids]
+            append!(exact_path, connector_paths[selected_portal])
+            _remove_degenerate_path_edges(anchor.point, exact_path)
+        else
+            raw = SVector{3, Float64}[
+                graph.points[index] for index in path_ids]
+            prepared = _prepare_branch_path(raw, domain;
+                max_nodes=max_path_nodes,
+                smooth_passes=smooth_passes,
+                spline_density=spline_density)
+            _planned_domain_admissible_prefix_trim(
+                domain, anchor.point, prepared, max_segment_length_cm;
+                tree=tree, anchor=anchor,
+                candidate_radius_cm=candidate_radius_cm,
+                max_anchor_gap_cm=max_anchor_gap_cm,
+                segment_index=segment_index,
+                obstacle_radii_cm=collision_state.obstacle_radii_cm,
+                maximum_xcat_radius_cm=
+                    collision_state.maximum_xcat_radius_cm)
+        end
     end
     path_points = _remove_degenerate_path_edges(anchor.point, path_points)
     isempty(path_points) && return reject((
@@ -734,7 +2866,13 @@ function _route_hierarchical_branch(
             target_error_cm=norm(last(path_points) - target_cm),
         ))
     commit_domain_audit = _planned_commit_path_domain_audit(
-        domain, anchor.point, path_points, max_segment_length_cm)
+        domain, anchor.point, path_points, max_segment_length_cm;
+        tree=tree, anchor=anchor,
+        candidate_radius_cm=candidate_radius_cm,
+        max_anchor_gap_cm=max_anchor_gap_cm,
+        segment_index=segment_index,
+        obstacle_radii_cm=collision_state.obstacle_radii_cm,
+        maximum_xcat_radius_cm=collision_state.maximum_xcat_radius_cm)
     commit_domain_audit.valid || return reject((
         reason=:outside_domain_at_commit_resolution,
         invalid_edge=commit_domain_audit.invalid_edge,
@@ -778,12 +2916,15 @@ function _route_hierarchical_branch(
         ))
         previous = point
     end
+    self_clearance_violation = Ref{Any}(nothing)
     _growth_path_has_self_clearance(
-        anchor.point, path_points, candidate_radius_cm) || return reject((
+        anchor.point, path_points, candidate_radius_cm;
+        violation_ref=self_clearance_violation) || return reject((
             reason=:self_clearance,
             anchor=anchor,
             target_cm=target_cm,
             candidate_radius_cm=candidate_radius_cm,
+            violation=self_clearance_violation[],
         ))
     diagnostic_ref === nothing || (diagnostic_ref[] = (reason=:ready,))
     return path_points
@@ -915,17 +3056,32 @@ other candidate construction edges.
 """
 function _planned_terminal_edge_transitions(
         graph::DomainGraph,
+        sgrid::GraphSpatialGrid,
         target_cm::SVector{3, Float64},
         connector_limit_cm::Float64)
     connector_limit_cm >= 0.0 || error(
         "terminal transition radius must be nonnegative")
+    length(sgrid.points) == length(graph.points) || error(
+        "terminal transition spatial grid does not match the route graph")
+    maximum_edge_length_cm = sgrid.maximum_edge_length_cm
+    isfinite(maximum_edge_length_cm) && maximum_edge_length_cm >= 0.0 ||
+        error("terminal transition query requires a finite graph-edge bound")
     radius2 = connector_limit_cm^2
     tolerance2 = 128.0 * eps(Float64) * max(radius2, 1.0)
     transitions = NamedTuple{
         (:graph_index, :other_graph_index, :point),
         Tuple{Int, Int, SVector{3, Float64}}}[]
+    # If segment [a,b] intersects B(t,R), each endpoint is within R+|a-b|
+    # of t.  Querying graph vertices out to R+Lmax is therefore a complete
+    # broad phase for every crossing edge, but avoids an O(|E|) whole-graph
+    # scan for each of millions of possible terminal refinements.
+    broad_radius_cm = connector_limit_cm + maximum_edge_length_cm
+    broad_radius_cm += 256eps(Float64) * max(broad_radius_cm, 1.0)
+    candidate_vertices = _point_grid_radius_candidates(
+        sgrid.points, sgrid.grid, target_cm, broad_radius_cm)
+    sort!(unique!(candidate_vertices))
     crossing_edges = 0
-    for first_graph_index in eachindex(graph.points)
+    for first_graph_index in candidate_vertices
         first_point = graph.points[first_graph_index]
         first_offset = first_point - target_cm
         first_distance2 = sum(abs2, first_offset)
@@ -978,6 +3134,17 @@ function _planned_terminal_edge_transitions(
         transition.other_graph_index,
         transition.point[1], transition.point[2], transition.point[3]))
     return transitions, crossing_edges
+end
+
+# Convenience path for focused callers.  Production constructs the spatial
+# grid once and calls the four-argument method above.
+function _planned_terminal_edge_transitions(
+        graph::DomainGraph,
+        target_cm::SVector{3, Float64},
+        connector_limit_cm::Float64)
+    return _planned_terminal_edge_transitions(
+        graph, _build_graph_spatial_grid(graph),
+        target_cm, connector_limit_cm)
 end
 
 function _planned_terminal_escape_spacings(
@@ -1040,7 +3207,7 @@ function _planned_refined_terminal_graph_goals(
     interface_scan_started_at = time_ns()
     edge_transitions, crossing_edge_count =
         _planned_terminal_edge_transitions(
-            graph, target_cm, connector_limit_cm)
+            graph, sgrid, target_cm, connector_limit_cm)
     interface_scan_nanoseconds = time_ns() - interface_scan_started_at
     empty_result(reason; kwargs...) = (
         indices=Int[],
@@ -1488,10 +3655,22 @@ function _planned_refined_terminal_graph_goals(
     return result
 end
 
-function _planned_shortest_path_multi_goal_compact!(
+"""
+Find the globally minimum graph route between admissible off-graph source and
+goal connector sets, lazily removing only graph edges that fail the exact
+finite-radius predicates.
+
+Both connector costs participate in the A* objective.  Source connectors are
+screened by the caller because an attached tree anchor has a connected-lumen
+exemption that ordinary graph edges do not; goal connectors are likewise
+constructed and screened by the terminal-interface planner.  Every returned
+piecewise-linear path is still revalidated by the serial precommit audit.
+"""
+function _planned_shortest_path_multi_connector_compact!(
         route_workspace::RouteWorkspace,
         graph::DomainGraph,
-        source_graph_index::Int,
+        sources::Vector{Int},
+        source_connector_costs_cm::Vector{Float64},
         goals::Vector{Int},
         goal_connector_costs_cm::Vector{Float64},
         target_cm::SVector{3, Float64},
@@ -1502,56 +3681,96 @@ function _planned_shortest_path_multi_goal_compact!(
         external_collision_obstacles=(),
         diagnostic_ref=nothing,
         additional_edge_clearance=(edge_start, edge_stop) -> true,
-        routing_cache::Union{Nothing, GrowthRoutingCache}=nothing)
+        routing_cache::Union{Nothing, GrowthRoutingCache}=nothing,
+        route_field_csr::Union{Nothing, _DomainGraphCSR}=nothing,
+        additional_forbidden_edges::Union{Nothing, Set{UInt64}}=nothing)
     report(detail) = begin
         diagnostic_ref === nothing || (diagnostic_ref[] = detail)
         nothing
     end
-    if isempty(goals)
-        report((reason=:no_goals, goal_count=0, blocked_edge_count=0,
+    if isempty(sources) || isempty(goals)
+        report((reason=isempty(sources) ? :no_sources : :no_goals,
+                source_count=length(sources), goal_count=length(goals),
+                blocked_edge_count=0,
                 reroutes=0))
         return Int[]
     end
+    length(sources) == length(source_connector_costs_cm) || error(
+        "planned source connector count does not match source count")
+    length(goals) == length(goal_connector_costs_cm) || error(
+        "planned goal connector count does not match goal count")
+    exact_forbidden_edges = additional_forbidden_edges === nothing ?
+        Set{UInt64}() : additional_forbidden_edges
+    constraint_contract = isempty(exact_forbidden_edges) ? nothing :
+        sort!(collect(exact_forbidden_edges))
     cache = routing_cache === nothing ? GrowthRoutingCache() : routing_cache
     route_key = _growth_route_cache_key(
-        :planned_multi_goal, Int[source_graph_index], goals,
-        goal_connector_costs_cm, target_cm, candidate_radius_cm)
+        :planned_multi_connector, sources, goals,
+        vcat(source_connector_costs_cm, goal_connector_costs_cm),
+        target_cm, candidate_radius_cm, 0.0, constraint_contract)
     if route_key in cache.failed_routes
         cache.failed_route_hits += 1
         report((reason=:cached_route_empty,
+                source_count=length(sources),
                 goal_count=length(goals),
+                exact_forbidden_edge_count=length(exact_forbidden_edges),
                 blocked_edge_count=length(cache.blocked_edges),
                 reroutes=cache.reroutes))
         return Int[]
     end
     cached_candidate = get(cache.successful_routes, route_key, nothing)
     while true
-        cache_usable = cached_candidate !== nothing && all(
-            _route_undirected_edge_key(
-                cached_candidate[position], cached_candidate[position + 1]) ∉
-                cache.blocked_edges
-            for position in 1:(length(cached_candidate) - 1))
+        cache_usable = cached_candidate !== nothing && all(begin
+            edge = _route_undirected_edge_key(
+                cached_candidate[position], cached_candidate[position + 1])
+            edge ∉ cache.blocked_edges && edge ∉ exact_forbidden_edges
+        end for position in 1:(length(cached_candidate) - 1))
         path = if cache_usable
             cache.successful_route_hits += 1
             path_from_cache = copy(cached_candidate)
             cached_candidate = nothing
             path_from_cache
         else
-            astar_started_at = time_ns()
-            proposed = _shortest_path_astar_candidates!(
-                route_workspace, graph,
-                [source_graph_index], [0.0],
-                goals, goal_connector_costs_cm, target_cm;
-                forbidden_edges=cache.blocked_edges)
-            cache.astar_nanoseconds += time_ns() - astar_started_at
-            cache.astar_calls += 1
-            proposed
+            forbidden_edges = isempty(exact_forbidden_edges) ?
+                cache.blocked_edges :
+                union(cache.blocked_edges, exact_forbidden_edges)
+            if route_field_csr !== nothing &&
+                    collision_state.gpu_enabled && gpu_available() &&
+                    length(graph.points) >= 4_096
+                route_field_started_at = time_ns()
+                cache.gpu_route_field_calls += 1
+                result = try
+                    _gpu_certified_shortest_path_candidates(
+                        route_field_csr::_DomainGraphCSR,
+                        sources, source_connector_costs_cm,
+                        goals, goal_connector_costs_cm;
+                        forbidden_edges=forbidden_edges)
+                finally
+                    cache.gpu_route_field_nanoseconds +=
+                        time_ns() - route_field_started_at
+                end
+                result.route_field === nothing ||
+                    (cache.gpu_route_field_certified_calls += 1)
+                result.path
+            else
+                astar_started_at = time_ns()
+                proposed = _shortest_path_astar_candidates!(
+                    route_workspace, graph,
+                    sources, source_connector_costs_cm,
+                    goals, goal_connector_costs_cm, target_cm;
+                    forbidden_edges=forbidden_edges)
+                cache.astar_nanoseconds += time_ns() - astar_started_at
+                cache.astar_calls += 1
+                proposed
+            end
         end
         if isempty(path)
             push!(cache.failed_routes, route_key)
             report((
                 reason=:route_empty,
+                source_count=length(sources),
                 goal_count=length(goals),
+                exact_forbidden_edge_count=length(exact_forbidden_edges),
                 blocked_edge_count=length(cache.blocked_edges),
                 reroutes=cache.reroutes,
                 cpu_clearance_checks=cache.cpu_clearance_checks,
@@ -1615,7 +3834,9 @@ function _planned_shortest_path_multi_goal_compact!(
             cache.successful_routes[route_key] = copy(path)
             report((
                 reason=:ready,
+                source_count=length(sources),
                 goal_count=length(goals),
+                exact_forbidden_edge_count=length(exact_forbidden_edges),
                 blocked_edge_count=length(cache.blocked_edges),
                 reroutes=cache.reroutes,
                 cpu_clearance_checks=cache.cpu_clearance_checks,
@@ -1628,12 +3849,345 @@ function _planned_shortest_path_multi_goal_compact!(
     end
 end
 
+const _PLANNED_ROUTE_PRIMITIVE = Tuple{Symbol, UInt64}
+
+function _planned_route_constraint_key(
+        excluded_sources::BitSet,
+        excluded_goals::BitSet,
+        forbidden_edges::Set{UInt64})
+    io = IOBuffer()
+    serialize(io, collect(excluded_sources))
+    serialize(io, collect(excluded_goals))
+    serialize(io, sort!(collect(forbidden_edges)))
+    return bytes2hex(SHA.sha256(take!(io)))
+end
+
+function _planned_connector_route_geometry(
+        graph::DomainGraph,
+        path::Vector{Int},
+        source_cm::SVector{3, Float64},
+        connector_paths::AbstractDict{Int, Vector{SVector{3, Float64}}})
+    isempty(path) && return (
+        points=SVector{3, Float64}[],
+        primitives=_PLANNED_ROUTE_PRIMITIVE[])
+    selected_goal = last(path)
+    haskey(connector_paths, selected_goal) || error(
+        "self-clearance route ended at an unregistered connector portal")
+    positions = SVector{3, Float64}[source_cm]
+    primitives = _PLANNED_ROUTE_PRIMITIVE[]
+    function append_edge!(point::SVector{3, Float64}, primitive)
+        norm(point - positions[end]) > DEGENERATE_SEGMENT_LENGTH_CM ||
+            return nothing
+        push!(positions, point)
+        push!(primitives, primitive)
+        return nothing
+    end
+    append_edge!(graph.points[first(path)],
+        (:source, UInt64(first(path))))
+    for position in 1:(length(path) - 1)
+        first_node = path[position]
+        second_node = path[position + 1]
+        append_edge!(graph.points[second_node],
+            (:edge, _route_undirected_edge_key(first_node, second_node)))
+    end
+    for point in connector_paths[selected_goal]
+        append_edge!(point, (:goal, UInt64(selected_goal)))
+    end
+    length(primitives) == length(positions) - 1 || error(
+        "route primitive provenance does not match route geometry")
+    return (
+        points=positions[2:end],
+        primitives=primitives,
+    )
+end
+
+function _planned_route_self_clearance_conflict(
+        graph::DomainGraph,
+        path::Vector{Int},
+        source_cm::SVector{3, Float64},
+        connector_paths::AbstractDict{Int, Vector{SVector{3, Float64}}},
+        candidate_radius_cm::Float64)
+    geometry = _planned_connector_route_geometry(
+        graph, path, source_cm, connector_paths)
+    violation = Ref{Any}(nothing)
+    _growth_path_has_self_clearance(
+        source_cm, geometry.points, candidate_radius_cm;
+        violation_ref=violation) && return nothing
+    detail = violation[]
+    detail === nothing && error(
+        "self-clearance rejection did not identify its conflicting edges")
+    first_edge = hasproperty(detail, :first_edge) ?
+        detail.first_edge : detail.prior_edge
+    second_edge = hasproperty(detail, :second_edge) ?
+        detail.second_edge : length(geometry.primitives)
+    1 <= first_edge <= length(geometry.primitives) || error(
+        "self-clearance first-edge provenance is outside the route")
+    1 <= second_edge <= length(geometry.primitives) || error(
+        "self-clearance second-edge provenance is outside the route")
+    return (
+        first_primitive=geometry.primitives[first_edge],
+        second_primitive=geometry.primitives[second_edge],
+        violation=detail,
+    )
+end
+
+function _planned_connector_route_objective(
+        graph::DomainGraph,
+        path::Vector{Int},
+        sources::Vector{Int},
+        source_connector_costs_cm::Vector{Float64},
+        goals::Vector{Int},
+        goal_connector_costs_cm::Vector{Float64})
+    isempty(path) && return Inf
+    source_cost = Dict{Int, Float64}()
+    for (source, cost) in zip(sources, source_connector_costs_cm)
+        source_cost[source] = min(get(source_cost, source, Inf), cost)
+    end
+    goal_cost = Dict{Int, Float64}()
+    for (goal, cost) in zip(goals, goal_connector_costs_cm)
+        goal_cost[goal] = min(get(goal_cost, goal, Inf), cost)
+    end
+    objective = get(source_cost, first(path), Inf) +
+        get(goal_cost, last(path), Inf)
+    isfinite(objective) || error(
+        "routed path endpoints do not belong to the active connector sets")
+    for position in 1:(length(path) - 1)
+        first_node = path[position]
+        second_node = path[position + 1]
+        edge_position = findfirst(==(second_node), graph.neighbors[first_node])
+        edge_position === nothing && error(
+            "routed path contains a non-graph edge")
+        objective += graph.costs[first_node][edge_position]
+    end
+    return objective
+end
+
 """
-Route an exact terminal daughter prospectively from a proposed graph-node
-bifurcation. The bifurcation is not yet part of `tree`, so every edge uses the
-ordinary compact-capsule predicate without a junction exemption. Clearance
-from the proposed parent and any sister daughter is checked separately before
-the complete local bifurcation is committed.
+Return the minimum-objective connector route whose complete finite-radius
+polyline is self-clear, subject to a deterministic state limit.
+
+An ordinary A* node label is insufficient because capsule self-clearance is a
+path-history constraint. This routine uses conflict-based search. Whenever the
+exact CPU audit finds two conflicting route primitives, every feasible route
+must omit at least one of them. Two child searches therefore forbid the first
+or the second primitive. A primitive is one source connector, one undirected
+graph edge, or one terminal connector. The frontier is ordered by the exact A*
+objective, so an unlimited search returns the globally minimum feasible route
+on the finite graph. Reaching the configured state limit fails closed.
+"""
+function _planned_shortest_self_clear_path_multi_connector_compact!(
+        route_workspace::RouteWorkspace,
+        graph::DomainGraph,
+        sources::Vector{Int},
+        source_connector_costs_cm::Vector{Float64},
+        goals::Vector{Int},
+        goal_connector_costs_cm::Vector{Float64},
+        connector_paths::AbstractDict{Int, Vector{SVector{3, Float64}}},
+        source_cm::SVector{3, Float64},
+        target_cm::SVector{3, Float64},
+        tree::GrowthTree,
+        segment_index::SegmentSpatialIndex,
+        collision_state::GrowthCollisionState,
+        candidate_radius_cm::Float64;
+        external_collision_obstacles=(),
+        diagnostic_ref=nothing,
+        additional_edge_clearance=(edge_start, edge_stop) -> true,
+        routing_cache::Union{Nothing, GrowthRoutingCache}=nothing,
+        route_field_csr::Union{Nothing, _DomainGraphCSR}=nothing,
+        maximum_conflict_states::Int=256)
+    maximum_conflict_states >= 1 || error(
+        "self-clearance conflict-state limit must be positive")
+    length(sources) == length(source_connector_costs_cm) || error(
+        "self-clearance source connector count mismatch")
+    length(goals) == length(goal_connector_costs_cm) || error(
+        "self-clearance goal connector count mismatch")
+    allunique(sources) || error(
+        "self-clearance routing requires unique source graph nodes")
+    allunique(goals) || error(
+        "self-clearance routing requires unique goal graph nodes")
+
+    report(detail) = begin
+        diagnostic_ref === nothing || (diagnostic_ref[] = detail)
+        nothing
+    end
+    cache = routing_cache === nothing ? GrowthRoutingCache() : routing_cache
+    cache.self_clearance_searches += 1
+    frontier = NamedTuple[]
+    visited = Set{String}()
+    generated_states = 0
+    physical_route_diagnostics = Any[]
+    function record_search!(expanded::Int, conflicts::Int;
+                            state_limit_exhausted::Bool=false)
+        cache.self_clearance_expanded_states += expanded
+        cache.self_clearance_generated_states += generated_states
+        cache.self_clearance_conflicts += conflicts
+        state_limit_exhausted &&
+            (cache.self_clearance_state_limit_exhaustions += 1)
+        return nothing
+    end
+
+    function solve_state(excluded_sources::BitSet,
+                         excluded_goals::BitSet,
+                         forbidden_edges::Set{UInt64})
+        state_key = _planned_route_constraint_key(
+            excluded_sources, excluded_goals, forbidden_edges)
+        state_key in visited && return nothing
+        push!(visited, state_key)
+        source_positions = Int[index for index in eachindex(sources)
+                               if sources[index] ∉ excluded_sources]
+        goal_positions = Int[index for index in eachindex(goals)
+                             if goals[index] ∉ excluded_goals]
+        isempty(source_positions) && return nothing
+        isempty(goal_positions) && return nothing
+        active_sources = sources[source_positions]
+        active_source_costs = source_connector_costs_cm[source_positions]
+        active_goals = goals[goal_positions]
+        active_goal_costs = goal_connector_costs_cm[goal_positions]
+        physical_diagnostic = Ref{Any}(nothing)
+        path = _planned_shortest_path_multi_connector_compact!(
+            route_workspace, graph,
+            active_sources, active_source_costs,
+            active_goals, active_goal_costs,
+            target_cm, tree, segment_index, collision_state,
+            candidate_radius_cm;
+            external_collision_obstacles=external_collision_obstacles,
+            diagnostic_ref=physical_diagnostic,
+            additional_edge_clearance=additional_edge_clearance,
+            routing_cache=cache,
+            route_field_csr=route_field_csr,
+            additional_forbidden_edges=forbidden_edges)
+        push!(physical_route_diagnostics, physical_diagnostic[])
+        isempty(path) && return nothing
+        objective = _planned_connector_route_objective(
+            graph, path,
+            active_sources, active_source_costs,
+            active_goals, active_goal_costs)
+        generated_states += 1
+        return (
+            objective=objective,
+            state_key=state_key,
+            path=path,
+            excluded_sources=excluded_sources,
+            excluded_goals=excluded_goals,
+            forbidden_edges=forbidden_edges,
+        )
+    end
+
+    root = solve_state(BitSet(), BitSet(), Set{UInt64}())
+    if root === nothing
+        record_search!(0, 0)
+        report((
+            reason=:route_empty,
+            self_clearance_conflict_states=0,
+            physical_route_diagnostics=physical_route_diagnostics,
+        ))
+        return Int[]
+    end
+    push!(frontier, root)
+    expanded_states = 0
+    conflict_count = 0
+    while !isempty(frontier)
+        sort!(frontier; by=state -> (state.objective, state.state_key))
+        state = popfirst!(frontier)
+        expanded_states += 1
+        conflict = _planned_route_self_clearance_conflict(
+            graph, state.path, source_cm, connector_paths,
+            candidate_radius_cm)
+        if conflict === nothing
+            record_search!(expanded_states, conflict_count)
+            report((
+                reason=:ready,
+                self_clearance_conflict_states=expanded_states,
+                self_clearance_generated_states=generated_states,
+                self_clearance_conflicts=conflict_count,
+                self_clearance_objective=state.objective,
+                physical_route_diagnostics=physical_route_diagnostics,
+            ))
+            return state.path
+        end
+        conflict_count += 1
+        if expanded_states >= maximum_conflict_states
+            record_search!(expanded_states, conflict_count;
+                state_limit_exhausted=true)
+            report((
+                reason=:self_clearance_state_limit,
+                self_clearance_conflict_states=expanded_states,
+                self_clearance_generated_states=generated_states,
+                self_clearance_conflicts=conflict_count,
+                maximum_conflict_states=maximum_conflict_states,
+                final_conflict=conflict,
+                physical_route_diagnostics=physical_route_diagnostics,
+            ))
+            return Int[]
+        end
+
+        primitives = conflict.first_primitive == conflict.second_primitive ?
+            _PLANNED_ROUTE_PRIMITIVE[conflict.first_primitive] :
+            _PLANNED_ROUTE_PRIMITIVE[
+                conflict.first_primitive, conflict.second_primitive]
+        sort!(primitives; by=primitive -> (String(primitive[1]), primitive[2]))
+        for primitive in primitives
+            excluded_sources = copy(state.excluded_sources)
+            excluded_goals = copy(state.excluded_goals)
+            forbidden_edges = copy(state.forbidden_edges)
+            kind, identifier = primitive
+            if kind === :source
+                push!(excluded_sources, Int(identifier))
+            elseif kind === :goal
+                push!(excluded_goals, Int(identifier))
+            elseif kind === :edge
+                push!(forbidden_edges, identifier)
+            else
+                error("unknown route self-clearance primitive $(kind)")
+            end
+            child = solve_state(
+                excluded_sources, excluded_goals, forbidden_edges)
+            child === nothing || push!(frontier, child)
+        end
+    end
+    record_search!(expanded_states, conflict_count)
+    report((
+        reason=:self_clearance_route_empty,
+        self_clearance_conflict_states=expanded_states,
+        self_clearance_generated_states=generated_states,
+        self_clearance_conflicts=conflict_count,
+        physical_route_diagnostics=physical_route_diagnostics,
+    ))
+    return Int[]
+end
+
+function _planned_shortest_path_multi_goal_compact!(
+        route_workspace::RouteWorkspace,
+        graph::DomainGraph,
+        source_graph_index::Int,
+        goals::Vector{Int},
+        goal_connector_costs_cm::Vector{Float64},
+        target_cm::SVector{3, Float64},
+        tree::GrowthTree,
+        segment_index::SegmentSpatialIndex,
+        collision_state::GrowthCollisionState,
+        candidate_radius_cm::Float64;
+        kwargs...)
+    return _planned_shortest_path_multi_connector_compact!(
+        route_workspace, graph,
+        Int[source_graph_index], Float64[0.0],
+        goals, goal_connector_costs_cm, target_cm,
+        tree, segment_index, collision_state, candidate_radius_cm;
+        kwargs...)
+end
+
+"""
+Route an exact terminal daughter prospectively from a proposed bifurcation.
+The default source is `graph.points[source_graph_index]`.  A continuous
+minimum-work bifurcation may instead provide `source_cm_override`, but it is
+accepted only as a direct, exactly audited connector when
+`allow_graph_routing=false`; an inadmissible continuous connector must fall
+back to a graph-node bifurcation rather than silently snapping its source.
+
+The bifurcation is not yet part of `tree`, so every edge uses the ordinary
+compact-capsule predicate without a junction exemption. Clearance from the
+proposed parent and any sister daughter is checked separately before the
+complete local bifurcation is committed.
 """
 function _route_planned_terminal_from_graph_node(
         tree::GrowthTree,
@@ -1647,14 +4201,18 @@ function _route_planned_terminal_from_graph_node(
         target_graph_index::Int,
         target_cm::SVector{3, Float64},
         candidate_radius_cm::Float64;
+        source_cm_override::Union{Nothing, SVector{3, Float64}}=nothing,
+        allow_graph_routing::Bool=true,
         max_terminal_snap_cm::Float64=Inf,
         max_path_nodes::Int=64,
         max_segment_length_cm::Float64=0.05,
         smooth_passes::Int=0,
         spline_density::Int=1,
+        self_clearance_conflict_state_limit::Int=256,
         external_collision_obstacles=(),
         additional_edge_clearance=(edge_start, edge_stop) -> true,
         routing_cache::Union{Nothing, GrowthRoutingCache}=nothing,
+        route_field_csr::Union{Nothing, _DomainGraphCSR}=nothing,
         refinement_cache::Union{Nothing, Base.RefValue{Any}}=nothing,
         diagnostic_ref=nothing)
     reject(reason) = begin
@@ -1663,7 +4221,8 @@ function _route_planned_terminal_from_graph_node(
     end
     checkbounds(graph.points, source_graph_index)
     checkbounds(graph.points, target_graph_index)
-    source_cm = graph.points[source_graph_index]
+    source_cm = source_cm_override === nothing ?
+        graph.points[source_graph_index] : source_cm_override
     obstacle_radii_cm = collision_state.obstacle_radii_cm
     maximum_obstacle_radius_cm = collision_state.maximum_obstacle_radius_cm
     direct = norm(target_cm - source_cm) > DEGENERATE_SEGMENT_LENGTH_CM &&
@@ -1679,6 +4238,17 @@ function _route_planned_terminal_from_graph_node(
     path_points = if direct
         SVector{3, Float64}[target_cm]
     else
+        allow_graph_routing || return reject((
+            reason=:continuous_terminal_inadmissible,
+            source_cm=source_cm,
+            target_cm=target_cm,
+            candidate_radius_cm=candidate_radius_cm,
+        ))
+        source_cm_override === nothing ||
+            norm(source_cm - graph.points[source_graph_index]) <=
+                DEGENERATE_SEGMENT_LENGTH_CM || error(
+                    "off-grid planned terminal sources cannot enter graph " *
+                    "routing; reject the continuous bifurcation first")
         coarse_goals = _planned_terminal_graph_goals(
             tree, segment_index, collision_state,
             graph, sgrid, domain, target_cm,
@@ -1686,15 +4256,19 @@ function _route_planned_terminal_from_graph_node(
             external_collision_obstacles=external_collision_obstacles,
             additional_edge_clearance=additional_edge_clearance)
         coarse_route_diagnostic = Ref{Any}(nothing)
-        path_ids = _planned_shortest_path_multi_goal_compact!(
-            route_workspace, graph, source_graph_index,
-            coarse_goals.indices, coarse_goals.connector_costs_cm, target_cm,
+        path_ids = _planned_shortest_self_clear_path_multi_connector_compact!(
+            route_workspace, graph,
+            Int[source_graph_index], Float64[0.0],
+            coarse_goals.indices, coarse_goals.connector_costs_cm,
+            coarse_goals.connector_paths, source_cm, target_cm,
             tree, segment_index, collision_state,
             candidate_radius_cm;
             external_collision_obstacles=external_collision_obstacles,
             diagnostic_ref=coarse_route_diagnostic,
             additional_edge_clearance=additional_edge_clearance,
-            routing_cache=routing_cache)
+            routing_cache=routing_cache,
+            route_field_csr=route_field_csr,
+            maximum_conflict_states=self_clearance_conflict_state_limit)
         goals = coarse_goals
         refined_route_diagnostic = Ref{Any}(nothing)
         if isempty(path_ids)
@@ -1707,15 +4281,20 @@ function _route_planned_terminal_from_graph_node(
                 routing_cache=routing_cache,
                 refinement_cache=refinement_cache)
             if !isempty(goals.indices)
-                path_ids = _planned_shortest_path_multi_goal_compact!(
-                    route_workspace, graph, source_graph_index,
-                    goals.indices, goals.connector_costs_cm, target_cm,
+                path_ids = _planned_shortest_self_clear_path_multi_connector_compact!(
+                    route_workspace, graph,
+                    Int[source_graph_index], Float64[0.0],
+                    goals.indices, goals.connector_costs_cm,
+                    goals.connector_paths, source_cm, target_cm,
                     tree, segment_index, collision_state,
                     candidate_radius_cm;
                     external_collision_obstacles=external_collision_obstacles,
                     diagnostic_ref=refined_route_diagnostic,
                     additional_edge_clearance=additional_edge_clearance,
-                    routing_cache=routing_cache)
+                    routing_cache=routing_cache,
+                    route_field_csr=route_field_csr,
+                    maximum_conflict_states=
+                        self_clearance_conflict_state_limit)
             end
         end
         isempty(path_ids) && return reject((
@@ -1732,16 +4311,10 @@ function _route_planned_terminal_from_graph_node(
         selected_portal = last(path_ids)
         haskey(goals.connector_paths, selected_portal) || error(
             "planned terminal route ended at an unregistered connector portal")
-        coarse_raw = SVector{3, Float64}[
+        exact_path = SVector{3, Float64}[
             graph.points[index] for index in path_ids]
-        prepared = _prepare_branch_path(coarse_raw, domain;
-            max_nodes=max_path_nodes,
-            smooth_passes=smooth_passes,
-            spline_density=spline_density)
-        prepared = _planned_domain_admissible_prefix_trim(
-            domain, source_cm, prepared, max_segment_length_cm)
-        append!(prepared, goals.connector_paths[selected_portal])
-        prepared
+        append!(exact_path, goals.connector_paths[selected_portal])
+        _remove_degenerate_path_edges(source_cm, exact_path)
     end
     path_points = _remove_degenerate_path_edges(source_cm, path_points)
     isempty(path_points) && return reject((
@@ -1795,12 +4368,15 @@ function _route_planned_terminal_from_graph_node(
         ))
         previous = point
     end
+    self_clearance_violation = Ref{Any}(nothing)
     _growth_path_has_self_clearance(
-        source_cm, path_points, candidate_radius_cm) || return reject((
+        source_cm, path_points, candidate_radius_cm;
+        violation_ref=self_clearance_violation) || return reject((
             reason=:self_clearance,
             source_graph_index=source_graph_index,
             target_cm=target_cm,
             candidate_radius_cm=candidate_radius_cm,
+            violation=self_clearance_violation[],
         ))
     diagnostic_ref === nothing || (diagnostic_ref[] = (
         reason=:ready,
@@ -1911,18 +4487,58 @@ function _planned_components_overlap(first, second;
     return false
 end
 
-"""
-Build the exact conflict graph for one speculative snapshot.
+function _planned_variable_radius_gpu_inputs(components)
+    proposal_count = length(components)
+    offsets = Vector{Int32}(undef, proposal_count + 1)
+    ax = Float64[]; ay = Float64[]; az = Float64[]
+    bx = Float64[]; by = Float64[]; bz = Float64[]
+    radii = Float64[]
+    for proposal in 1:proposal_count
+        offsets[proposal] = Int32(length(ax) + 1)
+        for component in components[proposal]
+            previous = component.start
+            for point in component.path
+                push!(ax, previous[1]); push!(ay, previous[2])
+                push!(az, previous[3]); push!(bx, point[1])
+                push!(by, point[2]); push!(bz, point[3])
+                push!(radii, component.radius)
+                previous = point
+            end
+        end
+    end
+    offsets[end] = Int32(length(ax) + 1)
+    length(ax) <= typemax(Int32) || error(
+        "planned proposal batch has too many edges for CUDA indexing")
+    return (offsets, ax, ay, az, bx, by, bz, radii)
+end
 
-An x-axis sweep rejects distant proposal pairs before variable-radius capsule
-tests. The sweep changes only complexity, not the exact collision predicate.
 """
-function _planned_proposal_conflict_matrix(
+Build the exact sparse conflict graph for one speculative snapshot.
+
+An x-axis sweep produces every pair whose radius-inflated boxes overlap.
+Capsule intersection implies overlap on all three inflated coordinate
+intervals, so pairs rejected by the sweep are mathematically certified clear.
+CUDA screens only the remaining sparse pair list; every device positive is
+rechecked by the exact Float64 CPU predicate. Mutable-anchor conflicts are
+inserted directly. The result is an adjacency list, avoiding the O(B^2) memory
+and host scan of a dense speculative batch matrix.
+"""
+function _planned_proposal_conflict_graph(
         proposals::Vector{_PreparedPlannedProposal},
-        terminal_diameter_cm::Float64)
+        terminal_diameter_cm::Float64;
+        use_gpu::Bool=false,
+        gpu_device_count::Int=1,
+        gpu_minimum_pairs::Int=512)
     proposal_count = length(proposals)
-    conflicts = falses(proposal_count, proposal_count)
-    proposal_count <= 1 && return conflicts
+    adjacency = [BitSet() for _ in 1:proposal_count]
+    proposal_count <= 1 && return (
+        adjacency=adjacency,
+        broad_phase_pairs=0,
+        gpu_screened_pairs=0,
+        gpu_positive_pairs=0,
+        cpu_exact_pairs=0,
+        exact_conflict_pairs=0,
+        backend=:trivial)
     components = [_planned_proposal_components(
         proposal, terminal_diameter_cm) for proposal in proposals]
     bounds = Vector{NamedTuple{(:lo, :hi), Tuple{
@@ -1938,6 +4554,33 @@ function _planned_proposal_conflict_matrix(
                       (bound.hi for bound in component_bounds)),
         )
     end
+
+    # Conflicting mutations can share an anchor even when their outgoing
+    # capsules point in opposite directions and their padded boxes do not
+    # overlap. Build those unavoidable graph edges in linear grouping time.
+    anchor_groups = Dict{Tuple{Int, Int}, Vector{Int}}()
+    for proposal in 1:proposal_count
+        anchor = proposals[proposal].task.anchor
+        key = anchor.segment != 0 ?
+            (1, anchor.segment) : (2, anchor.vertex)
+        push!(get!(anchor_groups, key, Int[]), proposal)
+    end
+    shared_anchor_pairs = 0
+    for group in values(anchor_groups)
+        length(group) <= 1 && continue
+        for first_position in 1:(length(group) - 1)
+            first = group[first_position]
+            for second_position in (first_position + 1):length(group)
+                second = group[second_position]
+                push!(adjacency[first], second)
+                push!(adjacency[second], first)
+                shared_anchor_pairs += 1
+            end
+        end
+    end
+
+    pair_first = Int32[]
+    pair_second = Int32[]
     order = sort(collect(1:proposal_count); by=index ->
         (bounds[index].lo[1], index))
     for first_position in 1:(proposal_count - 1)
@@ -1951,19 +4594,49 @@ function _planned_proposal_conflict_matrix(
              first_bounds.lo[2] > second_bounds.hi[2] ||
              second_bounds.lo[3] > first_bounds.hi[3] ||
              first_bounds.lo[3] > second_bounds.hi[3]) && continue
-            if _growth_proposals_share_mutable_anchor(
-                    proposals[first].task.anchor,
-                    proposals[second].task.anchor) || any(
-                    _planned_components_overlap(first_component,
-                                                second_component)
-                    for first_component in components[first]
-                    for second_component in components[second])
-                conflicts[first, second] = true
-                conflicts[second, first] = true
-            end
+            second in adjacency[first] && continue
+            ordered_first, ordered_second = minmax(first, second)
+            push!(pair_first, Int32(ordered_first))
+            push!(pair_second, Int32(ordered_second))
         end
     end
-    return conflicts
+    geometry_pair_count = length(pair_first)
+    broad_phase_pairs = shared_anchor_pairs + geometry_pair_count
+    use_sparse_gpu = use_gpu && gpu_available() &&
+        geometry_pair_count >= gpu_minimum_pairs
+    gpu_flags = if use_sparse_gpu
+        inputs = _planned_variable_radius_gpu_inputs(components)
+        _gpu_variable_radius_conflict_pairs(
+            pair_first, pair_second, inputs...;
+            gpu_device_count=gpu_device_count)
+    else
+        trues(geometry_pair_count)
+    end
+    gpu_positive_pairs = use_sparse_gpu ? count(gpu_flags) : 0
+    cpu_exact_pairs = 0
+    exact_geometry_conflicts = 0
+    for pair in eachindex(pair_first)
+        gpu_flags[pair] || continue
+        first = Int(pair_first[pair])
+        second = Int(pair_second[pair])
+        cpu_exact_pairs += 1
+        any(_planned_components_overlap(first_component, second_component)
+            for first_component in components[first]
+            for second_component in components[second]) || continue
+        push!(adjacency[first], second)
+        push!(adjacency[second], first)
+        exact_geometry_conflicts += 1
+    end
+    return (
+        adjacency=adjacency,
+        broad_phase_pairs=broad_phase_pairs,
+        gpu_screened_pairs=use_sparse_gpu ? geometry_pair_count : 0,
+        gpu_positive_pairs=gpu_positive_pairs,
+        cpu_exact_pairs=cpu_exact_pairs,
+        exact_conflict_pairs=shared_anchor_pairs + exact_geometry_conflicts,
+        backend=use_sparse_gpu ?
+            :multigpu_sparse_pair_screen_cpu_exact_positive :
+            :cpu_sweep_exact)
 end
 
 function _planned_attached_path_is_still_admissible(
@@ -1975,12 +4648,19 @@ function _planned_attached_path_is_still_admissible(
         path::Vector{SVector{3, Float64}},
         candidate_radius_cm::Float64,
         max_segment_length_cm::Float64;
+        max_anchor_gap_cm::Float64=0.0,
         external_collision_obstacles=(),
         additional_edge_clearance=(edge_start, edge_stop) -> true)
     _growth_anchor_matches_tree(tree, anchor) || return false
     _anchor_accepts_binary_child(tree, anchor) || return false
     audit = _planned_commit_path_domain_audit(
-        domain, anchor.point, path, max_segment_length_cm)
+        domain, anchor.point, path, max_segment_length_cm;
+        tree=tree, anchor=anchor,
+        candidate_radius_cm=candidate_radius_cm,
+        max_anchor_gap_cm=max_anchor_gap_cm,
+        segment_index=segment_index,
+        obstacle_radii_cm=collision_state.obstacle_radii_cm,
+        maximum_xcat_radius_cm=collision_state.maximum_xcat_radius_cm)
     audit.valid || return false
     isempty(_growth_path_compact_collisions(
         tree, anchor, path;
@@ -2034,6 +4714,57 @@ function _planned_unattached_path_is_still_admissible(
         start_cm, path, candidate_radius_cm)
 end
 
+"""
+Re-identify the immutable XCAT subsegment containing a planned attachment.
+
+Splitting supplied anatomy preserves its centerline, label, diameter, and XCAT
+identity but gives the distal half a new segment identifier. Distinct root
+attachments planned against the same original segment are therefore rebased
+by their unchanged physical point before serial commit. An ambiguous or lost
+point fails closed rather than snapping to a different trunk.
+"""
+function _planned_rebase_fixed_xcat_anchor(
+        tree::GrowthTree, candidate::_PlannedRootCandidate)
+    anchor = candidate.anchor
+    anchor.segment == 0 && return (anchor=anchor, rebased=false)
+    1 <= anchor.segment <= length(tree.segment_start) || error(
+        "planned fixed-XCAT anchor references an invalid original segment")
+    tree.is_xcat[anchor.segment] &&
+        anchor.segment in candidate.fixed_ancestor_segments || error(
+        "planned segment anchor is not a certified fixed-XCAT attachment")
+    _growth_anchor_matches_tree(tree, anchor) &&
+        return (anchor=anchor, rebased=false)
+
+    original_label = tree.segment_label[anchor.segment]
+    original_diameter_bits = reinterpret(
+        UInt64, tree.segment_diameter_cm[anchor.segment])
+    matches = Int[]
+    for segment in eachindex(tree.segment_start)
+        tree.is_xcat[segment] || continue
+        tree.segment_label[segment] == original_label || continue
+        reinterpret(UInt64, tree.segment_diameter_cm[segment]) ==
+            original_diameter_bits || continue
+        start_point = tree.vertices[tree.segment_start[segment]]
+        end_point = tree.vertices[tree.segment_end[segment]]
+        projection = _closest_point_on_segment_cm(
+            anchor.point, start_point, end_point)
+        norm(anchor.point - projection) <=
+            DEGENERATE_SEGMENT_LENGTH_CM || continue
+        norm(anchor.point - start_point) >
+            DEGENERATE_SEGMENT_LENGTH_CM || continue
+        norm(anchor.point - end_point) >
+            DEGENERATE_SEGMENT_LENGTH_CM || continue
+        push!(matches, segment)
+    end
+    length(matches) == 1 || error(
+        "planned fixed-XCAT attachment point has $(length(matches)) exact " *
+        "subsegment matches after earlier root splits")
+    rebased = GrowthAnchor(0, only(matches), anchor.point)
+    _growth_anchor_matches_tree(tree, rebased) || error(
+        "rebased fixed-XCAT root anchor failed exact centerline identity")
+    return (anchor=rebased, rebased=true)
+end
+
 function _append_hierarchical_branch!(
         tree::GrowthTree,
         segment_index::SegmentSpatialIndex,
@@ -2043,7 +4774,9 @@ function _append_hierarchical_branch!(
         terminal_count::Int,
         diameter_cm::Float64;
         max_segment_length_cm::Float64,
-        domain::VoxelShellDomain)
+        domain::VoxelShellDomain,
+        max_anchor_gap_cm::Float64=0.0,
+        synchronize_gpu::Bool=true)
     terminal_count >= 1 || error(
         "hierarchical branch terminal count must be positive")
     isfinite(diameter_cm) && diameter_cm > 0.0 || error(
@@ -2053,7 +4786,13 @@ function _append_hierarchical_branch!(
     _anchor_accepts_binary_child(tree, anchor) || error(
         "hierarchical branch would violate binary topology")
     commit_domain_audit = _planned_commit_path_domain_audit(
-        domain, anchor.point, path_points, max_segment_length_cm)
+        domain, anchor.point, path_points, max_segment_length_cm;
+        tree=tree, anchor=anchor,
+        candidate_radius_cm=0.5 * diameter_cm,
+        max_anchor_gap_cm=max_anchor_gap_cm,
+        segment_index=segment_index,
+        obstacle_radii_cm=collision_state.obstacle_radii_cm,
+        maximum_xcat_radius_cm=collision_state.maximum_xcat_radius_cm)
     commit_domain_audit.valid || error(
         "hierarchical branch reached commit with an out-of-domain final " *
         "subsegment $(commit_domain_audit.invalid_edge)")
@@ -2068,7 +4807,7 @@ function _append_hierarchical_branch!(
 
     previous_vertex = attachment_vertex
     appended_predicted = Int[]
-    for point in points
+    for (path_segment, point) in enumerate(points)
         push!(tree.vertices, point)
         vertex = length(tree.vertices)
         push!(tree.parent_vertex, previous_vertex)
@@ -2078,7 +4817,9 @@ function _append_hierarchical_branch!(
         push!(tree.segment_start, previous_vertex)
         push!(tree.segment_end, vertex)
         push!(tree.segment_diameter_cm, diameter_cm)
-        push!(tree.segment_label, "planned_hierarchy")
+        push!(tree.segment_label,
+            path_segment <= commit_domain_audit.xcat_ingress_segment_count ?
+                PREDICTED_XCAT_INGRESS_LABEL : "planned_hierarchy")
         push!(tree.is_xcat, false)
         push!(tree.children[previous_vertex], vertex)
         push!(appended_predicted, length(tree.segment_start))
@@ -2099,14 +4840,19 @@ function _append_hierarchical_branch!(
         appended_segments=collect(
             (old_segment_count + 1):length(tree.segment_start)),
     )
-    _update_growth_collision_state!(
+    collision_update = _update_growth_collision_state!(
         collision_state, tree, commit_info;
-        segment_index=segment_index)
+        segment_index=segment_index,
+        synchronize_gpu=synchronize_gpu)
     return (
         endpoint_vertex=previous_vertex,
         attachment_vertex=attachment_vertex,
         segment_index=segment_index,
+        xcat_ingress_segment_count=
+            commit_domain_audit.xcat_ingress_segment_count,
+        xcat_exit_excess_cm=commit_domain_audit.xcat_exit_excess_cm,
         appended_segments=appended_predicted,
+        collision_update=collision_update,
     )
 end
 
@@ -2167,7 +4913,9 @@ function _planned_graph_cache_matches(
         ensure_six_face_connectivity::Bool,
         connectivity_block_size::Int)
     payload isa Dict{String, Any} || return false
-    get(payload, "schema_version", 0) == 2 || return false
+    get(payload, "schema_version", 0) == 3 || return false
+    get(payload, "base_graph_policy", nothing) ===
+        :adjacent_occupied_blocks_exact_domain_v1 || return false
     get(payload, "graph_neighbors", 0) == graph_neighbors || return false
     get(payload, "route_shell_balance_weight", NaN) ==
         route_shell_balance_weight || return false
@@ -2231,8 +4979,10 @@ function _load_or_build_planned_graph(
         mkpath(dirname(cache_path))
         temporary_path = cache_path * ".tmp"
         payload = Dict{String, Any}(
-            "schema_version" => 2,
+            "schema_version" => 3,
             "created_at" => string(Dates.now()),
+            "base_graph_policy" =>
+                :adjacent_occupied_blocks_exact_domain_v1,
             "graph_neighbors" => graph_neighbors,
             "route_shell_balance_weight" => route_shell_balance_weight,
             "ensure_six_face_connectivity" =>
@@ -2316,6 +5066,140 @@ function _ensure_planned_hierarchy_static_checkpoint!(
     end
     mv(temporary_path, static_path; force=false)
     return static_path, _planned_file_sha256(static_path)
+end
+
+@inline function _planned_root_territory_contract(territory)
+    return (
+        source_id=String(territory.source_id),
+        source_label=String(territory.source_label),
+        home_segment=Int(territory.home_segment),
+        site_indices=collect(Int, territory.site_indices),
+    )
+end
+
+function _planned_root_territory_shard_prefix(territory_index::Int)
+    territory_index >= 1 || error(
+        "root-territory checkpoint index must be positive")
+    return "hierarchy_root_territory_" *
+        lpad(string(territory_index), 8, '0') * "_"
+end
+
+"""
+Write one completed immutable root-territory plan exactly once.
+
+The content hash is part of the filename, so the restart path can verify the
+shard without a mutable whole-schedule manifest.  A territory is written only
+after all of its recursive refinements finish; interruption leaves at most an
+ignored `.tmp` file and never advertises a partial schedule.
+"""
+function _write_planned_root_territory_shard!(
+        checkpoint_dir::AbstractString,
+        territory_index::Int,
+        territory,
+        root_plans::Vector{NamedTuple},
+        candidate_groups::Vector{Vector{_PlannedRootCandidate}},
+        static_sha256::String)
+    length(root_plans) == length(candidate_groups) || error(
+        "root-territory checkpoint plan/candidate counts do not match")
+    isempty(root_plans) && error(
+        "completed root territory must contain at least one refined plan")
+    length(static_sha256) == 64 || error(
+        "root-territory checkpoint requires a full static-contract hash")
+    payload = Dict{String, Any}(
+        "schema_version" => 1,
+        "checkpoint_scope" => "exact_planned_root_territory",
+        "static_shard_sha256" => static_sha256,
+        "territory_index" => territory_index,
+        "territory_contract" =>
+            _planned_root_territory_contract(territory),
+        "root_plans" => root_plans,
+        "candidate_groups" => candidate_groups,
+    )
+    buffer = IOBuffer()
+    serialize(buffer, payload)
+    bytes = take!(buffer)
+    sha256 = bytes2hex(SHA.sha256(bytes))
+    prefix = _planned_root_territory_shard_prefix(territory_index)
+    existing = filter(name ->
+        startswith(name, prefix) && endswith(name, ".jls"),
+        readdir(checkpoint_dir))
+    if !isempty(existing)
+        length(existing) == 1 || error(
+            "multiple root-territory checkpoint shards exist for index " *
+            "$(territory_index)")
+        existing_path = joinpath(checkpoint_dir, only(existing))
+        _planned_file_sha256(existing_path) == sha256 || error(
+            "existing root-territory checkpoint differs from the exact " *
+            "recomputed plan for index $(territory_index)")
+        return existing_path
+    end
+    filename = prefix * sha256[1:16] * ".jls"
+    final_path = joinpath(checkpoint_dir, filename)
+    temporary_path = final_path * ".tmp"
+    open(temporary_path, "w") do io
+        write(io, bytes)
+    end
+    mv(temporary_path, final_path; force=false)
+    return final_path
+end
+
+"""Load every completed, hash-verified root-territory shard for this run."""
+function _load_planned_root_territory_shards(
+        checkpoint_dir::AbstractString,
+        roots,
+        static_sha256::String)
+    plans_by_territory = [NamedTuple[] for _ in roots]
+    groups_by_territory = [
+        Vector{Vector{_PlannedRootCandidate}}() for _ in roots]
+    completed = falses(length(roots))
+    for territory_index in eachindex(roots)
+        prefix = _planned_root_territory_shard_prefix(territory_index)
+        filenames = filter(name ->
+            startswith(name, prefix) && endswith(name, ".jls"),
+            readdir(checkpoint_dir))
+        isempty(filenames) && continue
+        length(filenames) == 1 || error(
+            "multiple root-territory checkpoint shards exist for index " *
+            "$(territory_index)")
+        filename = only(filenames)
+        path = joinpath(checkpoint_dir, filename)
+        observed_sha256 = _planned_file_sha256(path)
+        hash_suffix = splitext(filename)[1][(lastindex(prefix) + 1):end]
+        length(hash_suffix) == 16 &&
+            startswith(observed_sha256, hash_suffix) || error(
+                "root-territory checkpoint filename hash does not match " *
+                "index $(territory_index)")
+        payload = open(deserialize, path)
+        payload isa Dict{String, Any} || error(
+            "root-territory checkpoint has an invalid container")
+        get(payload, "schema_version", 0) == 1 &&
+            get(payload, "checkpoint_scope", "") ==
+                "exact_planned_root_territory" || error(
+                    "root-territory checkpoint schema is unsupported")
+        get(payload, "static_shard_sha256", "") == static_sha256 || error(
+            "root-territory checkpoint static contract does not match")
+        get(payload, "territory_index", 0) == territory_index || error(
+            "root-territory checkpoint index does not match its filename")
+        get(payload, "territory_contract", nothing) ==
+            _planned_root_territory_contract(roots[territory_index]) || error(
+                "root-territory checkpoint anatomical assignment changed")
+        plans = get(payload, "root_plans", nothing)
+        groups = get(payload, "candidate_groups", nothing)
+        plans isa Vector{NamedTuple} || error(
+            "root-territory checkpoint contains invalid plans")
+        groups isa Vector{Vector{_PlannedRootCandidate}} || error(
+            "root-territory checkpoint contains invalid candidate groups")
+        length(plans) == length(groups) && !isempty(plans) || error(
+            "root-territory checkpoint plan/candidate counts are invalid")
+        plans_by_territory[territory_index] = plans
+        groups_by_territory[territory_index] = groups
+        completed[territory_index] = true
+    end
+    return (
+        plans=plans_by_territory,
+        groups=groups_by_territory,
+        completed=completed,
+    )
 end
 
 function _ensure_planned_tree_base_checkpoint!(
@@ -2509,6 +5393,59 @@ function _load_planned_tree_shards(
     return loaded_trees
 end
 
+"""
+    load_completed_planned_hierarchy_tree(checkpoint_dir; expected_tree_name)
+
+Load an exact completed tree from the incremental hierarchy checkpoint shards.
+Every referenced shard is schema- and SHA-256-validated. The pointer is
+required to remain inside `checkpoint_dir`, the checkpoint must be at the
+`:complete` stage, and no pending or incomplete sites are accepted. This is a
+read-only reconstruction; it does not resume or modify construction.
+"""
+function load_completed_planned_hierarchy_tree(
+        checkpoint_dir::AbstractString;
+        expected_tree_name::Union{Nothing, AbstractString}=nothing)
+    directory = normpath(abspath(checkpoint_dir))
+    isdir(directory) || error(
+        "completed hierarchy checkpoint directory does not exist: $(directory)")
+    pointer_path = joinpath(directory, "latest_hierarchy_checkpoint.txt")
+    isfile(pointer_path) || error(
+        "completed hierarchy checkpoint pointer is missing")
+    checkpoint_path = normpath(strip(read(pointer_path, String)))
+    isabspath(checkpoint_path) ||
+        (checkpoint_path = normpath(joinpath(directory, checkpoint_path)))
+    dirname(checkpoint_path) == directory || error(
+        "hierarchy checkpoint pointer escapes its declared directory")
+    isfile(checkpoint_path) || error(
+        "completed hierarchy checkpoint file is missing")
+    payload = open(deserialize, checkpoint_path)
+    payload isa Dict{String, Any} || error(
+        "completed hierarchy checkpoint has an invalid container")
+    get(payload, "schema_version", 0) == 5 &&
+        get(payload, "checkpoint_scope", "") ==
+            "exact_planned_hierarchy_resume" || error(
+        "completed hierarchy checkpoint schema is unsupported")
+    get(payload, "stage", nothing) === :complete || error(
+        "hierarchy checkpoint is not marked complete")
+    isempty(get(payload, "pending_tasks", Any[])) || error(
+        "completed hierarchy checkpoint still contains pending tasks")
+    completed_sites = get(payload, "completed_sites", nothing)
+    completed_sites isa BitVector && !isempty(completed_sites) &&
+        all(completed_sites) || error(
+        "completed hierarchy checkpoint has incomplete prescribed sites")
+    loaded_trees = _load_planned_tree_shards(directory, payload)
+    length(loaded_trees) == 1 || error(
+        "completed hierarchy checkpoint must contain exactly one tree")
+    tree = only(values(loaded_trees))
+    if expected_tree_name !== nothing
+        tree.name == expected_tree_name || error(
+            "completed hierarchy tree $(tree.name) does not match " *
+            "$(expected_tree_name)")
+    end
+    assert_tree_topology!(tree)
+    return tree
+end
+
 function _write_planned_pending_shards!(
         checkpoint_dir::AbstractString,
         pending::Vector{_PlannedPerfusionTask})
@@ -2520,10 +5457,13 @@ function _write_planned_pending_shards!(
         permutation_sha256 = get(permutation_ids, cluster.site_order, "")
         if isempty(permutation_sha256)
             permutation_payload = Dict{String, Any}(
-                "schema_version" => 1,
+                "schema_version" => 3,
                 "checkpoint_scope" =>
                     "planned_hierarchy_site_permutation",
                 "site_order" => cluster.site_order,
+                "prefix_sums_cm" => cluster.prefix_sums_cm,
+                "partition_method" => cluster.partition_method,
+                "ordering_backend" => cluster.ordering_backend,
             )
             buffer = IOBuffer()
             serialize(buffer, permutation_payload)
@@ -2569,7 +5509,7 @@ end
 
 function _load_planned_pending_shards(
         checkpoint_dir::AbstractString, payload::Dict{String, Any})
-    permutations = Dict{String, Vector{Int}}()
+    permutations = Dict{String, NamedTuple}()
     for descriptor in get(payload, "permutation_shards", Any[])
         filename = String(descriptor.file)
         basename(filename) == filename || error(
@@ -2580,7 +5520,7 @@ function _load_planned_pending_shards(
         _planned_file_sha256(path) == descriptor.sha256 || error(
             "hierarchy permutation shard hash does not match: $(filename)")
         permutation_payload = open(deserialize, path)
-        get(permutation_payload, "schema_version", 0) == 1 &&
+        get(permutation_payload, "schema_version", 0) == 3 &&
             get(permutation_payload, "checkpoint_scope", "") ==
                 "planned_hierarchy_site_permutation" || error(
             "hierarchy permutation shard schema is unsupported")
@@ -2589,17 +5529,36 @@ function _load_planned_pending_shards(
             "hierarchy permutation shard has an invalid order")
         length(site_order) == descriptor.length || error(
             "hierarchy permutation shard length does not match")
-        permutations[String(descriptor.sha256)] = site_order
+        prefix_sums_cm = get(permutation_payload, "prefix_sums_cm", nothing)
+        prefix_sums_cm === nothing ||
+            (prefix_sums_cm isa _PlannedCompensatedRangeSums &&
+             prefix_sums_cm.leaf_count == length(site_order) &&
+             prefix_sums_cm.leaf_base >= prefix_sums_cm.leaf_count &&
+             all(length(values) == 2prefix_sums_cm.leaf_base
+                 for values in prefix_sums_cm.sums_cm)) || error(
+            "hierarchy permutation shard has invalid compensated range sums")
+        partition_method = Symbol(get(
+            permutation_payload, "partition_method", :pca_median))
+        ordering_backend = Symbol(get(
+            permutation_payload, "ordering_backend", :recursive_cpu_pca))
+        permutations[String(descriptor.sha256)] = (
+            site_order=site_order,
+            prefix_sums_cm=prefix_sums_cm,
+            partition_method=partition_method,
+            ordering_backend=ordering_backend,
+        )
     end
     pending = _PlannedPerfusionTask[]
     for record in get(payload, "pending_tasks", Any[])
         permutation_sha256 = String(record.permutation_sha256)
         haskey(permutations, permutation_sha256) || error(
             "hierarchy pending task references a missing permutation")
+        permutation = permutations[permutation_sha256]
         cluster = _PlannedPerfusionCluster(
-            permutations[permutation_sha256],
+            permutation.site_order,
             Int(record.first_position), Int(record.last_position),
-            record.centroid_cm)
+            record.centroid_cm, permutation.prefix_sums_cm,
+            permutation.partition_method, permutation.ordering_backend)
         push!(pending, _PlannedPerfusionTask(
             record.anchor, cluster, String(record.source_label),
             Int(record.depth), Int(record.schedule_rank)))
@@ -2617,6 +5576,8 @@ function _write_planned_hierarchy_checkpoint!(
         branch_paths::Int,
         root_subtrees::Int,
         source_territory_count::Int,
+        root_assignment_refinement_count::Int,
+        root_assignment_audit,
         fixed_reference,
         planned_frontier_points_cm::Matrix{Float64},
         domain::VoxelShellDomain,
@@ -2673,6 +5634,9 @@ function _write_planned_hierarchy_checkpoint!(
         "branch_paths" => branch_paths,
         "root_subtrees" => root_subtrees,
         "source_territory_count" => source_territory_count,
+        "root_assignment_refinement_count" =>
+            root_assignment_refinement_count,
+        "root_assignment_audit" => root_assignment_audit,
     )
     open(temporary_path, "w") do io
         serialize(io, payload)
@@ -2903,7 +5867,7 @@ end
 function _assign_sites_to_fixed_sources(
         tree::GrowthTree, segment_index::SegmentSpatialIndex,
         sites_cm::Matrix{Float64})
-    assignments = Dict{String, Vector{Int}}()
+    assignments = Dict{Tuple{String, Int}, Vector{Int}}()
     for site in axes(sites_cm, 1)
         target = SVector(
             sites_cm[site, 1], sites_cm[site, 2], sites_cm[site, 3])
@@ -2915,11 +5879,22 @@ function _assign_sites_to_fixed_sources(
                 _planned_source_label(tree.segment_label[segment]) !== nothing)
         isempty(candidates) && error(
             "planned site $(site) has no supplied anatomical artery source")
+        home_segment = only(candidates).segment
         label = _planned_source_label(
-            tree.segment_label[only(candidates).segment])::String
-        push!(get!(assignments, label, Int[]), site)
+            tree.segment_label[home_segment])::String
+        push!(get!(assignments, (label, home_segment), Int[]), site)
     end
-    return assignments
+    territories = NamedTuple[]
+    for ((source_label, home_segment), site_indices) in
+            sort!(collect(assignments); by=first)
+        push!(territories, (
+            source_id="$(source_label)/fixed-segment-$(home_segment)",
+            source_label=source_label,
+            home_segment=home_segment,
+            site_indices=site_indices,
+        ))
+    end
+    return territories
 end
 
 function _planned_external_obstacle_fingerprint(external_obstacles)
@@ -2966,12 +5941,18 @@ function _planned_attach_external_gpu_screens(
                 _gpu_init_growth_collision_state(
                     index.ax, index.ay, index.az,
                     index.bx, index.by, index.bz,
-                    obstacle.radii_cm)
+                    obstacle.radii_cm;
+                    grid_cell_size_cm=index.cell_size,
+                    grid_origin_cm=index.origin,
+                    grid_dims=index.dims)
             else
                 _gpu_init_growth_collision_state_pool(
                     index.ax, index.ay, index.az,
                     index.bx, index.by, index.bz,
-                    obstacle.radii_cm, gpu_device_count)
+                    obstacle.radii_cm, gpu_device_count;
+                    grid_cell_size_cm=index.cell_size,
+                    grid_origin_cm=index.origin,
+                    grid_dims=index.dims)
             end
             push!(screened, merge(obstacle, (gpu_state=gpu_state,)))
         end
@@ -2996,6 +5977,49 @@ function _planned_free_external_gpu_screens!(external_collision_obstacles)
     return nothing
 end
 
+"""
+Construct a finite-lumen side-root port on an immutable XCAT segment.
+
+XCAT centerline vertices discretize a smooth supplied vessel; they are not a
+finite set of biological branch ports. A nearest-point projection that lands
+on such a sampling vertex is therefore moved only along the same supplied
+centerline, before routing, to a strictly interior point. The axial guard is
+one daughter radius (with a numerical floor), capped at one quarter of the
+sampling segment so the displacement is bounded and both split pieces remain
+macroscopic. Every route and exact capsule certificate is recomputed from the
+returned point; this helper does not repair accepted geometry.
+"""
+function _planned_fixed_xcat_side_root_anchor(
+        tree::GrowthTree, segment::Int, projection_fraction::Real,
+        candidate_radius_cm::Float64)
+    1 <= segment <= length(tree.segment_start) || error(
+        "planned side-root segment is outside the supplied tree")
+    tree.is_xcat[segment] || error(
+        "planned side-root ports require immutable XCAT segments")
+    isfinite(candidate_radius_cm) && candidate_radius_cm > 0.0 || error(
+        "planned side-root radius must be finite and positive")
+    fraction = Float64(projection_fraction)
+    isfinite(fraction) && 0.0 <= fraction <= 1.0 || error(
+        "planned side-root projection fraction must be finite and in [0, 1]")
+
+    start_point = tree.vertices[tree.segment_start[segment]]
+    stop_point = tree.vertices[tree.segment_end[segment]]
+    direction = stop_point - start_point
+    segment_length_cm = norm(direction)
+    segment_length_cm > 4.0 * DEGENERATE_SEGMENT_LENGTH_CM ||
+        return nothing
+    axial_guard_cm = min(
+        0.25 * segment_length_cm,
+        max(candidate_radius_cm,
+            2.0 * DEGENERATE_SEGMENT_LENGTH_CM))
+    guarded_fraction = axial_guard_cm / segment_length_cm
+    safe_fraction = clamp(fraction, guarded_fraction,
+        1.0 - guarded_fraction)
+    point = start_point + safe_fraction * direction
+    _segment_split_is_nondegenerate(tree, segment, point) || return nothing
+    return GrowthAnchor(0, segment, point)
+end
+
 function _root_anchor_candidates(
         tree::GrowthTree, segment_index::SegmentSpatialIndex,
         target_cm::SVector{3, Float64}, source_label::String,
@@ -3003,6 +6027,7 @@ function _root_anchor_candidates(
         gamma::Float64,
         proximal_gamma::Float64,
         transition_diameter_cm::Float64,
+        enforce_fixed_segment_capacity::Bool=true,
         maximum_candidates::Int=16)
     projections = _indexed_nearest_segment_projection_candidates(
         segment_index, target_cm;
@@ -3013,27 +6038,132 @@ function _root_anchor_candidates(
             tree.segment_diameter_cm[segment] + 1.0e-14 >= diameter_cm)
     anchors = GrowthAnchor[]
     for candidate in projections
-        anchor = _growth_anchor_from_projection(
+        anchor = _planned_fixed_xcat_side_root_anchor(
             tree, candidate.segment, candidate.fraction,
-            candidate.projection, target_cm;
-            split_range=(0.0, 1.0),
-            terminal_bifurcation_split_fraction=0.5)
+            0.5 * diameter_cm)
+        anchor === nothing && continue
         _anchor_accepts_binary_child(tree, anchor) || continue
         _can_add_terminal_at_anchor(
             tree, anchor;
             added=terminal_count,
             gamma=gamma,
             proximal_gamma=proximal_gamma,
-            transition_diameter_cm=transition_diameter_cm) || continue
-        push!(anchors, anchor)
+            transition_diameter_cm=transition_diameter_cm,
+            enforce_fixed_segment_capacity=
+                enforce_fixed_segment_capacity) || continue
+        push!(anchors, anchor::GrowthAnchor)
     end
     return anchors
 end
 
 """
+Enumerate short, exact XCAT-to-myocardium ingress connectors for one root.
+
+The global routed backend must own the complete load-bearing hierarchy.  A
+root candidate therefore ends at a legal nearby route-graph portal instead of
+preconstructing a long independent path to the territory centroid.  Every
+connector is screened at its final Murray radius against the fixed tree,
+opposite-role obstacles, protected outlets, the XCAT-exit contract, and the
+voxel domain before it can enter the simultaneous root CSP.
+"""
+function _planned_global_root_ingress_candidates(
+        tree::GrowthTree,
+        segment_index::SegmentSpatialIndex,
+        collision_state::GrowthCollisionState,
+        graph::DomainGraph,
+        sgrid::GraphSpatialGrid,
+        domain::VoxelShellDomain,
+        anchor::GrowthAnchor,
+        terminal_count::Int,
+        diameter_cm::Float64,
+        max_anchor_gap_cm::Float64,
+        max_segment_length_cm::Float64;
+        source_limit::Int=4,
+        routing_cache::Union{Nothing, GrowthRoutingCache}=nothing,
+        external_collision_obstacles=(),
+        additional_edge_clearance=(edge_start, edge_stop) -> true)
+    source_limit >= 1 || error(
+        "global root ingress source limit must be positive")
+    terminal_count >= 1 || error(
+        "global root ingress terminal count must be positive")
+    isfinite(diameter_cm) && diameter_cm > 0.0 || error(
+        "global root ingress diameter must be finite and positive")
+    candidate_radius_cm = 0.5 * diameter_cm
+    source_diagnostic = Ref{Any}(nothing)
+    sources = _growth_free_graph_sources(
+        graph, domain, tree, segment_index, anchor,
+        candidate_radius_cm,
+        collision_state.obstacle_radii_cm,
+        collision_state.maximum_obstacle_radius_cm,
+        collision_state.maximum_xcat_radius_cm;
+        max_anchor_gap_cm=max_anchor_gap_cm,
+        source_limit=source_limit,
+        sgrid=sgrid,
+        collision_state=collision_state,
+        routing_cache=routing_cache,
+        external_collision_obstacles=external_collision_obstacles,
+        additional_edge_clearance=additional_edge_clearance,
+        diagnostic_ref=source_diagnostic)
+    work_density = _normalized_minimum_work_density(
+        terminal_count, diameter_cm, tree.terminal_diameter_cm)
+    candidates = NamedTuple[]
+    rejection_counts = Dict{Symbol, Int}()
+    for source in sources
+        portal = graph.points[source]
+        if norm(portal - anchor.point) < DEGENERATE_SEGMENT_LENGTH_CM
+            rejection_counts[:degenerate_ingress_connector] =
+                get(rejection_counts, :degenerate_ingress_connector, 0) + 1
+            continue
+        end
+        path_points = SVector{3, Float64}[portal]
+        commit_audit = _planned_commit_path_domain_audit(
+            domain, anchor.point, path_points, max_segment_length_cm;
+            tree=tree,
+            anchor=anchor,
+            candidate_radius_cm=candidate_radius_cm,
+            max_anchor_gap_cm=max_anchor_gap_cm,
+            segment_index=segment_index,
+            obstacle_radii_cm=collision_state.obstacle_radii_cm,
+            maximum_xcat_radius_cm=
+                collision_state.maximum_xcat_radius_cm)
+        if !commit_audit.valid
+            rejection_counts[:outside_domain_at_commit_resolution] =
+                get(rejection_counts,
+                    :outside_domain_at_commit_resolution, 0) + 1
+            continue
+        end
+        _growth_path_has_self_clearance(
+            anchor.point, path_points, candidate_radius_cm) || begin
+            rejection_counts[:self_clearance] =
+                get(rejection_counts, :self_clearance, 0) + 1
+            continue
+        end
+        push!(candidates, (
+            anchor=anchor,
+            path=path_points,
+            objective=work_density * norm(portal - anchor.point),
+            graph_source=source,
+        ))
+    end
+    isempty(sources) && (rejection_counts[:no_free_graph_sources] = 1)
+    sort!(candidates; by=candidate -> (
+        candidate.objective, candidate.graph_source))
+    return (
+        candidates=candidates,
+        rejection_counts=rejection_counts,
+        source_diagnostic=source_diagnostic[],
+        requested_sources=source_limit,
+        returned_sources=length(sources),
+    )
+end
+
+"""
 Construct one connected vascular tree for an exact outlet plan using final-load
-hierarchical branches. Supplied fixed-vessel labels define source territories;
-PCA median splits define deterministic, balanced equal-demand subtrees.
+hierarchical branches. A nearest-fixed-segment Voronoi atlas distributes demand
+along the full supplied centerline instead of duplicating each named anatomical
+trunk with one synthetic root. The declared partition method proposes
+deterministic balanced equal-demand subtrees; all geometry still passes the same
+prospective physical predicates.
 """
 function grow_planned_hierarchy!(
         trees::Dict{String, GrowthTree}, domain::VoxelShellDomain;
@@ -3049,6 +6179,7 @@ function grow_planned_hierarchy!(
         max_path_nodes::Int=64,
         smooth_passes::Int=0,
         spline_density::Int=1,
+        self_clearance_conflict_state_limit::Int=256,
         target_p95_distance_cm::Float64=Inf,
         target_max_distance_cm::Float64=Inf,
         max_anchor_gap_cm::Float64=Inf,
@@ -3056,13 +6187,24 @@ function grow_planned_hierarchy!(
         use_gpu::Bool=gpu_available(),
         gpu_device_count::Int=1,
         speculative_batch_size::Int=1,
+        route_worker_count::Int=0,
+        route_workspace_memory_budget_mb::Int=4096,
+        hierarchy_partition_method::Symbol=:pca_median,
+        descendant_construction_backend::Symbol=:serial_speculative,
+        global_reroute_wave_limit::Int=64,
         gpu_collision_min_pairs::Int=512,
         external_collision_obstacles=(),
         reserved_outlet_points_cm::Matrix{Float64}=zeros(Float64, 0, 3),
         reserved_outlet_radii_cm::Vector{Float64}=Float64[],
         root_anchor_candidate_count::Int=16,
+        root_ingress_portals_per_anchor::Int=4,
+        root_assignment_maximum_relative_gap_ppm::Int=0,
+        root_assignment_neighborhood_passes::Int=2,
+        root_assignment_neighborhood_node_limit::Int=65_536,
+        root_assignment_global_node_limit::Int=500_000,
         bifurcation_search_hops::Int=4,
         bifurcation_candidate_count::Int=64,
+        fixed_segment_flow_policy::Symbol=:hard_murray_capacity,
         route_graph_require_six_face_connectivity::Bool=false,
         route_graph_connectivity_block_size::Int=0,
         route_graph_cache_path::Union{Nothing, AbstractString}=nothing,
@@ -3091,20 +6233,58 @@ function grow_planned_hierarchy!(
         "hierarchical maximum segment length must be positive")
     route_shell_balance_weight >= 0.0 || error(
         "hierarchical route shell-balance weight must be nonnegative")
+    self_clearance_conflict_state_limit >= 1 || error(
+        "hierarchical self-clearance conflict-state limit must be positive")
     target_p95_distance_cm >= 0.0 || error(
         "hierarchical target p95 distance must be nonnegative")
     target_max_distance_cm >= target_p95_distance_cm || error(
         "hierarchical maximum-distance target must be at least the p95 target")
     root_anchor_candidate_count >= 1 || error(
         "hierarchical root anchor candidate count must be positive")
+    root_ingress_portals_per_anchor >= 1 || error(
+        "hierarchical root ingress portals per anchor must be positive")
+    root_assignment_maximum_relative_gap_ppm >= 0 || error(
+        "hierarchical root-assignment objective gap must be nonnegative")
+    root_assignment_neighborhood_passes >= 0 || error(
+        "hierarchical root-assignment neighborhood passes must be nonnegative")
+    root_assignment_neighborhood_node_limit >= 1 || error(
+        "hierarchical root-assignment neighborhood node limit must be positive")
+    root_assignment_global_node_limit >= 1 || error(
+        "hierarchical root-assignment global node limit must be positive")
     bifurcation_search_hops >= 0 || error(
         "hierarchical bifurcation search hops must be nonnegative")
     bifurcation_candidate_count >= 1 || error(
         "hierarchical bifurcation candidate count must be positive")
+    fixed_segment_flow_policy in
+        (:hard_murray_capacity, :measured_resistance) || error(
+        "fixed_segment_flow_policy must be hard_murray_capacity or " *
+        "measured_resistance")
+    enforce_fixed_segment_capacity =
+        fixed_segment_flow_policy === :hard_murray_capacity
+    root_assignment_maximum_relative_gap_ppm > 0 &&
+        enforce_fixed_segment_capacity && error(
+        "certified-gap root assignment requires measured_resistance fixed " *
+        "segments; hard Murray capacities retain exact global selection")
     gpu_device_count >= 1 || error(
         "hierarchical GPU device count must be positive")
     speculative_batch_size >= 1 || error(
         "hierarchical speculative batch size must be positive")
+    route_worker_count >= 0 || error(
+        "hierarchical route worker count must be nonnegative")
+    route_workspace_memory_budget_mb >= 64 || error(
+        "hierarchical route-workspace memory budget must be at least 64 MiB")
+    hierarchy_partition_method in (:pca_median, :balanced_morton) || error(
+        "hierarchy_partition_method must be pca_median or balanced_morton")
+    descendant_construction_backend in
+        (:serial_speculative, :gpu_global_routed) || error(
+        "descendant_construction_backend must be serial_speculative or " *
+        "gpu_global_routed")
+    descendant_construction_backend === :gpu_global_routed && !use_gpu &&
+        error("gpu_global_routed descendant construction requires use_gpu=true")
+    root_exit_certificate_mode = _planned_root_exit_certificate_mode(
+        descendant_construction_backend)
+    global_reroute_wave_limit >= 0 || error(
+        "global_reroute_wave_limit must be nonnegative")
     !use_gpu && gpu_device_count != 1 && error(
         "hierarchical gpu_device_count > 1 requires use_gpu=true")
     route_graph_require_six_face_connectivity &&
@@ -3117,9 +6297,28 @@ function grow_planned_hierarchy!(
         isfinite(checkpoint_interval) && checkpoint_interval > 0.0
     tree = only(values(trees))
     checkpoint_contract = (
-        algorithm_version=23,
+        algorithm_version=47,
+        root_exit_certificate_mode=root_exit_certificate_mode,
+        root_assignment_policy=
+            :continuous_fixed_xcat_ingress_portals_certified_binary_csp_v5,
+        graph_source_policy=
+            :voxel_local_gpu_then_exact_global_cpu_fallback_v2,
+        fixed_source_partition_policy=
+            :nearest_fixed_segment_voronoi_interior_side_roots_v2,
+        root_recursive_feasibility_policy=
+            root_exit_certificate_mode === :local_depth1_preflight ?
+            :immutable_contract_cached_adaptive_gpu_paged_exact_depth1_exit_v5 :
+            :short_ingress_portals_pairwise_capsules_complete_global_descendants_v2,
         terminal_local_refinement_policy=
             :conforming_edge_stitched_graded_cartesian_escape_v7,
+        exact_terminal_connector_policy=
+            :joint_exact_connectors_gpu_bellman_certified_cbs_v3,
+        speculative_conflict_policy=
+            :sparse_aabb_pairs_multigpu_screen_cpu_exact_v1,
+        route_graph_base_policy=
+            :adjacent_occupied_blocks_exact_domain_v1,
+        fixed_xcat_ingress_policy=
+            :connected_capsule_exit_voxel_margin_labeled_prefix_v1,
         terminal_diameter_cm=tree.terminal_diameter_cm,
         gamma=gamma,
         proximal_gamma=proximal_gamma,
@@ -3128,6 +6327,8 @@ function grow_planned_hierarchy!(
         max_path_nodes=max_path_nodes,
         smooth_passes=smooth_passes,
         spline_density=spline_density,
+        self_clearance_conflict_state_limit=
+            self_clearance_conflict_state_limit,
         target_p95_distance_cm=target_p95_distance_cm,
         target_max_distance_cm=target_max_distance_cm,
         max_anchor_gap_cm=max_anchor_gap_cm,
@@ -3135,10 +6336,23 @@ function grow_planned_hierarchy!(
         graph_neighbors=graph_neighbors,
         route_shell_balance_weight=route_shell_balance_weight,
         root_anchor_candidate_count=root_anchor_candidate_count,
+        root_ingress_portals_per_anchor=root_ingress_portals_per_anchor,
+        root_assignment_maximum_relative_gap_ppm=
+            root_assignment_maximum_relative_gap_ppm,
+        root_assignment_neighborhood_passes=
+            root_assignment_neighborhood_passes,
+        root_assignment_neighborhood_node_limit=
+            root_assignment_neighborhood_node_limit,
+        root_assignment_global_node_limit=
+            root_assignment_global_node_limit,
         bifurcation_search_hops=bifurcation_search_hops,
         bifurcation_candidate_count=bifurcation_candidate_count,
+        fixed_segment_flow_policy=fixed_segment_flow_policy,
         gpu_device_count=gpu_device_count,
         speculative_batch_size=speculative_batch_size,
+        hierarchy_partition_method=hierarchy_partition_method,
+        descendant_construction_backend=descendant_construction_backend,
+        global_reroute_wave_limit=global_reroute_wave_limit,
         route_graph_require_six_face_connectivity=
             route_graph_require_six_face_connectivity,
         route_graph_connectivity_block_size=
@@ -3163,6 +6377,7 @@ function grow_planned_hierarchy!(
         resume_state["fixed_reference"]
     end
 
+    graph_setup_started_at = time_ns()
     graph = _load_or_build_planned_graph(
         graph_points_cm, domain;
         graph_neighbors=graph_neighbors,
@@ -3178,7 +6393,74 @@ function grow_planned_hierarchy!(
     graph_diag.components == 1 || error(
         "planned hierarchical construction requires one connected route graph")
     sgrid = _build_graph_spatial_grid(graph)
-    workspace = RouteWorkspace(length(graph.points))
+    route_field_csr = use_gpu ? _domain_graph_csr(graph) : nothing
+    graph_setup_nanoseconds = time_ns() - graph_setup_started_at
+    # Six persistent node arrays consume 32 bytes/node.  Reserve a further
+    # 16 bytes/node for the indexed heap's worst useful working set.  This is
+    # an explicit memory bound, not a GPU-count heuristic: CPU route searches
+    # are independent while their edge screens dispatch through the GPU pool.
+    workspace_bytes = max(48 * length(graph.points), 1)
+    memory_limited_workers = max(1, fld(
+        route_workspace_memory_budget_mb * 1024^2, workspace_bytes))
+    requested_route_workers = route_worker_count == 0 ?
+        Threads.nthreads() : route_worker_count
+    preparation_worker_count = min(
+        Threads.nthreads(), requested_route_workers,
+        max(speculative_batch_size, root_anchor_candidate_count),
+        memory_limited_workers)
+    route_workspaces = [RouteWorkspace(length(graph.points))
+                        for _ in 1:preparation_worker_count]
+    routing_worker_totals = [GrowthRoutingCache()
+                             for _ in 1:preparation_worker_count]
+    # Each route workspace is exclusive to one worker.  Root planning reads an
+    # immutable accepted-tree snapshot, so the worker may retain exact blocked
+    # edges and successful/failed routes for later anchors that have precisely
+    # the same radius and outlet-access contract.  Descendant construction is
+    # intentionally excluded because its accepted tree changes after commits.
+    root_routing_caches = [
+        Dict{Tuple{UInt64, Int}, GrowthRoutingCache}()
+        for _ in 1:preparation_worker_count]
+    # Workers keep independent mutable route caches, but publish only exact
+    # CPU-proved invalid graph edges.  Import/export uses copies under a short
+    # lock, so A* and GPU screening remain concurrent and no Set is read while
+    # another task mutates it.  Sharing an invalid edge cannot remove a valid
+    # route; it only avoids rediscovering the same proof on another worker.
+    root_blocked_edge_registry =
+        Dict{Tuple{UInt64, Int}, Set{UInt64}}()
+    root_blocked_edge_registry_lock = ReentrantLock()
+    function import_root_blocked_edges!(
+            cache::GrowthRoutingCache,
+            contract::Tuple{UInt64, Int})
+        lock(root_blocked_edge_registry_lock)
+        try
+            union!(cache.blocked_edges, get!(
+                root_blocked_edge_registry, contract, Set{UInt64}()))
+        finally
+            unlock(root_blocked_edge_registry_lock)
+        end
+        return cache
+    end
+    function publish_root_blocked_edges!(
+            cache::GrowthRoutingCache,
+            contract::Tuple{UInt64, Int})
+        lock(root_blocked_edge_registry_lock)
+        try
+            union!(get!(root_blocked_edge_registry, contract,
+                        Set{UInt64}()), cache.blocked_edges)
+        finally
+            unlock(root_blocked_edge_registry_lock)
+        end
+        return cache
+    end
+    length(unique(objectid.(route_workspaces))) == preparation_worker_count ||
+        error("hierarchical route workspaces must not alias")
+    println("[planned-hierarchy] route_workers=$(preparation_worker_count) " *
+            "threads=$(Threads.nthreads()) graph_nodes=$(length(graph.points)) " *
+            "graph_edges=$(graph_diag.edges) " *
+            "graph_max_edge_mm=$(round(10 * sgrid.maximum_edge_length_cm; digits=6)) " *
+            "workspace_budget_mib=$(route_workspace_memory_budget_mb) " *
+            "workspace_bound_mib=$(round(workspace_bytes / 1024^2; digits=2))")
+    flush(stdout)
     domain_hi_cm = domain.origin_cm +
         domain.spacing_cm .* SVector{3, Float64}(size(domain.mask))
     segment_index = build_segment_index(
@@ -3193,6 +6475,32 @@ function grow_planned_hierarchy!(
         gpu_device_count=gpu_device_count,
         gpu_min_pairs=gpu_collision_min_pairs,
         gpu_source_mode=:always)
+    root_audit_scratches =
+        Vector{Union{Nothing, _ProspectiveRootAuditScratch}}(
+            undef, preparation_worker_count)
+    fill!(root_audit_scratches, nothing)
+    function root_audit_scratch(worker::Int)
+        1 <= worker <= length(root_audit_scratches) || error(
+            "prospective-root scratch worker is out of bounds")
+        scratch = root_audit_scratches[worker]
+        if scratch === nothing
+            candidate_tree = deepcopy(tree)
+            candidate_index = build_segment_index(
+                candidate_tree;
+                cell_size=segment_index.cell_size,
+                spatial_bounds_cm=(lo=domain.origin_cm, hi=domain_hi_cm))
+            candidate_state = GrowthCollisionState(
+                candidate_tree;
+                use_gpu=false,
+                segment_index=candidate_index,
+                gpu_source_mode=:never)
+            scratch = _ProspectiveRootAuditScratch(
+                candidate_tree, candidate_index, candidate_state,
+                false, 0, 0)
+            root_audit_scratches[worker] = scratch
+        end
+        return scratch::_ProspectiveRootAuditScratch
+    end
     if use_gpu && !isempty(external_collision_obstacles)
         external_collision_obstacles =
             _planned_attach_external_gpu_screens(
@@ -3226,6 +6534,8 @@ function grow_planned_hierarchy!(
         resume_state["root_subtrees"]::Int
     source_territory_count = resume_state === nothing ? 0 :
         resume_state["source_territory_count"]::Int
+    root_assignment_refinement_count = resume_state === nothing ? 0 :
+        Int(get(resume_state, "root_assignment_refinement_count", 0))
     pending = resume_state === nothing ? _PlannedPerfusionTask[] :
         copy(resume_state["pending"]::Vector{_PlannedPerfusionTask})
     next_schedule_rank = resume_state === nothing ? 0 :
@@ -3241,10 +6551,418 @@ function grow_planned_hierarchy!(
         return next_schedule_rank
     end
 
+    """
+    Return the same deterministic nearest legal graph-source prefix used by
+    `_growth_free_graph_sources`, but screen generic-graph pages on the
+    immutable accepted-tree GPU replica before exact CPU fallback.
+
+    The replica does not contain the prospective root. Therefore every CUDA
+    negative is still checked exactly against all newly appended root segments
+    and the connected local junction neighborhood. CUDA positives are checked
+    against the complete cloned candidate tree. External-network negatives
+    have the same conservative role. No GPU result can authorize a source.
+    """
+    function prospective_junction_sources(
+            candidate_tree::GrowthTree,
+            candidate_index::SegmentSpatialIndex,
+            candidate_state::GrowthCollisionState,
+            junction::GrowthAnchor,
+            prospective_segments::Vector{Int},
+            candidate_radius_cm::Float64,
+            source_limit::Int,
+            base_collision_state::GrowthCollisionState,
+            routing_cache::GrowthRoutingCache,
+            additional_edge_clearance;
+            search_state::Union{Nothing, Base.RefValue{Any}}=nothing)
+        source_limit >= 1 || error(
+            "prospective junction source limit must be positive")
+        isempty(graph.points) && return (sources=Int[], diagnostic=(
+            examined=0,
+            eligible=0,
+            source_count=0,
+            maximum_source_connector_cm=0.0,
+            backend=:empty_graph,
+        ))
+
+        local_segments = _growth_anchor_local_collision_segments(
+            candidate_tree, junction, candidate_radius_cm,
+            candidate_state.obstacle_radii_cm,
+            candidate_state.maximum_obstacle_radius_cm)
+        append!(local_segments, prospective_segments)
+        sort!(unique!(local_segments))
+
+        function full_tree_clear(graph_point::SVector{3, Float64})
+            _growth_graph_edge_has_compact_clearance(
+                candidate_tree, graph_point, graph_point,
+                candidate_radius_cm,
+                candidate_state.obstacle_radii_cm,
+                candidate_state.maximum_obstacle_radius_cm;
+                segment_index=candidate_index) || return false
+            return isempty(_growth_path_compact_collisions(
+                candidate_tree, junction,
+                SVector{3, Float64}[graph_point];
+                candidate_radius_cm=candidate_radius_cm,
+                segment_index=candidate_index,
+                obstacle_radii_cm=candidate_state.obstacle_radii_cm,
+                maximum_obstacle_radius_cm=
+                    candidate_state.maximum_obstacle_radius_cm,
+                maximum_xcat_radius_cm=
+                    candidate_state.maximum_xcat_radius_cm,
+                obstacle_radii_validated=true))
+        end
+
+        function prospective_local_clear(
+                graph_point::SVector{3, Float64})
+            return isempty(_growth_path_compact_collisions(
+                candidate_tree, junction,
+                SVector{3, Float64}[graph_point];
+                candidate_radius_cm=candidate_radius_cm,
+                segment_index=candidate_index,
+                obstacle_radii_cm=candidate_state.obstacle_radii_cm,
+                maximum_obstacle_radius_cm=
+                    candidate_state.maximum_obstacle_radius_cm,
+                maximum_xcat_radius_cm=
+                    candidate_state.maximum_xcat_radius_cm,
+                candidate_segments_override=local_segments,
+                obstacle_radii_validated=true))
+        end
+
+        state = if search_state === nothing
+            _ProspectiveJunctionSourceSearch()
+        elseif search_state[] === nothing
+            created = _ProspectiveJunctionSourceSearch()
+            search_state[] = created
+            created
+        else
+            search_state[]::_ProspectiveJunctionSourceSearch
+        end
+        graph_count = length(graph.points)
+        function diagnostic()
+            return (
+                examined=state.examined,
+                eligible=state.eligible,
+                source_count=length(state.sources),
+                maximum_source_connector_cm=
+                    isempty(state.sources) ? 0.0 : maximum(
+                        norm(graph.points[source] - junction.point)
+                        for source in state.sources),
+                backend=state.used_gpu_tree_screen ||
+                    state.used_gpu_external_screen ?
+                    :gpu_conservative_cpu_exact : :cpu_exact,
+                resumed=search_state !== nothing,
+                complete=state.complete,
+            )
+        end
+        while length(state.sources) < source_limit && !state.complete
+            if state.pending_position > length(state.pending_indices)
+                if state.candidate_count == graph_count
+                    state.complete = true
+                    break
+                end
+                previous_count = state.candidate_count
+                next_count = previous_count == 0 ?
+                    min(graph_count, max(64, 8 * min(source_limit, 2))) :
+                    min(graph_count, 2 * previous_count)
+                nearest = _exact_k_nearest_point_indices(
+                    sgrid.points, sgrid.grid, junction.point, next_count)
+                if previous_count > 0
+                    nearest[1:previous_count] ==
+                        state.nearest_indices || error(
+                        "resumed prospective source order changed")
+                end
+                state.nearest_indices = nearest
+                state.candidate_count = next_count
+                eligible_indices = Int[]
+                for position in (previous_count + 1):next_count
+                    graph_index = nearest[position]
+                    state.examined += 1
+                    graph_point = graph.points[graph_index]
+                    _segment_stays_in_domain(
+                        domain, junction.point, graph_point) || continue
+                    push!(eligible_indices, graph_index)
+                end
+                state.eligible += length(eligible_indices)
+
+                tree_maybe = nothing
+                external_maybe = nothing
+                if !isempty(eligible_indices)
+                query_starts = fill(junction.point, length(eligible_indices))
+                query_stops = SVector{3, Float64}[
+                    graph.points[index] for index in eligible_indices]
+                query_radii_cm = fill(
+                    candidate_radius_cm, length(eligible_indices))
+                tree_screen = _growth_gpu_queries_maybe_collide_nonlocal!(
+                    base_collision_state,
+                    query_starts, query_stops, query_radii_cm, Int[])
+                tree_maybe = tree_screen === nothing ? nothing :
+                    tree_screen.maybe_collisions
+                state.used_gpu_tree_screen |= tree_maybe !== nothing
+                external_maybe =
+                    _growth_gpu_external_route_edge_screen!(
+                        routing_cache,
+                        query_starts, query_stops,
+                        candidate_radius_cm,
+                        external_collision_obstacles)
+                state.used_gpu_external_screen |= external_maybe !== nothing
+                end
+                state.pending_indices = eligible_indices
+                state.pending_tree_maybe = tree_maybe
+                state.pending_external_maybe = external_maybe
+                state.pending_position = 1
+                isempty(eligible_indices) && continue
+            end
+
+            while state.pending_position <= length(state.pending_indices) &&
+                    length(state.sources) < source_limit
+                    position = state.pending_position
+                    state.pending_position += 1
+                    graph_index = state.pending_indices[position]
+                    graph_point = graph.points[graph_index]
+                    tree_clear = if state.pending_tree_maybe === nothing ||
+                            state.pending_tree_maybe[position]
+                        full_tree_clear(graph_point)
+                    else
+                        prospective_local_clear(graph_point)
+                    end
+                    tree_clear || continue
+                    external_clear =
+                        state.pending_external_maybe !== nothing &&
+                        !state.pending_external_maybe[position] || isempty(
+                            _growth_path_external_tree_collisions(
+                                junction.point,
+                                SVector{3, Float64}[graph_point],
+                                candidate_radius_cm,
+                                external_collision_obstacles))
+                    external_clear || continue
+                    additional_edge_clearance(
+                        junction.point, graph_point) || continue
+                    push!(state.sources, graph_index)
+            end
+            if state.pending_position > length(state.pending_indices) &&
+                    state.candidate_count == graph_count
+                state.complete = true
+            end
+        end
+        return (
+            sources=copy(state.sources),
+            diagnostic=diagnostic(),
+        )
+    end
+
+    """
+    Certify that a prospective nonterminal root can emit both immediate
+    Murray-sized daughters before the root is committed.
+
+    The check runs on an isolated exact tree clone, so the proposed root is
+    represented as the connected parent lumen without mutating accepted state.
+    Both daughters must have an ordinary admissible graph-source connector and
+    at least one source pair must separate beyond the intentional connected
+    junction neighborhood.  This is a necessary one-level recursive
+    feasibility certificate for the serial descendant constructor, not a
+    global-backend necessity or a global-optimality claim.
+    """
+    function root_depth1_exit_audit(
+            root_anchor::GrowthAnchor,
+            root_path::Vector{SVector{3, Float64}},
+            root_terminal_count::Int,
+            root_diameter_cm::Float64,
+            first_child::_PlannedPerfusionCluster,
+            second_child::_PlannedPerfusionCluster,
+            base_collision_state::GrowthCollisionState,
+            routing_cache::GrowthRoutingCache,
+            scratch::_ProspectiveRootAuditScratch)
+        scratch.in_use && error(
+            "prospective-root audit scratch was aliased concurrently")
+        candidate_tree = scratch.tree
+        candidate_index = scratch.segment_index
+        candidate_state = scratch.collision_state
+        base_segment_count = length(tree.segment_start)
+        length(candidate_tree.segment_start) == base_segment_count || error(
+            "prospective-root scratch tree was not rolled back")
+        length(candidate_index.ax) == base_segment_count || error(
+            "prospective-root scratch segment index was not rolled back")
+        length(candidate_state.obstacle_radii_cm) == base_segment_count ||
+            error("prospective-root scratch collision state was not rolled back")
+        tree_transaction = _growth_anchor_transaction_snapshot(
+            candidate_tree, root_anchor)
+        collision_transaction =
+            _growth_collision_append_snapshot(candidate_state)
+        base_index = candidate_index
+        active_index = candidate_index
+        scratch.in_use = true
+        scratch.audit_count += 1
+        try
+        appended = _append_hierarchical_branch!(
+            candidate_tree, candidate_index, candidate_state,
+            root_anchor, root_path, root_terminal_count, root_diameter_cm;
+            max_segment_length_cm=max_segment_length_cm,
+            domain=domain,
+            max_anchor_gap_cm=max_anchor_gap_cm,
+            synchronize_gpu=false)
+        active_index = appended.segment_index
+        candidate_index = active_index
+        junction = GrowthAnchor(
+            appended.endpoint_vertex, 0,
+            candidate_tree.vertices[appended.endpoint_vertex])
+        children = (first_child, second_child)
+        child_sources = [Int[], Int[]]
+        child_radii_cm = zeros(Float64, 2)
+        source_diagnostics = Vector{Any}(undef, 2)
+        fill!(source_diagnostics, nothing)
+        child_exempt_sites = Vector{Tuple}(undef, 2)
+        for child_position in 1:2
+            child = children[child_position]
+            child_count = length(child.site_indices)
+            child_diameter_cm = murray_diameter_from_terminals(
+                child_count, candidate_tree.terminal_diameter_cm;
+                gamma=gamma,
+                proximal_gamma=proximal_gamma,
+                transition_diameter_cm=murray_transition_diameter_cm)
+            child_radius_cm = 0.5 * child_diameter_cm
+            child_radii_cm[child_position] = child_radius_cm
+            child_exempt_sites[child_position] = child_count == 1 ?
+                (only(child.site_indices),) : ()
+        end
+
+        # The certificate asks an existence question: does at least one legal
+        # connector pair leave the prospective junction? Requesting the full
+        # configured connector cap before testing that predicate forced every
+        # feasible candidate to scan far beyond its first proof. Test powers of
+        # two and resume the same exact nearest-prefix search at each stage.
+        # Equal-demand nonterminal daughters share the same radius and outlet
+        # exemptions, so their source predicate is identical and one certified
+        # prefix is reused. The final finite cap and accepted/rejected set are
+        # unchanged.
+        source_exhausted = falses(2)
+        source_limits = zeros(Int, 2)
+        source_search_states = Base.RefValue{Any}[
+            Ref{Any}(nothing), Ref{Any}(nothing)]
+        shared_source_contract =
+            child_radii_cm[1] == child_radii_cm[2] &&
+            child_exempt_sites[1] == child_exempt_sites[2]
+        shared_source_contract &&
+            (source_search_states[2] = source_search_states[1])
+        function load_child_sources!(child_position::Int, source_limit::Int)
+            source_limits[child_position] >= source_limit && return
+            source_exhausted[child_position] && return
+            source_result = prospective_junction_sources(
+                candidate_tree, candidate_index, candidate_state,
+                junction, appended.appended_segments,
+                child_radii_cm[child_position], source_limit,
+                base_collision_state, routing_cache,
+                outlet_edge_clearance(
+                    child_radii_cm[child_position];
+                    exempt_sites=child_exempt_sites[child_position]);
+                search_state=source_search_states[child_position])
+            child_sources[child_position] = source_result.sources
+            source_diagnostics[child_position] = source_result.diagnostic
+            source_limits[child_position] = source_limit
+            source_exhausted[child_position] =
+                length(child_sources[child_position]) < source_limit
+            return
+        end
+
+        function child_source_pair_exists()
+            for first_source in child_sources[1]
+                first_path = SVector{3, Float64}[
+                    graph.points[first_source]]
+                for second_source in child_sources[2]
+                    second_path = SVector{3, Float64}[
+                        graph.points[second_source]]
+                    _planned_connected_paths_have_clearance(
+                        junction.point,
+                        first_path, child_radii_cm[1],
+                        second_path, child_radii_cm[2]) || continue
+                    return true
+                end
+            end
+            return false
+        end
+
+        source_stages = Int[]
+        source_limit = min(2, bifurcation_candidate_count)
+        while true
+            push!(source_stages, source_limit)
+            source_limit == bifurcation_candidate_count && break
+            source_limit = min(
+                bifurcation_candidate_count, 2 * source_limit)
+        end
+        for source_limit in source_stages
+            for child_position in 1:2
+                load_child_sources!(child_position, source_limit)
+                isempty(child_sources[child_position]) && return (
+                    valid=false,
+                    reason=Symbol(
+                        "depth1_child_$(child_position)_no_exit"),
+                    first_source_count=length(child_sources[1]),
+                    second_source_count=length(child_sources[2]),
+                    source_limits=copy(source_limits),
+                    source_diagnostics=copy(source_diagnostics),
+                    shared_source_contract=shared_source_contract,
+                )
+            end
+            child_source_pair_exists() && return (
+                valid=true,
+                reason=:ready,
+                first_source_count=length(child_sources[1]),
+                second_source_count=length(child_sources[2]),
+                source_limits=copy(source_limits),
+                source_diagnostics=copy(source_diagnostics),
+                shared_source_contract=shared_source_contract,
+            )
+            all(source_exhausted) && break
+        end
+        return (
+            valid=false,
+            reason=:depth1_no_pairwise_clear_exit,
+            first_source_count=length(child_sources[1]),
+            second_source_count=length(child_sources[2]),
+            source_limits=copy(source_limits),
+            source_diagnostics=copy(source_diagnostics),
+            shared_source_contract=shared_source_contract,
+        )
+        finally
+            try
+                try
+                    if active_index === base_index
+                        _rollback_segment_index_append!(
+                            base_index, base_segment_count)
+                    end
+                finally
+                    _rollback_growth_anchor_transaction!(
+                        candidate_tree, tree_transaction)
+                    _rollback_growth_collision_append!(
+                        candidate_state, collision_transaction)
+                end
+                if active_index === base_index
+                    if tree_transaction.split_segment != 0
+                        _refresh_segment_index_segment!(
+                            base_index, candidate_tree,
+                            tree_transaction.split_segment)
+                    end
+                    scratch.segment_index = base_index
+                else
+                    # The domain-reserved index should make this unreachable,
+                    # but rebuilding from the restored tree is an exact safe
+                    # fallback if a future routing domain exceeds its reserve.
+                    scratch.segment_index = build_segment_index(
+                        candidate_tree;
+                        cell_size=segment_index.cell_size,
+                        spatial_bounds_cm=(
+                            lo=domain.origin_cm, hi=domain_hi_cm))
+                    scratch.rebuild_count += 1
+                end
+            finally
+                scratch.in_use = false
+            end
+        end
+    end
+
     function prepare_cluster_root(
             task::_PlannedPerfusionTask,
             local_workspace::RouteWorkspace,
-            local_collision_state::GrowthCollisionState)
+            local_collision_state::GrowthCollisionState,
+            local_routing_totals::GrowthRoutingCache)
         anchor = task.anchor
         cluster = task.cluster
         source_label = task.source_label
@@ -3258,6 +6976,7 @@ function grow_planned_hierarchy!(
         first_cluster = nothing
         second_cluster = nothing
         exact_target = terminal_count == 1
+        continuous_fallback_pending = false
         target_candidates = if exact_target
             site = only(cluster.site_indices)
             target = SVector(
@@ -3268,10 +6987,35 @@ function grow_planned_hierarchy!(
                 point=target,
                 graph_index=target_graph_indices[site],
                 straight_objective=0.0,
+                direct_only=false,
             )]
         else
             first_cluster, second_cluster =
                 _split_planned_cluster(planned_frontier_points_cm, cluster)
+            continuous = _planned_continuous_target_candidate(
+                sgrid, anchor.point, first_cluster, second_cluster,
+                tree.terminal_diameter_cm;
+                gamma=gamma,
+                proximal_gamma=proximal_gamma,
+                transition_diameter_cm=murray_transition_diameter_cm,
+                minimum_branch_length_cm=maximum(domain.spacing_cm))
+            if continuous === nothing
+                _planned_cluster_target_candidates(
+                    graph, sgrid,
+                    anchor.point, first_cluster, second_cluster,
+                    tree.terminal_diameter_cm;
+                    gamma=gamma,
+                    proximal_gamma=proximal_gamma,
+                    transition_diameter_cm=murray_transition_diameter_cm,
+                    minimum_branch_length_cm=maximum(domain.spacing_cm),
+                    search_hops=bifurcation_search_hops,
+                    maximum_candidates=bifurcation_candidate_count)
+            else
+                continuous_fallback_pending = true
+                [continuous]
+            end
+        end
+        graph_fallback_candidates() =
             _planned_cluster_target_candidates(
                 graph, sgrid,
                 anchor.point, first_cluster, second_cluster,
@@ -3282,13 +7026,13 @@ function grow_planned_hierarchy!(
                 minimum_branch_length_cm=maximum(domain.spacing_cm),
                 search_hops=bifurcation_search_hops,
                 maximum_candidates=bifurcation_candidate_count)
-        end
         parent_exempt_sites = exact_target ?
             (only(cluster.site_indices),) : ()
         parent_outlet_clearance = outlet_edge_clearance(
             0.5 * diameter_cm; exempt_sites=parent_exempt_sites)
         route_diagnostic = Ref{Any}(nothing)
         parent_routing_cache = GrowthRoutingCache()
+        parent_route_source_cache = Ref{Any}(nothing)
         selected_path = nothing
         selected_terminal_paths =
             Tuple{_PlannedPerfusionCluster,
@@ -3307,29 +7051,35 @@ function grow_planned_hierarchy!(
             gamma=gamma,
             proximal_gamma=proximal_gamma,
             transition_diameter_cm=murray_transition_diameter_cm)
-        for candidate in target_candidates
-            !exact_target && candidate.straight_objective >=
-                selected_objective * (1.0 - 1.0e-14) && break
-            attempted_branchpoints += 1
-            candidate_path = _route_hierarchical_branch(
+        while true
+            for candidate in target_candidates
+                !exact_target && candidate.straight_objective >=
+                    selected_objective * (1.0 - 1.0e-14) && break
+                attempted_branchpoints += 1
+                candidate_path = _route_hierarchical_branch(
                 tree, segment_index, local_collision_state,
                 graph, sgrid, local_workspace, domain,
                 anchor, candidate.point, 0.5 * diameter_cm;
                 target_graph_index=candidate.graph_index,
                 exact_target=exact_target,
+                allow_graph_routing=!candidate.direct_only,
                 max_anchor_gap_cm=max_anchor_gap_cm,
                 max_terminal_snap_cm=max_terminal_snap_cm,
                 max_path_nodes=max_path_nodes,
                 max_segment_length_cm=max_segment_length_cm,
                 smooth_passes=smooth_passes,
                 spline_density=spline_density,
+                self_clearance_conflict_state_limit=
+                    self_clearance_conflict_state_limit,
                 external_collision_obstacles=
                     external_collision_obstacles,
-                additional_edge_clearance=parent_outlet_clearance,
-                routing_cache=parent_routing_cache,
+                    additional_edge_clearance=parent_outlet_clearance,
+                    routing_cache=parent_routing_cache,
+                    route_field_csr=route_field_csr,
+                    route_source_cache=parent_route_source_cache,
                 diagnostic_ref=route_diagnostic)
-            candidate_path === nothing && continue
-            objective = if exact_target
+                candidate_path === nothing && continue
+                objective = if exact_target
                 _hierarchical_path_length_cm(anchor, candidate_path)
             else
                 (weights::NTuple{3, Float64})[1] *
@@ -3360,12 +7110,17 @@ function grow_planned_hierarchy!(
                                 candidate.graph_index,
                                 target_graph_indices[site], target,
                                 0.5 * tree.terminal_diameter_cm;
+                                source_cm_override=candidate.direct_only ?
+                                    candidate.point : nothing,
+                                allow_graph_routing=!candidate.direct_only,
                                 max_terminal_snap_cm=max_terminal_snap_cm,
                                 max_path_nodes=max_path_nodes,
                                 max_segment_length_cm=
                                     max_segment_length_cm,
                                 smooth_passes=smooth_passes,
                                 spline_density=spline_density,
+                                self_clearance_conflict_state_limit=
+                                    self_clearance_conflict_state_limit,
                                 external_collision_obstacles=
                                     external_collision_obstacles,
                                 additional_edge_clearance=
@@ -3376,6 +7131,7 @@ function grow_planned_hierarchy!(
                                     terminal_routing_caches, site) do
                                     GrowthRoutingCache()
                                 end,
+                                route_field_csr=route_field_csr,
                                 refinement_cache=get!(
                                     terminal_refinement_caches, site) do
                                     Ref{Any}(nothing)
@@ -3441,16 +7197,28 @@ function grow_planned_hierarchy!(
                 end
             end
             prospective_ok || continue
-            if objective < selected_objective
-                selected_path = candidate_path
-                selected_terminal_paths = candidate_terminal_paths
-                selected_objective = objective
+                if objective < selected_objective
+                    selected_path = candidate_path
+                    selected_terminal_paths = candidate_terminal_paths
+                    selected_objective = objective
+                end
             end
+            selected_path === nothing && continuous_fallback_pending || break
+            target_candidates = graph_fallback_candidates()
+            continuous_fallback_pending = false
         end
+        _merge_growth_routing_counters!(
+            local_routing_totals, parent_routing_cache)
+        for cache in values(terminal_routing_caches)
+            _merge_growth_routing_counters!(local_routing_totals, cache)
+        end
+        site_preview = first(
+            cluster.site_indices, min(16, terminal_count))
         selected_path === nothing && error(
             "hierarchical route failed in source $(source_label) at depth " *
             "$(depth) for a $(terminal_count)-site subtree: " *
-            "sites=$(cluster.site_indices) " *
+            "site_preview=$(site_preview) " *
+            "site_range=$(extrema(cluster.site_indices)) " *
             "attempted_branchpoints=$(attempted_branchpoints) " *
             "prospective_rejections=$(prospective_rejections) " *
             "prospective_rejection_examples=$(prospective_rejection_examples) " *
@@ -3477,6 +7245,7 @@ function grow_planned_hierarchy!(
             tree, segment_index, collision_state, domain,
             task.anchor, proposal.parent_path,
             0.5 * proposal.diameter_cm, max_segment_length_cm;
+            max_anchor_gap_cm=max_anchor_gap_cm,
             external_collision_obstacles=external_collision_obstacles,
             additional_edge_clearance=outlet_edge_clearance(
                 0.5 * proposal.diameter_cm;
@@ -3521,13 +7290,20 @@ function grow_planned_hierarchy!(
             task.anchor, proposal.parent_path,
             terminal_count, proposal.diameter_cm;
             max_segment_length_cm=max_segment_length_cm,
-            domain=domain)
+            domain=domain,
+            max_anchor_gap_cm=max_anchor_gap_cm,
+            synchronize_gpu=false)
         segment_index = appended.segment_index
+        gpu_changed_segments = copy(
+            appended.collision_update.gpu_changed_segments)
+        gpu_full_refresh = appended.collision_update.gpu_full_refresh
         branch_paths += 1
         if proposal.exact_target
             completed_sites[only(task.cluster.site_indices)] = true
             return (committed=true, children=_PlannedPerfusionCluster[],
-                    branchpoint=nothing)
+                    branchpoint=nothing,
+                    gpu_changed_segments=gpu_changed_segments,
+                    gpu_full_refresh=gpu_full_refresh)
         end
 
         branchpoint = GrowthAnchor(
@@ -3539,8 +7315,14 @@ function grow_planned_hierarchy!(
                 branchpoint, terminal_path, 1,
                 tree.terminal_diameter_cm;
                 max_segment_length_cm=max_segment_length_cm,
-                domain=domain)
+                domain=domain,
+                max_anchor_gap_cm=max_anchor_gap_cm,
+                synchronize_gpu=false)
             segment_index = terminal_appended.segment_index
+            union!(gpu_changed_segments,
+                terminal_appended.collision_update.gpu_changed_segments)
+            gpu_full_refresh |=
+                terminal_appended.collision_update.gpu_full_refresh
             branch_paths += 1
             completed_sites[only(terminal_cluster.site_indices)] = true
         end
@@ -3553,26 +7335,110 @@ function grow_planned_hierarchy!(
             -norm(child.centroid_cm - branchpoint.point),
             minimum(child.site_indices)))
         return (committed=true, children=child_order,
-                branchpoint=branchpoint)
+                branchpoint=branchpoint,
+                gpu_changed_segments=gpu_changed_segments,
+                gpu_full_refresh=gpu_full_refresh)
     end
 
+    gpu_epoch_sync_nanoseconds = Int64(0)
+    gpu_epoch_sync_calls = 0
+    gpu_epoch_sync_segments = 0
+    root_planning_nanoseconds = Int64(0)
+    root_route_cache_contract_count = 0
+    root_shared_blocked_edge_contract_count = 0
+    root_shared_blocked_edge_count = 0
+    empty_root_assignment_audit = (
+        valid=true,
+        candidate_count=0,
+        territory_count=0,
+        component_count=0,
+        largest_component_groups=0,
+        broad_phase_pairs=0,
+        gpu_screened_pairs=0,
+        gpu_positive_pairs=0,
+        cpu_exact_pairs=0,
+        exact_conflict_pairs=0,
+        backend=:trivial,
+        capacity_factorization=:not_applicable,
+        search_nodes=0,
+        objective_prunes=0,
+        conflict_prunes=0,
+        capacity_prunes=0,
+        forward_prunes=0,
+        candidate_count_after_reduction=0,
+        dominated_candidates=0,
+        arc_inconsistent_candidates=0,
+        direct_anchor_conflict_pairs=0,
+        rebasable_shared_fixed_pairs=0,
+        objective_semantics=
+            :exact_binary_sum_of_float64_candidate_objectives,
+        exact_objective_backend=:exact_binary_uint128,
+        objective_common_binary_exponent=0,
+        optimality_policy=root_assignment_maximum_relative_gap_ppm == 0 ?
+            :exact_global_minimum : :certified_relative_gap,
+        requested_relative_gap_ppm=
+            root_assignment_maximum_relative_gap_ppm,
+        certified_relative_gap_ppm=0,
+        objective_certificate_valid=true,
+        objective_lower_bound_units="0",
+        objective_upper_bound_units="0",
+        unconstrained_floor_units="0",
+        fractional_packing_bound_units="0",
+        pair_packing_bound_units="0",
+        baseline_minimum_conflicts=0,
+        pair_matching_edges=0,
+        first_feasible_nodes=0,
+        single_switches=0,
+        pair_switches=0,
+        neighborhood_improvements=0,
+        neighborhood_search_nodes=0,
+        truncated_neighborhoods=0,
+        global_conflict_branch_search_nodes=0,
+        global_conflict_branch_truncated=false,
+        physical_constraints_exact=true,
+        exact_float64_minimum=true,
+        fixed_xcat_anchor_rebases=0,
+    )
+    root_assignment_audit_ref = Ref{Any}(
+        resume_state === nothing ? empty_root_assignment_audit :
+        get(resume_state, "root_assignment_audit",
+            merge(empty_root_assignment_audit, (
+                capacity_factorization=:resumed_legacy_checkpoint,))))
     if resume_state === nothing
+    root_planning_started_at = time_ns()
     assignments = _assign_sites_to_fixed_sources(
         tree, segment_index, planned_frontier_points_cm)
     source_territory_count = length(assignments)
+    source_totals = Dict{String, Tuple{Int, Int}}()
+    for territory in assignments
+        territory_count, site_count = get(
+            source_totals, territory.source_label, (0, 0))
+        source_totals[territory.source_label] = (
+            territory_count + 1,
+            site_count + length(territory.site_indices))
+    end
     source_summary = join(
-        ["$(label)=$(length(indices))" for
-         (label, indices) in sort(collect(assignments))], " ")
-    println("[planned-hierarchy] source territories=[$(source_summary)]")
+        ["$(label): territories=$(counts[1]), sites=$(counts[2])" for
+         (label, counts) in sort!(collect(source_totals); by=first)], "; ")
+    println("[planned-hierarchy] fixed-segment source atlas=[$(source_summary)]")
     flush(stdout)
-    roots = sort(collect(assignments); by=first)
+    roots = assignments
     root_plans = NamedTuple[]
     root_candidate_groups = Vector{Vector{_PlannedRootCandidate}}()
     candidate_serial = 0
+    root_collision_counter_lock = ReentrantLock()
     function plan_root_cluster!(
+            source_id::String,
             source_label::String,
+            home_segment::Int,
             cluster::_PlannedPerfusionCluster,
-            refinement_depth::Int)
+            refinement_depth::Int,
+            worker_indices::Vector{Int},
+            destination_root_plans::Vector{NamedTuple},
+            destination_candidate_groups::
+                Vector{Vector{_PlannedRootCandidate}})
+        isempty(worker_indices) && error(
+            "root planning requires at least one exclusive worker context")
         site_indices = cluster.site_indices
         first_cluster = nothing
         second_cluster = nothing
@@ -3599,6 +7465,8 @@ function grow_planned_hierarchy!(
             gamma=gamma,
             proximal_gamma=proximal_gamma,
             transition_diameter_cm=murray_transition_diameter_cm,
+            enforce_fixed_segment_capacity=
+                enforce_fixed_segment_capacity,
             maximum_candidates=root_anchor_candidate_count)
         candidates = _PlannedRootCandidate[]
         rejection_counts = Dict{Symbol, Int}()
@@ -3613,136 +7481,506 @@ function grow_planned_hierarchy!(
         root_exempt_sites = exact_root ? (only(site_indices),) : ()
         root_outlet_clearance = outlet_edge_clearance(
             0.5 * root_diameter_cm; exempt_sites=root_exempt_sites)
-        root_routing_cache = GrowthRoutingCache()
-        for anchor in anchors
-            target_candidates = if exact_root
-                [(
-                    point=anchor_search_target_cm,
-                    graph_index=target_graph_indices[only(site_indices)],
-                    straight_objective=0.0,
-                )]
-            else
-                _planned_cluster_target_candidates(
-                    graph, sgrid, anchor.point,
-                    first_cluster::_PlannedPerfusionCluster,
-                    second_cluster::_PlannedPerfusionCluster,
-                    tree.terminal_diameter_cm;
-                    gamma=gamma,
-                    proximal_gamma=proximal_gamma,
-                    transition_diameter_cm=murray_transition_diameter_cm,
-                    minimum_branch_length_cm=maximum(domain.spacing_cm),
-                    search_hops=bifurcation_search_hops,
-                    maximum_candidates=bifurcation_candidate_count)
+        # Root alternatives all read the same immutable construction snapshot.
+        # Give each worker independent A* scratch, blocked-edge cache, and
+        # collision counters; collect in anchor order before assigning serials.
+        # This preserves the exact deterministic root-selection problem while
+        # removing the formerly dominant serial venous root-search wall time.
+        anchor_results = Vector{Any}(undef, length(anchors))
+        fill!(anchor_results, nothing)
+        anchor_rejections = [Dict{Symbol, Int}() for _ in anchors]
+        anchor_route_rejection_examples =
+            [Dict{Symbol, Any}() for _ in anchors]
+        anchor_depth1_examples = [Dict{Symbol, Any}() for _ in anchors]
+        active_root_workers = min(length(worker_indices), length(anchors))
+        root_screening_clones = [
+            _growth_collision_screening_clone(collision_state)
+            for _ in 1:active_root_workers]
+        @sync for local_worker_index in 1:active_root_workers
+            let worker = worker_indices[local_worker_index],
+                    local_worker = local_worker_index,
+                    local_workspace = route_workspaces[worker],
+                    local_collision_state =
+                        root_screening_clones[local_worker_index]
+                Threads.@spawn begin
+                    for anchor_index in
+                            local_worker:active_root_workers:length(anchors)
+                        anchor = anchors[anchor_index]
+                        exact_site = exact_root ? only(site_indices) : 0
+                        root_cache_contract =
+                            _planned_root_route_cache_contract(
+                                0.5 * root_diameter_cm, exact_site)
+                        root_routing_cache = get!(
+                            root_routing_caches[worker],
+                            root_cache_contract) do
+                            GrowthRoutingCache()
+                        end
+                        import_root_blocked_edges!(
+                            root_routing_cache, root_cache_contract)
+                        local_rejections =
+                            anchor_rejections[anchor_index]
+                        if root_exit_certificate_mode ===
+                                :complete_global_routed_hierarchy
+                            ingress =
+                                _planned_global_root_ingress_candidates(
+                                    tree, segment_index,
+                                    local_collision_state,
+                                    graph, sgrid, domain, anchor,
+                                    length(site_indices), root_diameter_cm,
+                                    max_anchor_gap_cm,
+                                    max_segment_length_cm;
+                                    source_limit=
+                                        root_ingress_portals_per_anchor,
+                                    routing_cache=root_routing_cache,
+                                    external_collision_obstacles=
+                                        external_collision_obstacles,
+                                    additional_edge_clearance=
+                                        root_outlet_clearance)
+                            for (reason, count) in
+                                    ingress.rejection_counts
+                                local_rejections[reason] =
+                                    get(local_rejections, reason, 0) + count
+                            end
+                            if isempty(ingress.candidates)
+                                anchor_route_rejection_examples[
+                                    anchor_index][:ingress_portal] = (
+                                    reason=:no_certified_ingress_portal,
+                                    source_search=
+                                        ingress.source_diagnostic,
+                                    requested_sources=
+                                        ingress.requested_sources,
+                                    returned_sources=
+                                        ingress.returned_sources,
+                                )
+                            else
+                                anchor_results[anchor_index] =
+                                    ingress.candidates
+                            end
+                            publish_root_blocked_edges!(
+                                root_routing_cache,
+                                root_cache_contract)
+                            continue
+                        end
+                        root_route_source_cache = Ref{Any}(nothing)
+                        continuous_fallback_pending = false
+                        target_candidates = if exact_root
+                            [(
+                                point=anchor_search_target_cm,
+                                graph_index=target_graph_indices[
+                                    only(site_indices)],
+                                straight_objective=0.0,
+                                direct_only=false,
+                            )]
+                        else
+                            continuous =
+                                _planned_continuous_target_candidate(
+                                    sgrid, anchor.point,
+                                    first_cluster::_PlannedPerfusionCluster,
+                                    second_cluster::_PlannedPerfusionCluster,
+                                    tree.terminal_diameter_cm;
+                                    gamma=gamma,
+                                    proximal_gamma=proximal_gamma,
+                                    transition_diameter_cm=
+                                        murray_transition_diameter_cm,
+                                    minimum_branch_length_cm=
+                                        maximum(domain.spacing_cm))
+                            if continuous === nothing
+                                _planned_cluster_target_candidates(
+                                    graph, sgrid, anchor.point,
+                                    first_cluster::_PlannedPerfusionCluster,
+                                    second_cluster::_PlannedPerfusionCluster,
+                                    tree.terminal_diameter_cm;
+                                    gamma=gamma,
+                                    proximal_gamma=proximal_gamma,
+                                    transition_diameter_cm=
+                                        murray_transition_diameter_cm,
+                                    minimum_branch_length_cm=
+                                        maximum(domain.spacing_cm),
+                                    search_hops=bifurcation_search_hops,
+                                    maximum_candidates=
+                                        bifurcation_candidate_count)
+                            else
+                                continuous_fallback_pending = true
+                                [continuous]
+                            end
+                        end
+                        graph_fallback_candidates() =
+                            _planned_cluster_target_candidates(
+                                graph, sgrid, anchor.point,
+                                first_cluster::_PlannedPerfusionCluster,
+                                second_cluster::_PlannedPerfusionCluster,
+                                tree.terminal_diameter_cm;
+                                gamma=gamma,
+                                proximal_gamma=proximal_gamma,
+                                transition_diameter_cm=
+                                    murray_transition_diameter_cm,
+                                minimum_branch_length_cm=
+                                    maximum(domain.spacing_cm),
+                                search_hops=bifurcation_search_hops,
+                                maximum_candidates=
+                                    bifurcation_candidate_count)
+                        best_path = nothing
+                        best_objective = Inf
+                        while true
+                            for target_candidate in target_candidates
+                                !exact_root &&
+                                    target_candidate.straight_objective >=
+                                    best_objective * (1.0 - 1.0e-14) && break
+                                route_diagnostic = Ref{Any}(nothing)
+                                path = _route_hierarchical_branch(
+                                tree, segment_index, local_collision_state,
+                                graph, sgrid, local_workspace, domain,
+                                anchor, target_candidate.point,
+                                0.5 * root_diameter_cm;
+                                target_graph_index=
+                                    target_candidate.graph_index,
+                                exact_target=exact_root,
+                                allow_graph_routing=
+                                    !target_candidate.direct_only,
+                                max_anchor_gap_cm=max_anchor_gap_cm,
+                                max_terminal_snap_cm=max_terminal_snap_cm,
+                                max_path_nodes=max_path_nodes,
+                                max_segment_length_cm=max_segment_length_cm,
+                                smooth_passes=smooth_passes,
+                                spline_density=spline_density,
+                                self_clearance_conflict_state_limit=
+                                    self_clearance_conflict_state_limit,
+                                external_collision_obstacles=
+                                    external_collision_obstacles,
+                                additional_edge_clearance=
+                                    root_outlet_clearance,
+                                routing_cache=root_routing_cache,
+                                route_field_csr=route_field_csr,
+                                route_source_cache=
+                                    root_route_source_cache,
+                                diagnostic_ref=route_diagnostic)
+                                if path === nothing
+                                    reason = route_diagnostic[] === nothing ?
+                                        :unknown : get(
+                                            route_diagnostic[], :reason,
+                                            :unknown)
+                                    local_rejections[reason] =
+                                        get(local_rejections, reason, 0) + 1
+                                    route_diagnostic[] === nothing || get!(
+                                        anchor_route_rejection_examples[
+                                            anchor_index],
+                                        reason, route_diagnostic[])
+                                    continue
+                                end
+                                if !exact_root &&
+                                        root_exit_certificate_mode ===
+                                            :local_depth1_preflight
+                                    audit = root_depth1_exit_audit(
+                                        anchor, path,
+                                        length(site_indices),
+                                        root_diameter_cm,
+                                        first_cluster::_PlannedPerfusionCluster,
+                                        second_cluster::_PlannedPerfusionCluster,
+                                        local_collision_state,
+                                        root_routing_cache,
+                                        root_audit_scratch(worker))
+                                    if !audit.valid
+                                        local_rejections[audit.reason] =
+                                            get(local_rejections,
+                                                audit.reason, 0) + 1
+                                        get!(
+                                            anchor_depth1_examples[
+                                                anchor_index],
+                                            audit.reason, audit)
+                                        continue
+                                    end
+                                end
+                                objective = if exact_root
+                                _normalized_minimum_work_density(
+                                    1, root_diameter_cm,
+                                    tree.terminal_diameter_cm) *
+                                _hierarchical_path_length_cm(anchor, path)
+                            else
+                                weights = root_weights::NTuple{3, Float64}
+                                weights[1] * _hierarchical_path_length_cm(
+                                    anchor, path) +
+                                    weights[2] * norm(
+                                        target_candidate.point -
+                                        first_cluster.centroid_cm) +
+                                    weights[3] * norm(
+                                        target_candidate.point -
+                                        second_cluster.centroid_cm)
+                            end
+                                if objective < best_objective
+                                    best_path = path
+                                    best_objective = objective
+                                end
+                            end
+                            best_path === nothing &&
+                                continuous_fallback_pending || break
+                            target_candidates = graph_fallback_candidates()
+                            continuous_fallback_pending = false
+                        end
+                        best_path === nothing ||
+                            (anchor_results[anchor_index] = [(
+                                anchor=anchor,
+                                path=best_path::Vector{
+                                    SVector{3, Float64}},
+                                objective=best_objective,
+                            )])
+                        publish_root_blocked_edges!(
+                            root_routing_cache, root_cache_contract)
+                    end
+                end
             end
-            best_path = nothing
-            best_objective = Inf
-            for target_candidate in target_candidates
-                !exact_root && target_candidate.straight_objective >=
-                    best_objective * (1.0 - 1.0e-14) && break
-                route_diagnostic = Ref{Any}(nothing)
-                path = _route_hierarchical_branch(
-                    tree, segment_index, collision_state,
-                    graph, sgrid, workspace, domain,
-                    anchor, target_candidate.point, 0.5 * root_diameter_cm;
-                    target_graph_index=target_candidate.graph_index,
-                    exact_target=exact_root,
-                    max_anchor_gap_cm=max_anchor_gap_cm,
-                    max_terminal_snap_cm=max_terminal_snap_cm,
-                    max_path_nodes=max_path_nodes,
-                    max_segment_length_cm=max_segment_length_cm,
-                    smooth_passes=smooth_passes,
-                    spline_density=spline_density,
-                    external_collision_obstacles=
-                        external_collision_obstacles,
-                    additional_edge_clearance=root_outlet_clearance,
-                    routing_cache=root_routing_cache,
-                    diagnostic_ref=route_diagnostic)
-                if path === nothing
-                    reason = route_diagnostic[] === nothing ? :unknown :
-                        get(route_diagnostic[], :reason, :unknown)
-                    rejection_counts[reason] =
-                        get(rejection_counts, reason, 0) + 1
-                    continue
-                end
-                objective = if exact_root
-                    _normalized_minimum_work_density(
-                        1, root_diameter_cm,
-                        tree.terminal_diameter_cm) *
-                    _hierarchical_path_length_cm(anchor, path)
-                else
-                    weights = root_weights::NTuple{3, Float64}
-                    weights[1] * _hierarchical_path_length_cm(anchor, path) +
-                        weights[2] * norm(
-                            target_candidate.point -
-                            first_cluster.centroid_cm) +
-                        weights[3] * norm(
-                            target_candidate.point -
-                            second_cluster.centroid_cm)
-                end
-                if objective < best_objective
-                    best_path = path
-                    best_objective = objective
-                end
+        end
+        lock(root_collision_counter_lock)
+        try
+            for clone in root_screening_clones
+                _merge_growth_collision_screening_counters!(
+                    collision_state, clone)
             end
-            best_path === nothing && continue
-            candidate_serial += 1
-            push!(candidates, _PlannedRootCandidate(
-                candidate_serial, anchor,
-                best_path::Vector{SVector{3, Float64}},
-                0.5 * root_diameter_cm, best_objective,
-                length(site_indices),
-                _planned_root_fixed_ancestors(tree, anchor)))
+        finally
+            unlock(root_collision_counter_lock)
+        end
+        for local_rejections in anchor_rejections
+            for (reason, count) in local_rejections
+                rejection_counts[reason] =
+                    get(rejection_counts, reason, 0) + count
+            end
+        end
+        depth1_rejection_examples = Dict{Symbol, Any}()
+        for examples in anchor_depth1_examples
+            for (reason, example) in examples
+                get!(depth1_rejection_examples, reason, example)
+            end
+        end
+        route_rejection_examples = NamedTuple[]
+        for (anchor_index, examples) in
+                enumerate(anchor_route_rejection_examples)
+            for (reason, diagnostic) in examples
+                push!(route_rejection_examples, (
+                    anchor_index=anchor_index,
+                    reason=reason,
+                    diagnostic=diagnostic,
+                ))
+            end
+        end
+        sort!(route_rejection_examples; by=example ->
+            (example.anchor_index, String(example.reason)))
+        for anchor_index in eachindex(anchor_results)
+            results = anchor_results[anchor_index]
+            results === nothing && continue
+            for result in results
+                anchor = result.anchor::GrowthAnchor
+                push!(candidates, _PlannedRootCandidate(
+                    0, anchor, result.path,
+                    0.5 * root_diameter_cm, result.objective,
+                    length(site_indices),
+                    _planned_root_fixed_ancestors(tree, anchor)))
+            end
         end
         if isempty(candidates)
             length(site_indices) > 1 || error(
                 "prescribed outlet $(only(site_indices)) cannot route from its " *
-                "nearest supplied vessel $(source_label) at final radius; " *
-                "candidate_rejections=$(rejection_counts)")
+                "fixed-segment territory $(source_id) at final radius; " *
+                "candidate_rejections=$(rejection_counts); " *
+                "candidate_rejection_examples=$(route_rejection_examples)")
             left, right = _split_planned_cluster(
                 planned_frontier_points_cm, cluster)
             println("[planned-hierarchy] refining inaccessible root " *
-                    "source=$(source_label) sites=$(length(site_indices)) " *
+                    "source=$(source_id) sites=$(length(site_indices)) " *
                     "into $(length(left.site_indices))+$(length(right.site_indices)) " *
                     "at refinement_depth=$(refinement_depth) " *
                     "rejections=$(rejection_counts)")
             flush(stdout)
-            plan_root_cluster!(source_label, left, refinement_depth + 1)
-            plan_root_cluster!(source_label, right, refinement_depth + 1)
+            plan_root_cluster!(
+                source_id, source_label, home_segment,
+                left, refinement_depth + 1,
+                worker_indices, destination_root_plans,
+                destination_candidate_groups)
+            plan_root_cluster!(
+                source_id, source_label, home_segment,
+                right, refinement_depth + 1,
+                worker_indices, destination_root_plans,
+                destination_candidate_groups)
             return nothing
         end
-        push!(root_plans, (
+        push!(destination_root_plans, (
+            source_id=source_id,
             source_label=source_label,
+            home_segment=home_segment,
+            cluster=cluster,
             site_indices=site_indices,
             first_cluster=first_cluster,
             second_cluster=second_cluster,
             root_diameter_cm=root_diameter_cm,
+            refinement_depth=refinement_depth,
         ))
-        push!(root_candidate_groups, candidates)
-        println("[planned-hierarchy] root candidates source=$(source_label) " *
+        push!(destination_candidate_groups, candidates)
+        attempted_candidate_count = length(anchors) *
+            (root_exit_certificate_mode ===
+                :complete_global_routed_hierarchy ?
+             root_ingress_portals_per_anchor : 1)
+        println("[planned-hierarchy] root candidates source=$(source_id) " *
                 "sites=$(length(site_indices)) " *
                 "refinement_depth=$(refinement_depth) " *
-                "feasible=$(length(candidates))/$(length(anchors)) " *
+                "feasible=$(length(candidates))/" *
+                "$(attempted_candidate_count) " *
                 "rejections=$(rejection_counts)")
+        isempty(depth1_rejection_examples) || println(
+            "[planned-hierarchy] depth1 root rejection examples=" *
+            "$(depth1_rejection_examples)")
         flush(stdout)
         return nothing
     end
-    for (source_label, site_indices) in roots
-        cluster = _planned_cluster(
-            planned_frontier_points_cm, copy(site_indices))
-        plan_root_cluster!(source_label, cluster, 0)
+    if !isempty(roots)
+        # Root territories all read the same immutable fixed-tree snapshot.
+        # Give each concurrently planned territory an exclusive group of route
+        # workspaces and counter-local collision views. Results are stored by
+        # anatomical territory index, flattened in that order, and only then
+        # receive globally unique serials. Scheduling therefore cannot alter
+        # root choice or later topology authority.
+        desired_workers_per_lane = min(
+            preparation_worker_count, max(1, root_anchor_candidate_count))
+        root_planning_lane_count = min(
+            length(roots), max(1, fld(
+                preparation_worker_count, desired_workers_per_lane)))
+        workers_per_lane = fld(
+            preparation_worker_count, root_planning_lane_count)
+        extra_workers = rem(
+            preparation_worker_count, root_planning_lane_count)
+        root_worker_groups = Vector{Vector{Int}}(
+            undef, root_planning_lane_count)
+        worker_cursor = 1
+        for lane in 1:root_planning_lane_count
+            lane_size = workers_per_lane + (lane <= extra_workers ? 1 : 0)
+            root_worker_groups[lane] = collect(
+                worker_cursor:(worker_cursor + lane_size - 1))
+            worker_cursor += lane_size
+        end
+        worker_cursor == preparation_worker_count + 1 || error(
+            "root planning worker partition did not cover every worker")
+        root_static_sha256 = ""
+        restored_root_shards = if checkpoint_enabled
+            mkpath(checkpoint_dir::AbstractString)
+            _, root_static_sha256 =
+                _ensure_planned_hierarchy_static_checkpoint!(
+                    checkpoint_dir::AbstractString;
+                    fixed_reference=fixed_reference,
+                    planned_frontier_points_cm=planned_frontier_points_cm,
+                    domain=domain,
+                    contract=checkpoint_contract)
+            _load_planned_root_territory_shards(
+                checkpoint_dir::AbstractString, roots,
+                root_static_sha256)
+        else
+            (
+                plans=[NamedTuple[] for _ in roots],
+                groups=[Vector{Vector{_PlannedRootCandidate}}()
+                        for _ in roots],
+                completed=falses(length(roots)),
+            )
+        end
+        root_plans_by_territory = restored_root_shards.plans
+        root_groups_by_territory = restored_root_shards.groups
+        root_territory_completed = Vector{Bool}(
+            restored_root_shards.completed)
+        restored_root_count = count(root_territory_completed)
+        restored_root_count == 0 || println(
+            "[planned-hierarchy] restored $(restored_root_count)/" *
+            "$(length(roots)) hash-verified root-territory shards")
+        root_checkpoint_write_lock = ReentrantLock()
+        next_root_territory = Threads.Atomic{Int}(1)
+        println("[planned-hierarchy] root_planning_lanes=" *
+                "$(root_planning_lane_count) workers_per_lane=" *
+                "$(join(length.(root_worker_groups), ',')) " *
+                "territories=$(length(roots))")
+        flush(stdout)
+        @sync for lane in 1:root_planning_lane_count
+            let worker_indices = root_worker_groups[lane]
+                Threads.@spawn begin
+                    while true
+                        territory_index = Threads.atomic_add!(
+                            next_root_territory, 1)
+                        territory_index > length(roots) && break
+                        root_territory_completed[territory_index] && continue
+                        territory = roots[territory_index]
+                        cluster = _planned_cluster(
+                            planned_frontier_points_cm,
+                            copy(territory.site_indices);
+                            partition_method=hierarchy_partition_method,
+                            use_gpu=use_gpu,
+                            gpu_device_count=gpu_device_count)
+                        plan_root_cluster!(
+                            territory.source_id, territory.source_label,
+                            territory.home_segment, cluster, 0,
+                            worker_indices,
+                            root_plans_by_territory[territory_index],
+                            root_groups_by_territory[territory_index])
+                        if checkpoint_enabled
+                            lock(root_checkpoint_write_lock)
+                            try
+                                shard_path =
+                                    _write_planned_root_territory_shard!(
+                                        checkpoint_dir::AbstractString,
+                                        territory_index, territory,
+                                        root_plans_by_territory[
+                                            territory_index],
+                                        root_groups_by_territory[
+                                            territory_index],
+                                        root_static_sha256)
+                                root_territory_completed[territory_index] = true
+                                println(
+                                    "[planned-hierarchy] wrote root-territory " *
+                                    "shard $(shard_path)")
+                                flush(stdout)
+                            finally
+                                unlock(root_checkpoint_write_lock)
+                            end
+                        else
+                            root_territory_completed[territory_index] = true
+                        end
+                    end
+                end
+            end
+        end
+        root_audit_scratch_count = 0
+        root_depth1_audit_count = 0
+        root_audit_rebuild_count = 0
+        for maybe_scratch in root_audit_scratches
+            maybe_scratch === nothing && continue
+            scratch = maybe_scratch::_ProspectiveRootAuditScratch
+            root_audit_scratch_count += 1
+            root_depth1_audit_count += scratch.audit_count
+            root_audit_rebuild_count += scratch.rebuild_count
+        end
+        println("[planned-hierarchy] root_depth1_audits=" *
+                "$(root_depth1_audit_count) reusable_worker_scratches=" *
+                "$(root_audit_scratch_count) index_rebuild_fallbacks=" *
+                "$(root_audit_rebuild_count) exit_certificate_mode=" *
+                "$(root_exit_certificate_mode)")
+        flush(stdout)
+        all(root_territory_completed) || error(
+            "root planning ended with incomplete territory shards")
+        for territory_index in eachindex(roots)
+            append!(root_plans,
+                root_plans_by_territory[territory_index])
+            append!(root_candidate_groups,
+                root_groups_by_territory[territory_index])
+        end
+        candidate_serial = _reserial_planned_root_candidate_groups!(
+            root_candidate_groups, candidate_serial)
     end
 
-    fixed_capacity_remaining = fill(
-        typemax(Int), length(tree.segment_start))
-    for segment in eachindex(tree.segment_start)
-        tree.is_xcat[segment] || continue
-        capacity = _terminal_capacity_limit(
-            tree.segment_diameter_cm[segment], tree.terminal_diameter_cm;
-            gamma=gamma,
-            proximal_gamma=proximal_gamma,
-            transition_diameter_cm=murray_transition_diameter_cm)
-        fixed_capacity_remaining[segment] = capacity -
-            tree.subtree_terminal_count[tree.segment_end[segment]]
+    fixed_capacity_remaining = enforce_fixed_segment_capacity ?
+        fill(typemax(Int), length(tree.segment_start)) : nothing
+    if fixed_capacity_remaining !== nothing
+        for segment in eachindex(tree.segment_start)
+            tree.is_xcat[segment] || continue
+            capacity = _terminal_capacity_limit(
+                tree.segment_diameter_cm[segment], tree.terminal_diameter_cm;
+                gamma=gamma,
+                proximal_gamma=proximal_gamma,
+                transition_diameter_cm=murray_transition_diameter_cm)
+            fixed_capacity_remaining[segment] = capacity -
+                tree.subtree_terminal_count[tree.segment_end[segment]]
+        end
     end
     root_capacity = tree.root_diameter_cm > 0.0 ?
         _terminal_capacity_limit(
@@ -3752,12 +7990,118 @@ function grow_planned_hierarchy!(
             transition_diameter_cm=murray_transition_diameter_cm) : typemax(Int)
     root_capacity_remaining = root_capacity -
         tree.subtree_terminal_count[tree.root_vertex]
-    selected_roots = _select_compatible_planned_roots(
-        root_candidate_groups;
-        fixed_capacity_remaining=fixed_capacity_remaining,
-        root_capacity_remaining=root_capacity_remaining)
+    selected_roots = nothing
+    while selected_roots === nothing
+        selected_roots = _select_compatible_planned_roots(
+            root_candidate_groups;
+            fixed_capacity_remaining=fixed_capacity_remaining,
+            root_capacity_remaining=root_capacity_remaining,
+            return_nothing_on_infeasible=true,
+            use_gpu=use_gpu,
+            gpu_device_count=gpu_device_count,
+            gpu_minimum_pairs=gpu_collision_min_pairs,
+            maximum_relative_objective_gap_ppm=
+                root_assignment_maximum_relative_gap_ppm,
+            neighborhood_passes=root_assignment_neighborhood_passes,
+            neighborhood_node_limit=
+                root_assignment_neighborhood_node_limit,
+            global_conflict_branch_node_limit=
+                root_assignment_global_node_limit,
+            diagnostic_ref=root_assignment_audit_ref)
+        root_assignment_audit = root_assignment_audit_ref[]
+        println("[planned-root-assignment] valid=" *
+            "$(root_assignment_audit.valid) territories=" *
+            "$(root_assignment_audit.territory_count) candidates=" *
+            "$(root_assignment_audit.candidate_count) components=" *
+            "$(root_assignment_audit.component_count) largest_component=" *
+            "$(root_assignment_audit.largest_component_groups) " *
+            "active_candidates=" *
+            "$(root_assignment_audit.candidate_count_after_reduction) " *
+            "dominated=$(root_assignment_audit.dominated_candidates) " *
+            "arc_removed=" *
+            "$(root_assignment_audit.arc_inconsistent_candidates) " *
+            "rebasable_fixed_pairs=" *
+            "$(root_assignment_audit.rebasable_shared_fixed_pairs) " *
+            "broad_pairs=$(root_assignment_audit.broad_phase_pairs) " *
+            "exact_conflicts=$(root_assignment_audit.exact_conflict_pairs) " *
+            "search_nodes=$(root_assignment_audit.search_nodes) " *
+            "objective_gap_ppm=" *
+            "$(get(root_assignment_audit, :certified_relative_gap_ppm, 0)) " *
+            "objective_certificate=" *
+            "$(get(root_assignment_audit, :objective_certificate_valid, true)) " *
+            "backend=$(root_assignment_audit.backend)")
+        flush(stdout)
+        selected_roots === nothing || break
+        pressure = _planned_root_group_incompatibility_pressure(
+            root_candidate_groups, fixed_capacity_remaining)
+        refinable = [index for index in eachindex(root_plans)
+                     if length(root_plans[index].site_indices) > 1]
+        isempty(refinable) && error(
+            "no pairwise-clear root-route assignment exists even after " *
+            "refining every supplied territory to singleton demand")
+        refinement_group = first(sort!(refinable; by=index -> (
+            -pressure[index],
+            -length(root_plans[index].site_indices),
+            root_plans[index].source_id,
+            minimum(root_plans[index].site_indices))))
+        plan = root_plans[refinement_group]
+        deleteat!(root_plans, refinement_group)
+        deleteat!(root_candidate_groups, refinement_group)
+        root_assignment_refinement_count += 1
+        root_assignment_refinement_count <
+            size(planned_frontier_points_cm, 1) || error(
+            "joint root refinement exceeded the finite binary hierarchy bound")
+        left = plan.first_cluster::_PlannedPerfusionCluster
+        right = plan.second_cluster::_PlannedPerfusionCluster
+        println("[planned-hierarchy] refining joint-incompatible root " *
+                "source=$(plan.source_id) " *
+                "sites=$(length(plan.site_indices)) into " *
+                "$(length(left.site_indices))+$(length(right.site_indices)) " *
+                "pairwise_pressure=$(pressure[refinement_group]) " *
+                "joint_refinements=$(root_assignment_refinement_count)")
+        flush(stdout)
+        replacement_root_plans = NamedTuple[]
+        replacement_candidate_groups =
+            Vector{Vector{_PlannedRootCandidate}}()
+        replacement_workers = collect(1:preparation_worker_count)
+        plan_root_cluster!(
+            plan.source_id, plan.source_label, plan.home_segment,
+            left, plan.refinement_depth + 1,
+            replacement_workers, replacement_root_plans,
+            replacement_candidate_groups)
+        plan_root_cluster!(
+            plan.source_id, plan.source_label, plan.home_segment,
+            right, plan.refinement_depth + 1,
+            replacement_workers, replacement_root_plans,
+            replacement_candidate_groups)
+        candidate_serial = _reserial_planned_root_candidate_groups!(
+            replacement_candidate_groups, candidate_serial)
+        append!(root_plans, replacement_root_plans)
+        append!(root_candidate_groups, replacement_candidate_groups)
+    end
+    # Merge each persistent root cache exactly once.  Merging after every use
+    # would double-count its cumulative instrumentation; retaining it beyond
+    # root planning would be invalid because descendant commits mutate the
+    # collision snapshot.
+    for worker in eachindex(root_routing_caches)
+        root_route_cache_contract_count += length(root_routing_caches[worker])
+        for cache in values(root_routing_caches[worker])
+            _merge_growth_routing_counters!(
+                routing_worker_totals[worker], cache)
+        end
+        empty!(root_routing_caches[worker])
+    end
+    root_shared_blocked_edge_contract_count =
+        length(root_blocked_edge_registry)
+    root_shared_blocked_edge_count = sum(
+        length, values(root_blocked_edge_registry); init=0)
+    empty!(root_blocked_edge_registry)
+    selected_roots = selected_roots::Vector{_PlannedRootCandidate}
     implicit_cluster_count = sum(
-        max(2 * length(plan.site_indices) - 2, 0) for plan in root_plans;
+        descendant_construction_backend === :gpu_global_routed ?
+            2 * length(plan.site_indices) - 1 :
+            max(2 * length(plan.site_indices) - 2, 0)
+        for plan in root_plans;
         init=0)
     println("[planned-hierarchy] selected a simultaneous pairwise-clear root " *
             "plan for $(length(selected_roots)) source territories")
@@ -3765,36 +8109,56 @@ function grow_planned_hierarchy!(
             "$(implicit_cluster_count) descendant clusters without an " *
             "eager subtree-key dictionary")
     flush(stdout)
+    root_gpu_changed_segments = BitSet()
+    root_gpu_full_refresh = false
+    root_fixed_xcat_anchor_rebases = 0
     for root_index in eachindex(root_plans)
         plan = root_plans[root_index]
         selected = selected_roots[root_index]
-        source_label = plan.source_label
+        commit_attachment = _planned_rebase_fixed_xcat_anchor(
+            tree, selected)
+        commit_anchor = commit_attachment.anchor
+        root_fixed_xcat_anchor_rebases += commit_attachment.rebased
+        source_id = plan.source_id
         site_indices = plan.site_indices
         _can_add_terminal_at_anchor(
-            tree, selected.anchor;
+            tree, commit_anchor;
             added=length(site_indices),
             gamma=gamma,
             proximal_gamma=proximal_gamma,
-            transition_diameter_cm=murray_transition_diameter_cm) || error(
-            "simultaneous root plan violated cumulative supplied capacity " *
-            "before commit for source $(source_label)")
+            transition_diameter_cm=murray_transition_diameter_cm,
+            enforce_fixed_segment_capacity=
+                enforce_fixed_segment_capacity) || error(
+            "simultaneous root plan violated cumulative root/flow policy " *
+            "before commit for source $(source_id)")
         appended = _append_hierarchical_branch!(
             tree, segment_index, collision_state,
-            selected.anchor, selected.path_points, length(site_indices),
+            commit_anchor, selected.path_points, length(site_indices),
             plan.root_diameter_cm;
             max_segment_length_cm=max_segment_length_cm,
-            domain=domain)
+            domain=domain,
+            max_anchor_gap_cm=max_anchor_gap_cm,
+            synchronize_gpu=false)
         segment_index = appended.segment_index
+        union!(root_gpu_changed_segments,
+            appended.collision_update.gpu_changed_segments)
+        root_gpu_full_refresh |=
+            appended.collision_update.gpu_full_refresh
         _increment_hierarchical_fixed_ancestors!(
             tree, appended.attachment_vertex, length(site_indices))
         branch_paths += 1
         root_subtrees += 1
-        if length(site_indices) == 1
+        branchpoint = GrowthAnchor(
+            appended.endpoint_vertex, 0,
+            tree.vertices[appended.endpoint_vertex])
+        if descendant_construction_backend === :gpu_global_routed
+            _planned_task_heap_push!(pending, _PlannedPerfusionTask(
+                branchpoint,
+                plan.cluster::_PlannedPerfusionCluster,
+                source_id, 1, allocate_task_rank!()))
+        elseif length(site_indices) == 1
             completed_sites[only(site_indices)] = true
         else
-            branchpoint = GrowthAnchor(
-                appended.endpoint_vertex, 0,
-                tree.vertices[appended.endpoint_vertex])
             children = (
                 plan.first_cluster::_PlannedPerfusionCluster,
                 plan.second_cluster::_PlannedPerfusionCluster)
@@ -3803,15 +8167,36 @@ function grow_planned_hierarchy!(
                 minimum(child.site_indices)))
             for child in child_order
                 _planned_task_heap_push!(pending, _PlannedPerfusionTask(
-                    branchpoint, child, source_label, 1,
+                    branchpoint, child, source_id, 1,
                     allocate_task_rank!()))
             end
         end
-        println("[planned-hierarchy] initialized source=$(source_label) " *
+        println("[planned-hierarchy] initialized source=$(source_id) " *
+                "home_segment=$(plan.home_segment) " *
+                "anchor_segment=$(commit_anchor.segment) " *
+                "anchor_rebased=$(commit_attachment.rebased) " *
                 "sites=$(length(site_indices)) pending=$(length(pending)) " *
                 "segments=$(length(tree.segment_start))")
         flush(stdout)
     end
+    root_assignment_audit_ref[] = merge(
+        root_assignment_audit_ref[],
+        (fixed_xcat_anchor_rebases=root_fixed_xcat_anchor_rebases,))
+    if !isempty(root_gpu_changed_segments)
+        gpu_was_enabled = collision_state.gpu_enabled &&
+            collision_state.gpu_state !== nothing
+        if gpu_was_enabled
+            sync_started_at = time_ns()
+            _synchronize_growth_collision_gpu!(
+                collision_state, tree, segment_index,
+                root_gpu_changed_segments;
+                full_refresh=root_gpu_full_refresh)
+            gpu_epoch_sync_nanoseconds += time_ns() - sync_started_at
+            gpu_epoch_sync_calls += 1
+            gpu_epoch_sync_segments += length(root_gpu_changed_segments)
+        end
+    end
+    root_planning_nanoseconds = time_ns() - root_planning_started_at
     if checkpoint_enabled
         checkpoint_path = _write_planned_hierarchy_checkpoint!(
             checkpoint_dir::AbstractString, trees;
@@ -3822,6 +8207,9 @@ function grow_planned_hierarchy!(
             branch_paths=branch_paths,
             root_subtrees=root_subtrees,
             source_territory_count=source_territory_count,
+            root_assignment_refinement_count=
+                root_assignment_refinement_count,
+            root_assignment_audit=root_assignment_audit_ref[],
             fixed_reference=fixed_reference,
             planned_frontier_points_cm=planned_frontier_points_cm,
             domain=domain,
@@ -3838,13 +8226,6 @@ function grow_planned_hierarchy!(
         flush(stdout)
     end
 
-    preparation_worker_count = min(
-        Threads.nthreads(), speculative_batch_size,
-        max(1, 2 * gpu_device_count))
-    route_workspaces = [RouteWorkspace(length(graph.points))
-                        for _ in 1:preparation_worker_count]
-    length(unique(objectid.(route_workspaces))) == preparation_worker_count ||
-        error("speculative hierarchy route workspaces must not alias")
     last_checkpoint_at = time()
     batch_serial = 0
     revalidation_deferrals = 0
@@ -3852,6 +8233,95 @@ function grow_planned_hierarchy!(
     preparation_nanoseconds = Int64(0)
     conflict_nanoseconds = Int64(0)
     commit_nanoseconds = Int64(0)
+    conflict_broad_phase_pairs = 0
+    conflict_gpu_screened_pairs = 0
+    conflict_gpu_positive_pairs = 0
+    conflict_cpu_exact_pairs = 0
+    conflict_exact_pairs = 0
+    conflict_gpu_batches = 0
+    global_descendant_audit = nothing
+    if descendant_construction_backend === :gpu_global_routed &&
+            !isempty(pending)
+        batch_serial = 1
+        global_started_at = time_ns()
+        global_epoch = _prepare_global_routed_descendant_hierarchy(
+            tree, pending, planned_frontier_points_cm, domain;
+            gamma=gamma,
+            proximal_gamma=proximal_gamma,
+            transition_diameter_cm=murray_transition_diameter_cm,
+            minimum_branch_length_cm=DEGENERATE_SEGMENT_LENGTH_CM,
+            minimum_branch_length_to_diameter_ratio=0.5,
+            clearance_grid_cell_size_cm=max(
+                max_segment_length_cm, maximum(domain.spacing_cm)),
+            external_collision_obstacles=external_collision_obstacles,
+            reserved_outlet_points_cm=reserved_outlet_points_cm,
+            reserved_outlet_radii_cm=reserved_outlet_radii_cm,
+            use_gpu=true,
+            gpu_device_count=gpu_device_count,
+            maximum_reroute_waves=global_reroute_wave_limit)
+        preparation_nanoseconds += time_ns() - global_started_at
+        global_descendant_audit = global_epoch.audit
+        if !global_epoch.audit.ready_for_materialization
+            conflicts = global_epoch.mixed_geometry.
+                conflicting_hierarchy_edges
+            preview = first(conflicts, min(length(conflicts), 16))
+            error("global GPU descendant epoch exhausted " *
+                "$(global_reroute_wave_limit) exact conflict reroute waves; " *
+                "the final mixed geometry certificate still rejects " *
+                "$(length(conflicts)) hierarchy " *
+                "edges (first ids $(preview)); serial per-edge fallback " *
+                "remains disabled")
+        end
+        commit_started_at = time_ns()
+        materialized = _bulk_append_certified_mixed_hierarchy!(
+            tree, global_epoch.screened, global_epoch.routed,
+            global_epoch.mixed_geometry,
+            global_epoch.portal_tree_vertices;
+            gamma=gamma,
+            proximal_gamma=proximal_gamma,
+            transition_diameter_cm=murray_transition_diameter_cm,
+            max_segment_length_cm=max_segment_length_cm,
+            require_obstacle_certificate=true)
+        commit_nanoseconds += time_ns() - commit_started_at
+        for (local_terminal, original_site) in
+                enumerate(global_epoch.local_to_original_site)
+            1 <= original_site <= length(completed_sites) || error(
+                "global descendant terminal map references an invalid site")
+            completed_sites[original_site] && error(
+                "global descendant terminal map re-completed a site")
+            materialized.terminal_tree_vertices[local_terminal] > 0 || error(
+                "global descendant materializer omitted a terminal vertex")
+            completed_sites[original_site] = true
+        end
+        branch_paths += materialized.audit.hierarchy_edges
+        task_head += materialized.audit.hierarchy_edges
+        empty!(pending)
+        conflict_gpu_batches = 1
+        conflict_gpu_positive_pairs =
+            global_epoch.mixed_geometry.audit.nonincident_capsules.
+                device_positive_pairs +
+            global_epoch.mixed_geometry.audit.domain_and_immutable_obstacles.
+                device_positive_pairs
+        conflict_cpu_exact_pairs = conflict_gpu_positive_pairs
+        conflict_exact_pairs =
+            global_epoch.mixed_geometry.audit.nonincident_conflict_pairs +
+            global_epoch.mixed_geometry.audit.
+                independent_rejected_primitives
+        println("[planned-hierarchy-global] terminals=" *
+            "$(length(global_epoch.local_to_original_site)) edges=" *
+            "$(materialized.audit.hierarchy_edges) straight=" *
+            "$(materialized.audit.straight_edges) routed=" *
+            "$(materialized.audit.routed_edges) route_fields=" *
+            "$(materialized.audit.route_fields) appended_segments=" *
+            "$(materialized.audit.appended_segments) exact_valid=true")
+        flush(stdout)
+    elseif descendant_construction_backend === :gpu_global_routed
+        global_descendant_audit = (
+            valid=true,
+            ready_for_materialization=true,
+            empty_descendant_epoch=true,
+        )
+    else
     while !isempty(pending)
         batch_serial += 1
         batch_count = min(speculative_batch_size, length(pending))
@@ -3865,12 +8335,14 @@ function grow_planned_hierarchy!(
         @sync for worker_index in 1:active_workers
             let worker = worker_index,
                     workspace = route_workspaces[worker_index],
-                    local_collision_state = screening_clones[worker_index]
+                    local_collision_state = screening_clones[worker_index],
+                    local_routing_totals =
+                        routing_worker_totals[worker_index]
                 Threads.@spawn begin
                     for proposal_index in worker:active_workers:batch_count
                         proposals[proposal_index] = prepare_cluster_root(
                             tasks[proposal_index], workspace,
-                            local_collision_state)
+                            local_collision_state, local_routing_totals)
                     end
                 end
             end
@@ -3882,11 +8354,23 @@ function grow_planned_hierarchy!(
         end
 
         conflict_started_at = time_ns()
-        conflicts = _planned_proposal_conflict_matrix(
-            proposals, tree.terminal_diameter_cm)
-        selected = BitSet(_select_nonconflicting_growth_proposals(conflicts))
+        conflict_graph = _planned_proposal_conflict_graph(
+            proposals, tree.terminal_diameter_cm;
+            use_gpu=use_gpu,
+            gpu_device_count=gpu_device_count,
+            gpu_minimum_pairs=gpu_collision_min_pairs)
+        conflict_broad_phase_pairs += conflict_graph.broad_phase_pairs
+        conflict_gpu_screened_pairs += conflict_graph.gpu_screened_pairs
+        conflict_gpu_positive_pairs += conflict_graph.gpu_positive_pairs
+        conflict_cpu_exact_pairs += conflict_graph.cpu_exact_pairs
+        conflict_exact_pairs += conflict_graph.exact_conflict_pairs
+        conflict_gpu_batches += conflict_graph.gpu_screened_pairs > 0
+        selected = BitSet(_select_nonconflicting_growth_proposals(
+            conflict_graph.adjacency))
         conflict_nanoseconds += time_ns() - conflict_started_at
         committed_in_batch = 0
+        batch_gpu_changed_segments = BitSet()
+        batch_gpu_full_refresh = false
         commit_started_at = time_ns()
         for proposal_index in eachindex(proposals)
             task = tasks[proposal_index]
@@ -3904,6 +8388,9 @@ function grow_planned_hierarchy!(
                 continue
             end
             committed_in_batch += 1
+            union!(batch_gpu_changed_segments,
+                result.gpu_changed_segments)
+            batch_gpu_full_refresh |= result.gpu_full_refresh
             task_head += 1
             for child in result.children
                 _planned_task_heap_push!(pending, _PlannedPerfusionTask(
@@ -3915,6 +8402,18 @@ function grow_planned_hierarchy!(
         commit_nanoseconds += time_ns() - commit_started_at
         committed_in_batch > 0 || error(
             "speculative hierarchy batch made no exact progress")
+        gpu_was_enabled = collision_state.gpu_enabled &&
+            collision_state.gpu_state !== nothing
+        if gpu_was_enabled
+            sync_started_at = time_ns()
+            _synchronize_growth_collision_gpu!(
+                collision_state, tree, segment_index,
+                batch_gpu_changed_segments;
+                full_refresh=batch_gpu_full_refresh)
+            gpu_epoch_sync_nanoseconds += time_ns() - sync_started_at
+            gpu_epoch_sync_calls += 1
+            gpu_epoch_sync_segments += length(batch_gpu_changed_segments)
+        end
         completed = count(completed_sites)
         if batch_serial == 1 || batch_serial % 32 == 0 || isempty(pending)
             println("[planned-hierarchy] batch=$(batch_serial) " *
@@ -3945,6 +8444,9 @@ function grow_planned_hierarchy!(
                 branch_paths=branch_paths,
                 root_subtrees=root_subtrees,
                 source_territory_count=source_territory_count,
+                root_assignment_refinement_count=
+                    root_assignment_refinement_count,
+                root_assignment_audit=root_assignment_audit_ref[],
                 fixed_reference=fixed_reference,
                 planned_frontier_points_cm=planned_frontier_points_cm,
                 domain=domain,
@@ -3956,6 +8458,7 @@ function grow_planned_hierarchy!(
             flush(stdout)
             last_checkpoint_at = time()
         end
+    end
     end
 
     all(completed_sites) || error(
@@ -3971,6 +8474,9 @@ function grow_planned_hierarchy!(
             branch_paths=branch_paths,
             root_subtrees=root_subtrees,
             source_territory_count=source_territory_count,
+            root_assignment_refinement_count=
+                root_assignment_refinement_count,
+            root_assignment_audit=root_assignment_audit_ref[],
             fixed_reference=fixed_reference,
             planned_frontier_points_cm=planned_frontier_points_cm,
             domain=domain,
@@ -3990,11 +8496,17 @@ function grow_planned_hierarchy!(
         "the prescribed site count $(size(planned_frontier_points_cm, 1))")
     assert_tree_topology!(tree)
     assert_fixed_segment_geometry_preserved!(tree, fixed_reference)
-    assert_fixed_segment_capacity!(
+    fixed_capacity_audit = fixed_segment_capacity_audit(
         tree;
         gamma=gamma,
         proximal_gamma=proximal_gamma,
         transition_diameter_cm=murray_transition_diameter_cm)
+    enforce_fixed_segment_capacity && !fixed_capacity_audit.valid &&
+        assert_fixed_segment_capacity!(
+            tree;
+            gamma=gamma,
+            proximal_gamma=proximal_gamma,
+            transition_diameter_cm=murray_transition_diameter_cm)
     assert_growth_domain!(
         tree, domain;
         max_xcat_entry_gap_cm=max_anchor_gap_cm)
@@ -4045,6 +8557,33 @@ function grow_planned_hierarchy!(
         pairs=collision_state.gpu_pair_count,
         seconds=collision_state.gpu_nanoseconds / 1.0e9,
     )
+    routing_totals_cache = GrowthRoutingCache()
+    for worker_totals in routing_worker_totals
+        _merge_growth_routing_counters!(
+            routing_totals_cache, worker_totals)
+    end
+    println("[planned-hierarchy] timing graph_setup_s=" *
+            "$(round(graph_setup_nanoseconds / 1.0e9; digits=3)) " *
+            "root_wall_s=$(round(root_planning_nanoseconds / 1.0e9; digits=3)) " *
+            "prepare_wall_s=$(round(preparation_nanoseconds / 1.0e9; digits=3)) " *
+            "conflict_wall_s=$(round(conflict_nanoseconds / 1.0e9; digits=3)) " *
+            "commit_wall_s=$(round(commit_nanoseconds / 1.0e9; digits=3)) " *
+            "astar_worker_s=$(round(routing_totals_cache.astar_nanoseconds / 1.0e9; digits=3)) " *
+            "astar_calls=$(routing_totals_cache.astar_calls) " *
+            "gpu_route_field_s=$(round(routing_totals_cache.gpu_route_field_nanoseconds / 1.0e9; digits=3)) " *
+            "gpu_route_field_calls=$(routing_totals_cache.gpu_route_field_calls) " *
+            "gpu_route_field_certified=$(routing_totals_cache.gpu_route_field_certified_calls) " *
+            "self_clear_searches=$(routing_totals_cache.self_clearance_searches) " *
+            "self_clear_states=$(routing_totals_cache.self_clearance_expanded_states) " *
+            "self_clear_conflicts=$(routing_totals_cache.self_clearance_conflicts) " *
+            "route_gpu_pairs=$(routing_totals_cache.gpu_screen_pairs) " *
+            "conflict_broad_pairs=$(conflict_broad_phase_pairs) " *
+            "conflict_gpu_pairs=$(conflict_gpu_screened_pairs) " *
+            "conflict_cpu_exact_pairs=$(conflict_cpu_exact_pairs) " *
+            "gpu_epoch_sync_calls=$(gpu_epoch_sync_calls) " *
+            "gpu_epoch_sync_s=" *
+            "$(round(gpu_epoch_sync_nanoseconds / 1.0e9; digits=3))")
+    flush(stdout)
     total_sites = size(planned_frontier_points_cm, 1)
     global_stats = (
         added=total_sites,
@@ -4091,16 +8630,114 @@ function grow_planned_hierarchy!(
         nearest_terminal_load_minimum=0,
         nearest_terminal_load_maximum=0,
         speculative_growth_batch_size=speculative_batch_size,
-        gpu_growth_conflict_screening=false,
+        gpu_growth_conflict_screening=
+            conflict_gpu_batches > 0,
         planned_construction_batches=batch_serial,
         planned_preparation_workers=preparation_worker_count,
         planned_gpu_device_count=gpu_device_count,
+        hierarchy_partition_method=hierarchy_partition_method,
+        descendant_construction_backend=descendant_construction_backend,
+        root_exit_certificate_mode=root_exit_certificate_mode,
+        root_assignment_policy=
+            :continuous_fixed_xcat_ingress_portals_certified_binary_csp_v5,
+        root_connector_scope=:short_xcat_to_myocardium_ingress,
+        root_ingress_portals_per_anchor=root_ingress_portals_per_anchor,
+        root_assignment_maximum_relative_gap_ppm=
+            root_assignment_maximum_relative_gap_ppm,
+        root_assignment_neighborhood_passes=
+            root_assignment_neighborhood_passes,
+        root_assignment_neighborhood_node_limit=
+            root_assignment_neighborhood_node_limit,
+        root_assignment_global_node_limit=
+            root_assignment_global_node_limit,
+        global_descendant_handoff=:whole_selected_root_cluster,
+        global_reroute_wave_limit=global_reroute_wave_limit,
+        gpu_global_descendant_audit=global_descendant_audit,
         planned_conflict_deferrals=conflict_deferrals,
         planned_revalidation_deferrals=revalidation_deferrals,
-        planned_conflict_backend=:cpu_sweep_exact,
+        planned_joint_root_refinements=root_assignment_refinement_count,
+        planned_root_assignment_audit=root_assignment_audit_ref[],
+        planned_root_fixed_xcat_anchor_rebases=get(
+            root_assignment_audit_ref[], :fixed_xcat_anchor_rebases, 0),
+        planned_root_route_cache_contracts=root_route_cache_contract_count,
+        planned_root_shared_blocked_edge_contracts=
+            root_shared_blocked_edge_contract_count,
+        planned_root_shared_blocked_edges=root_shared_blocked_edge_count,
+        fixed_segment_flow_policy=fixed_segment_flow_policy,
+        fixed_segment_murray_capacity_valid=fixed_capacity_audit.valid,
+        fixed_segment_murray_overloaded_count=
+            fixed_capacity_audit.overloaded_count,
+        fixed_segment_murray_maximum_utilization=
+            fixed_capacity_audit.max_utilization,
+        planned_conflict_backend=
+            conflict_gpu_batches > 0 ?
+            :multigpu_sparse_pair_screen_cpu_exact_positive :
+            :cpu_sweep_exact,
+        planned_conflict_broad_phase_pairs=conflict_broad_phase_pairs,
+        planned_conflict_gpu_screened_pairs=
+            conflict_gpu_screened_pairs,
+        planned_conflict_gpu_positive_pairs=
+            conflict_gpu_positive_pairs,
+        planned_conflict_cpu_exact_pairs=conflict_cpu_exact_pairs,
+        planned_conflict_exact_pairs=conflict_exact_pairs,
+        planned_conflict_gpu_batches=conflict_gpu_batches,
         gpu_collision_queries=collision_totals.queries,
         gpu_collision_pairs=collision_totals.pairs,
         gpu_collision_seconds=collision_totals.seconds,
+        route_astar_calls=routing_totals_cache.astar_calls,
+        route_astar_seconds=
+            routing_totals_cache.astar_nanoseconds / 1.0e9,
+        route_gpu_field_calls=
+            routing_totals_cache.gpu_route_field_calls,
+        route_gpu_field_seconds=
+            routing_totals_cache.gpu_route_field_nanoseconds / 1.0e9,
+        route_gpu_field_certified_calls=
+            routing_totals_cache.gpu_route_field_certified_calls,
+        route_astar_budget_exhaustions=
+            routing_totals_cache.astar_budget_exhaustions,
+        route_bidirectional_fallbacks=
+            routing_totals_cache.bidirectional_fallbacks,
+        route_path_edges_checked=
+            routing_totals_cache.path_edges_checked,
+        route_newly_blocked_edges=
+            routing_totals_cache.newly_blocked_edges,
+        route_reroutes=routing_totals_cache.reroutes,
+        route_gpu_screen_calls=
+            routing_totals_cache.gpu_screen_calls,
+        route_gpu_screen_pairs=
+            routing_totals_cache.gpu_screen_pairs,
+        route_gpu_screen_seconds=
+            routing_totals_cache.gpu_screen_nanoseconds / 1.0e9,
+        route_gpu_candidate_seconds=
+            routing_totals_cache.gpu_candidate_nanoseconds / 1.0e9,
+        route_gpu_confirmed_edges=
+            routing_totals_cache.gpu_confirmed_edges,
+        route_gpu_certified_edges=
+            routing_totals_cache.gpu_certified_edges,
+        route_cpu_clearance_checks=
+            routing_totals_cache.cpu_clearance_checks,
+        route_cpu_clearance_seconds=
+            routing_totals_cache.cpu_clearance_nanoseconds / 1.0e9,
+        route_self_clearance_searches=
+            routing_totals_cache.self_clearance_searches,
+        route_self_clearance_expanded_states=
+            routing_totals_cache.self_clearance_expanded_states,
+        route_self_clearance_generated_states=
+            routing_totals_cache.self_clearance_generated_states,
+        route_self_clearance_conflicts=
+            routing_totals_cache.self_clearance_conflicts,
+        route_self_clearance_state_limit_exhaustions=
+            routing_totals_cache.self_clearance_state_limit_exhaustions,
+        route_success_cache_hits=
+            routing_totals_cache.successful_route_hits,
+        route_failure_cache_hits=
+            routing_totals_cache.failed_route_hits,
+        route_graph_setup_seconds=graph_setup_nanoseconds / 1.0e9,
+        growth_root_planning_seconds=
+            root_planning_nanoseconds / 1.0e9,
+        gpu_epoch_sync_calls=gpu_epoch_sync_calls,
+        gpu_epoch_sync_segments=gpu_epoch_sync_segments,
+        gpu_epoch_sync_seconds=gpu_epoch_sync_nanoseconds / 1.0e9,
         growth_prepare_seconds=preparation_nanoseconds / 1.0e9,
         growth_conflict_seconds=conflict_nanoseconds / 1.0e9,
         growth_commit_seconds=commit_nanoseconds / 1.0e9,
@@ -4109,12 +8746,16 @@ function grow_planned_hierarchy!(
         graph_largest_component_fraction=graph_diag.largest_component_fraction,
         graph_isolated_nodes=graph_diag.isolated_nodes,
         graph_edges=graph_diag.edges,
+        graph_maximum_edge_length_cm=sgrid.maximum_edge_length_cm,
+        route_graph_base_policy=
+            :adjacent_occupied_blocks_exact_domain_v1,
         hierarchical_root_subtrees=root_subtrees,
         hierarchical_branch_paths=branch_paths,
         hierarchical_source_territories=source_territory_count,
     )
     tree_stats = (
-        terminals=length(_branch_terminals(tree)),
+        terminals=length(_eligible_terminal_vertices(
+            tree; skip_xcat=true)),
         p50=p50,
         p95=p95,
         max=maximum_distance,

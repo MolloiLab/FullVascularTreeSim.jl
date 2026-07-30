@@ -42,11 +42,24 @@ include("segment_index.jl")
 include("demand_partition.jl")
 include("construction_policy.jl")
 include("gpu_interface.jl")
+include("gpu_domain_screen.jl")
+include("gpu_capsule_batch.jl")
+include("gpu_murray_hierarchy.jl")
 include("growth_batch.jl")
 include("graph_routing.jl")
+include("gpu_route_field.jl")
+include("gpu_voxel_route_forest.jl")
 include("growth_engine.jl")
 include("planned_hierarchical_growth.jl")
+include("gpu_bulk_materialization.jl")
+include("gpu_routed_hierarchy.jl")
+include("gpu_route_forest.jl")
 include("vascular_network.jl")
+include("gpu_perfusion_bed_planner.jl")
+include("microvascular_exchange.jl")
+include("microvascular_perfusion_graph.jl")
+include("coupled_perfusion_solver.jl")
+include("microvascular_graph_export.jl")
 include("phantom_extraction.jl")
 include("csv_io.jl")
 include("flow_export.jl")
@@ -66,6 +79,14 @@ export OrganConfig,
        GrowthTree,
        VascularNetwork,
        PerfusionBed,
+       MicrovascularExchangeParameters,
+       ResolvedMicrovascularInterface,
+       MicrovascularExchange,
+       MicrovascularPerfusionParameters,
+       MicrovascularPerfusionGraph,
+       MicrovascularTerminalCouplings,
+       CoupledPerfusionSystem,
+       CoupledPerfusionSolution,
        DomainGraph,
        GraphSpatialGrid
 
@@ -126,12 +147,36 @@ export build_domain_graph,
        assert_growth_domain!,
        constrain_planned_outlets_to_fixed_clearance,
        grow_planned_hierarchy!,
+       load_completed_planned_hierarchy_tree,
        partition_demand_points_by_tree,
        plan_perfusion_beds,
        assign_perfusion_bed_networks,
        growth_collision_obstacle,
        cross_network_clearance_audit,
        grow_coupled_vascular_networks!,
+       calibrate_resolved_microvascular_interface,
+       assert_resolved_microvascular_interface!,
+       set_fixed_tree_terminal_diameter!,
+       build_microvascular_exchanges,
+       isotropic_microvascular_permeability_m2,
+       microvascular_redistribution_length_cm,
+       build_microvascular_perfusion_graph,
+       microvascular_cell_center_cm,
+       audit_microvascular_perfusion_graph,
+       microvascular_support_coverage,
+       microvascular_source_coverage,
+       build_microvascular_terminal_couplings,
+       audit_microvascular_terminal_couplings,
+       build_coupled_perfusion_system,
+       audit_coupled_perfusion_system,
+       solve_coupled_perfusion,
+       audit_coupled_perfusion_solution,
+       audit_coupled_perfusion_field,
+       write_coupled_perfusion_graph_shards,
+       calibrate_closed_loop_reference_hemodynamics,
+       audit_vascular_morphometry,
+       assert_vascular_morphometry!,
+       audit_closed_coronary_circulation,
        grow_trees_mcp!
 
 # ── Phantom extraction ──
@@ -162,6 +207,9 @@ export write_growth_csv,
        write_terminal_bed_audit_csv,
        write_full_vascular_csv,
        write_perfusion_bed_csv,
+       read_perfusion_bed_csv,
+       write_microvascular_exchange_csv,
+       write_closed_circulation_graph,
        growth_viewer_html,
        domain_check_html
 

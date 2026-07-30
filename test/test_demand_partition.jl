@@ -32,10 +32,47 @@
     @test weighted.owners == Int32[1, 2]
     @test weighted.normalized_weights == [1.0, 0.5]
 
+    capacitated = partition_demand_points_by_tree(
+        [left, right], points;
+        names=["L", "R"], target_counts=[1, 3])
+    @test capacitated.counts == [1, 3]
+    @test capacitated.target_counts == [1, 3]
+    @test capacitated.assignment_policy ===
+        :capacity_constrained_deferred_acceptance
+    @test capacitated.owners == Int32[1, 2, 2, 2]
+    @test capacitated.unconstrained_reassignment_count == 1
+    @test capacitated.mean_effective_distance_penalty_cm > 0.0
+    repeated = partition_demand_points_by_tree(
+        [left, right], points;
+        names=["L", "R"], target_counts=[1, 3])
+    @test repeated.owners == capacitated.owners
+    @test repeated.capacity_proposal_count ==
+        capacitated.capacity_proposal_count
+
     @test_throws ErrorException partition_demand_points_by_tree(
         [left, right], points; weights=[1.0, 0.0])
     @test_throws ErrorException partition_demand_points_by_tree(
+        [left, right], points; target_counts=[2, 1])
+    @test_throws ErrorException partition_demand_points_by_tree(
         GrowthTree[], points)
+
+    audit_points = [
+        -0.9 0.0 0.0
+        -0.1 0.0 0.0
+         0.1 0.0 0.0
+         0.9 0.0 0.0
+    ]
+    bed_centers = [
+        -1.0 0.0 0.0
+         0.0 0.0 0.0
+         1.0 0.0 0.0
+    ]
+    inherited = VascularTreeSim._inherit_coverage_ownership_from_beds(
+        audit_points, bed_centers, Int32[1, 2, 1], ["L", "R"])
+    @test inherited.owners == Int32[1, 2, 2, 1]
+    @test inherited.counts == [2, 2]
+    @test inherited.assignment_policy ===
+        :exact_nearest_bed_owner_inheritance
 end
 
 @testset "Terminal-tip compact coverage observable" begin

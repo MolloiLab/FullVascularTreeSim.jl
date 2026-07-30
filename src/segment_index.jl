@@ -567,3 +567,77 @@ function update_segment_index!(idx::SegmentSpatialIndex, tree::GrowthTree, seg_s
 
     return idx
 end
+
+"""
+    _rollback_segment_index_append!(idx, retained_segment_count)
+
+Remove an append-only speculative suffix from a segment index without scanning
+the full cell lattice. `update_segment_index!` inserts new segment identifiers
+in monotonically increasing order, so every speculative identifier is a suffix
+of each cell it touches. The touched cells are reconstructed exactly from the
+stored segment AABBs before the SoA arrays are shortened.
+
+This operation deliberately does not restore endpoint coordinates of retained
+segments. A caller that speculatively split an existing segment must first
+roll back the tree and then call `_refresh_segment_index_segment!` for that
+segment. Retained cell membership remains conservative because splitting only
+shortens the original segment; the original pre-split cells were never
+removed.
+"""
+function _rollback_segment_index_append!(
+        idx::SegmentSpatialIndex, retained_segment_count::Int)
+    indexed_segment_count = length(idx.ax)
+    0 <= retained_segment_count <= indexed_segment_count || error(
+        "segment-index rollback retained count is out of bounds")
+    lengths = (
+        length(idx.ay), length(idx.az),
+        length(idx.bx), length(idx.by), length(idx.bz),
+        length(idx.padding_cm))
+    all(==(indexed_segment_count), lengths) || error(
+        "segment-index rollback found inconsistent SoA lengths")
+    retained_segment_count == indexed_segment_count && return idx
+
+    touched_cells = BitSet()
+    for segment in (retained_segment_count + 1):indexed_segment_count
+        padding = idx.padding_cm[segment]
+        lo_x = min(idx.ax[segment], idx.bx[segment]) - padding
+        hi_x = max(idx.ax[segment], idx.bx[segment]) + padding
+        lo_y = min(idx.ay[segment], idx.by[segment]) - padding
+        hi_y = max(idx.ay[segment], idx.by[segment]) + padding
+        lo_z = min(idx.az[segment], idx.bz[segment]) - padding
+        hi_z = max(idx.az[segment], idx.bz[segment]) + padding
+        ix0, iy0, iz0 = _seg_cell_idx(idx, lo_x, lo_y, lo_z)
+        ix1, iy1, iz1 = _seg_cell_idx(idx, hi_x, hi_y, hi_z)
+        for iz in iz0:iz1, iy in iy0:iy1, ix in ix0:ix1
+            push!(touched_cells, _seg_linear_idx(idx, ix, iy, iz))
+        end
+    end
+
+    for cell_index in touched_cells
+        cell = idx.cells[cell_index]
+        while !isempty(cell) && last(cell) > retained_segment_count
+            pop!(cell)
+        end
+        any(>(retained_segment_count), cell) && error(
+            "segment-index append rollback found a non-suffix insertion")
+    end
+
+    resize!(idx.ax, retained_segment_count)
+    resize!(idx.ay, retained_segment_count)
+    resize!(idx.az, retained_segment_count)
+    resize!(idx.bx, retained_segment_count)
+    resize!(idx.by, retained_segment_count)
+    resize!(idx.bz, retained_segment_count)
+    resize!(idx.padding_cm, retained_segment_count)
+    for workspace in idx.query_workspaces
+        lock(workspace.lock)
+        try
+            length(workspace.marks) > retained_segment_count &&
+                resize!(workspace.marks, retained_segment_count)
+            empty!(workspace.candidates)
+        finally
+            unlock(workspace.lock)
+        end
+    end
+    return idx
+end

@@ -8,6 +8,25 @@
     @test config.construction.frontier_refinement_rounds == 4
     @test config.construction.minimum_frontier_batch == 2
     @test config.construction.use_astar_routing
+    @test config.construction.anchor_gap_discretization_margin ===
+        :voxel_half_diagonal
+    anchor_gap_contract =
+        VascularTreeSim._construction_anchor_gap_contract(config)
+    @test anchor_gap_contract.physical_limit_cm == 0.0
+    @test anchor_gap_contract.mode === :voxel_half_diagonal
+    @test anchor_gap_contract.discretization_margin_cm ≈
+        0.5 * sqrt(3.0) * config.voxel_spacing_cm
+    @test anchor_gap_contract.effective_limit_cm ≈
+        anchor_gap_contract.discretization_margin_cm
+
+    legacy_gap_config = load_organ_config(joinpath(
+        @__DIR__, "..", "configs", "coronary_8um_flow.toml"))
+    legacy_gap_contract =
+        VascularTreeSim._construction_anchor_gap_contract(legacy_gap_config)
+    @test legacy_gap_contract.mode === :none
+    @test legacy_gap_contract.physical_limit_cm == 0.0
+    @test legacy_gap_contract.discretization_margin_cm == 0.0
+    @test legacy_gap_contract.effective_limit_cm == 0.0
 
     @test VascularTreeSim._validate_construction_policy(
         ConstructionPolicy(anchor_candidate_count=4)) isa ConstructionPolicy
@@ -67,6 +86,19 @@
     @test fixed_leaf_anchor.segment == 0
     @test VascularTreeSim._growth_terminal_count_delta(
         fixed_seed_tree, fixed_leaf_anchor) == 1
+
+    # Murray's relation can be retained as a legacy hard bound for supplied
+    # transverse diameters, or treated as a diagnostic when fixed geometry is
+    # instead accepted subject to a separate resistance/pressure audit. The
+    # explicit root allocation remains a hard bound in both policies.
+    resistance_policy_tree = deepcopy(fixed_seed_tree)
+    resistance_policy_tree.segment_diameter_cm[1] = terminal_diameter_cm
+    @test !VascularTreeSim._can_add_terminal_at_anchor(
+        resistance_policy_tree, fixed_leaf_anchor;
+        added=2, enforce_fixed_segment_capacity=true)
+    @test VascularTreeSim._can_add_terminal_at_anchor(
+        resistance_policy_tree, fixed_leaf_anchor;
+        added=2, enforce_fixed_segment_capacity=false)
 
     reserved_tree = deepcopy(fixed_seed_tree)
     reserved_index = build_segment_index(
@@ -128,6 +160,31 @@
             candidate_radius_cm=0.09)
     @test isempty(default_radius_collisions)
     @test 3 in final_radius_collisions
+
+    # A named XCAT vessel may span hundreds of supplied centerline segments.
+    # Demand is sourced from the nearest fixed segment, not collapsed into one
+    # synthetic root for the entire label. This makes source caliber invariant
+    # to numerical bed resolution and preserves the supplied long trunk.
+    source_index = build_segment_index(
+        radius_collision_tree; cell_size=0.10,
+        spatial_bounds_cm=(
+            lo=SVector(-0.1, -0.1, -0.1),
+            hi=SVector(0.3, 1.1, 0.1)))
+    source_sites = [
+        -0.02 0.75 0.0
+         0.22 0.75 0.0
+         0.19 0.20 0.0
+    ]
+    source_territories = VascularTreeSim._assign_sites_to_fixed_sources(
+        radius_collision_tree, source_index, source_sites)
+    @test [territory.home_segment for territory in source_territories] == [1, 3]
+    @test [territory.source_id for territory in source_territories] ==
+        ["fixed/fixed-segment-1", "fixed/fixed-segment-3"]
+    @test source_territories[1].site_indices == [1]
+    @test source_territories[2].site_indices == [2, 3]
+    @test sort!(vcat(
+        [territory.site_indices for territory in source_territories]...)) ==
+        collect(axes(source_sites, 1))
 
     predicted_leaf_anchor = VascularTreeSim._growth_anchor_from_vertex(tree, 3)
     @test predicted_leaf_anchor.vertex == 0
@@ -346,6 +403,98 @@ end
         1,
         0.20)
     fixed_reference = fixed_segment_geometry_snapshot(tree)
+
+    # Prospective branchpoint certification reuses one worker-private tree and
+    # index. Prove that both a fixed-segment split and a vertex attachment are
+    # exact reversible transactions, including cell membership and collision
+    # radii, over repeated use.
+    rollback_tree = deepcopy(tree)
+    rollback_reference = deepcopy(rollback_tree)
+    rollback_bounds = (
+        lo=domain.origin_cm,
+        hi=domain.origin_cm + domain.spacing_cm .*
+            SVector{3, Float64}(size(domain.mask)))
+    rollback_index = build_segment_index(
+        rollback_tree; cell_size=0.1,
+        spatial_bounds_cm=rollback_bounds)
+    rollback_state = VascularTreeSim.GrowthCollisionState(
+        rollback_tree; use_gpu=false,
+        segment_index=rollback_index, gpu_source_mode=:never)
+    reference_index = build_segment_index(
+        rollback_reference; cell_size=0.1,
+        spatial_bounds_cm=rollback_bounds)
+    reference_radii = copy(rollback_state.obstacle_radii_cm)
+    reference_maximum_radius = rollback_state.maximum_obstacle_radius_cm
+    reference_maximum_xcat_radius = rollback_state.maximum_xcat_radius_cm
+    for iteration in 1:12
+        split_attachment = isodd(iteration)
+        rollback_anchor = split_attachment ?
+            VascularTreeSim.GrowthAnchor(
+                0, 1, SVector(0.15, 0.30, 0.15)) :
+            VascularTreeSim.GrowthAnchor(
+                2, 0, rollback_tree.vertices[2])
+        rollback_path = split_attachment ?
+            SVector{3, Float64}[SVector(0.25, 0.30, 0.15)] :
+            SVector{3, Float64}[SVector(0.25, 0.45, 0.15)]
+        tree_transaction =
+            VascularTreeSim._growth_anchor_transaction_snapshot(
+                rollback_tree, rollback_anchor)
+        collision_transaction =
+            VascularTreeSim._growth_collision_append_snapshot(
+                rollback_state)
+        appended = VascularTreeSim._append_hierarchical_branch!(
+            rollback_tree, rollback_index, rollback_state,
+            rollback_anchor, rollback_path, 2, 0.08;
+            max_segment_length_cm=0.1,
+            domain=domain,
+            synchronize_gpu=false)
+        @test appended.segment_index === rollback_index
+        @test length(rollback_tree.segment_start) >
+            length(rollback_reference.segment_start)
+        VascularTreeSim._rollback_segment_index_append!(
+            rollback_index, tree_transaction.segment_count)
+        VascularTreeSim._rollback_growth_anchor_transaction!(
+            rollback_tree, tree_transaction)
+        VascularTreeSim._rollback_growth_collision_append!(
+            rollback_state, collision_transaction)
+        tree_transaction.split_segment == 0 ||
+            VascularTreeSim._refresh_segment_index_segment!(
+                rollback_index, rollback_tree,
+                tree_transaction.split_segment)
+        for field in fieldnames(VascularTreeSim.GrowthTree)
+            @test getfield(rollback_tree, field) ==
+                getfield(rollback_reference, field)
+        end
+        for field in (:cell_size, :origin, :dims, :cells,
+                      :ax, :ay, :az, :bx, :by, :bz, :padding_cm)
+            @test getfield(rollback_index, field) ==
+                getfield(reference_index, field)
+        end
+        @test rollback_state.obstacle_radii_cm == reference_radii
+        @test rollback_state.maximum_obstacle_radius_cm ==
+            reference_maximum_radius
+        @test rollback_state.maximum_xcat_radius_cm ==
+            reference_maximum_xcat_radius
+    end
+    source_points = SVector{3, Float64}[
+        SVector(0.45 + 0.04 * index, 1.05, 0.15)
+        for index in 1:32]
+    source_graph = VascularTreeSim.DomainGraph(
+        source_points, [Int[] for _ in source_points],
+        [Float64[] for _ in source_points])
+    source_grid = VascularTreeSim._build_graph_spatial_grid(source_graph)
+    source_index = build_segment_index(tree; cell_size=0.1)
+    source_anchor = VascularTreeSim.GrowthAnchor(
+        2, 0, tree.vertices[2])
+    paged_sources = VascularTreeSim._growth_free_graph_sources(
+        source_graph, domain, tree, source_index, source_anchor, 0.01,
+        0.5 .* tree.segment_diameter_cm,
+        0.5 * maximum(tree.segment_diameter_cm),
+        0.5 * maximum(tree.segment_diameter_cm);
+        source_limit=1, sgrid=source_grid,
+        additional_edge_clearance=(_, stop) -> stop[1] > 1.6)
+    @test length(paged_sources) == 1
+    @test source_points[only(paged_sources)][1] > 1.6
     clearance_input = [
         0.15 0.30 0.15
         1.45 1.65 0.15
@@ -391,8 +540,97 @@ end
     selected_roots = VascularTreeSim._select_compatible_planned_roots([
         [crossing, clear_alternative], [vertical]])
     @test selected_roots == [clear_alternative, vertical]
+    far_anchor = VascularTreeSim.GrowthAnchor(
+        3, 0, SVector(5.0, 5.0, 0.0))
+    far_minimum = VascularTreeSim._PlannedRootCandidate(
+        100, far_anchor,
+        SVector{3, Float64}[SVector(6.0, 5.0, 0.0)], 0.04, 0.5,
+        1, Int[])
+    far_alternative = VascularTreeSim._PlannedRootCandidate(
+        101, far_anchor,
+        SVector{3, Float64}[SVector(6.0, 5.2, 0.0)], 0.04, 1.5,
+        1, Int[])
+    root_assignment_diagnostic = Ref{Any}(nothing)
+    factorized_roots = VascularTreeSim._select_compatible_planned_roots([
+        [crossing, clear_alternative], [vertical],
+        [far_minimum, far_alternative]];
+        diagnostic_ref=root_assignment_diagnostic)
+    @test factorized_roots == [clear_alternative, vertical, far_minimum]
+    @test root_assignment_diagnostic[].valid
+    @test root_assignment_diagnostic[].component_count == 3
+    @test root_assignment_diagnostic[].largest_component_groups == 1
+    @test root_assignment_diagnostic[].candidate_count_after_reduction == 3
+    @test root_assignment_diagnostic[].dominated_candidates == 1
+    @test root_assignment_diagnostic[].arc_inconsistent_candidates == 1
+    @test root_assignment_diagnostic[].exact_float64_minimum
+    @test root_assignment_diagnostic[].objective_semantics ==
+        :exact_binary_sum_of_float64_candidate_objectives
+    @test root_assignment_diagnostic[].exact_objective_backend ==
+        :exact_binary_uint128
+    @test root_assignment_diagnostic[].backend == :cpu_sweep_exact
+    bounded_root_audit = Ref{Any}(nothing)
+    bounded_roots = VascularTreeSim._select_compatible_planned_roots([
+        [crossing, clear_alternative], [vertical],
+        [far_minimum, far_alternative]];
+        maximum_relative_objective_gap_ppm=30_000,
+        neighborhood_passes=2,
+        neighborhood_node_limit=256,
+        global_conflict_branch_node_limit=1_024,
+        diagnostic_ref=bounded_root_audit)
+    @test bounded_roots == factorized_roots
+    @test bounded_root_audit[].valid
+    @test bounded_root_audit[].optimality_policy ==
+        :certified_relative_gap
+    @test bounded_root_audit[].objective_certificate_valid
+    @test bounded_root_audit[].certified_relative_gap_ppm <= 30_000
+    @test bounded_root_audit[].physical_constraints_exact
+    @test parse(BigInt,
+        bounded_root_audit[].objective_lower_bound_units) <=
+        parse(BigInt, bounded_root_audit[].objective_upper_bound_units)
+
+    # Exact binary-integer accumulation must distinguish two assignments that
+    # round to the same ordinary Float64 sum in left-to-right arithmetic.
+    exact_a1 = VascularTreeSim._PlannedRootCandidate(
+        300, VascularTreeSim.GrowthAnchor(
+            10, 0, SVector(0.0, 0.0, 0.0)),
+        SVector{3, Float64}[SVector(1.0, 0.0, 0.0)],
+        0.04, 1.0, 1, Int[])
+    exact_b1 = VascularTreeSim._PlannedRootCandidate(
+        301, VascularTreeSim.GrowthAnchor(
+            11, 0, SVector(0.0, 1.0, 0.0)),
+        SVector{3, Float64}[SVector(1.0, 1.0, 0.0)],
+        0.04, 1.0, 1, Int[])
+    exact_a2 = VascularTreeSim._PlannedRootCandidate(
+        302, VascularTreeSim.GrowthAnchor(
+            12, 0, SVector(0.5, 0.5, 0.0)),
+        SVector{3, Float64}[SVector(0.5, 1.5, 0.0)],
+        0.04, 2.0^-54, 1, Int[])
+    exact_b2 = VascularTreeSim._PlannedRootCandidate(
+        303, VascularTreeSim.GrowthAnchor(
+            13, 0, SVector(0.5, -0.5, 0.0)),
+        SVector{3, Float64}[SVector(0.5, 0.5, 0.0)],
+        0.04, 0.0, 1, Int[])
+    @test 1.0 + exact_a2.objective == 1.0
+    exact_sum_audit = Ref{Any}(nothing)
+    @test VascularTreeSim._select_compatible_planned_roots(
+        [[exact_a1, exact_b1], [exact_a2, exact_b2]];
+        diagnostic_ref=exact_sum_audit) == [exact_b1, exact_b2]
+    @test exact_sum_audit[].exact_float64_minimum
+    @test exact_sum_audit[].objective_common_binary_exponent == -106
+
+    negative_objective = VascularTreeSim._PlannedRootCandidate(
+        102, far_anchor,
+        SVector{3, Float64}[SVector(6.0, 5.3, 0.0)], 0.04, -1.0,
+        1, Int[])
+    @test_throws ErrorException VascularTreeSim._select_compatible_planned_roots(
+        [[negative_objective]])
     @test_throws ErrorException VascularTreeSim._select_compatible_planned_roots(
         [[crossing], [vertical]])
+    @test VascularTreeSim._select_compatible_planned_roots(
+        [[crossing], [vertical]];
+        return_nothing_on_infeasible=true) === nothing
+    @test VascularTreeSim._planned_root_group_incompatibility_pressure(
+        [[crossing], [vertical]], nothing) == [1, 1]
     shared_capacity_first = VascularTreeSim._PlannedRootCandidate(
         4, upper_anchor,
         SVector{3, Float64}[SVector(1.0, 1.0, 0.0)], 0.04, 1.0,
@@ -404,6 +642,230 @@ end
     @test_throws ErrorException VascularTreeSim._select_compatible_planned_roots(
         [[shared_capacity_first], [shared_capacity_second]];
         fixed_capacity_remaining=[3])
+    @test_throws ErrorException VascularTreeSim._select_compatible_planned_roots(
+        [[shared_capacity_first], [shared_capacity_second]];
+        fixed_capacity_remaining=[4],
+        maximum_relative_objective_gap_ppm=30_000)
+    @test VascularTreeSim._planned_root_group_incompatibility_pressure(
+        [[shared_capacity_first], [shared_capacity_second]], [3]) == [1, 1]
+
+    # Supplied-centerline vertices are XCAT sampling artifacts rather than a
+    # finite set of biological branch ports. Endpoint projections are moved a
+    # daughter radius along that same fixed centerline before any route is
+    # planned, yielding strictly interior, binary finite-lumen attachments.
+    port_tree = VascularTreeSim.GrowthTree(
+        "FixedXCATInteriorPorts",
+        SVector{3, Float64}[
+            SVector(0.0, 0.0, 0.0),
+            SVector(1.0, 0.0, 0.0),
+            SVector(2.0, 0.0, 0.0),
+        ],
+        [0, 1, 2],
+        [0, 1, 2],
+        Vector{Int}[Int[2], Int[3], Int[]],
+        [1, 2],
+        [2, 3],
+        [0.20, 0.20],
+        ["supplied_artery", "supplied_artery"],
+        trues(2),
+        zeros(Int, 3),
+        terminal_diameter_cm,
+        1,
+        0.20)
+    port_fixed_reference = fixed_segment_geometry_snapshot(port_tree)
+    port_index = build_segment_index(port_tree; cell_size=0.1)
+    port_diameter_cm = 0.05
+    port_anchors = VascularTreeSim._root_anchor_candidates(
+        port_tree, port_index, SVector(1.0, 1.0, 0.0),
+        "supplied_artery", 1, port_diameter_cm;
+        gamma=3.0,
+        proximal_gamma=3.0,
+        transition_diameter_cm=Inf,
+        enforce_fixed_segment_capacity=true,
+        maximum_candidates=2)
+    @test length(port_anchors) == 2
+    @test all(anchor -> anchor.vertex == 0 && anchor.segment != 0,
+        port_anchors)
+    @test port_anchors[1].segment == 1
+    @test port_anchors[1].point ≈ SVector(0.975, 0.0, 0.0)
+    @test port_anchors[2].segment == 2
+    @test port_anchors[2].point ≈ SVector(1.025, 0.0, 0.0)
+    @test all(anchor ->
+        VascularTreeSim._growth_anchor_matches_tree(port_tree, anchor),
+        port_anchors)
+    @test all(anchor -> begin
+        start_point = port_tree.vertices[
+            port_tree.segment_start[anchor.segment]]
+        stop_point = port_tree.vertices[
+            port_tree.segment_end[anchor.segment]]
+        norm(anchor.point - start_point) >
+            VascularTreeSim.DEGENERATE_SEGMENT_LENGTH_CM &&
+        norm(anchor.point - stop_point) >
+            VascularTreeSim.DEGENERATE_SEGMENT_LENGTH_CM
+    end, port_anchors)
+
+    # The global backend commits only a short, final-radius ingress connector
+    # before handing the complete unsplit demand cluster to the GPU hierarchy.
+    # Distinct legal graph portals remain distinct root-CSP alternatives; no
+    # long independent centroid route is constructed here.
+    ingress_points = SVector{3, Float64}[
+        SVector(0.50, 0.20, 0.15),
+        SVector(0.50, 0.30, 0.15),
+        SVector(0.50, 0.40, 0.15),
+    ]
+    ingress_graph = VascularTreeSim.DomainGraph(
+        ingress_points, [Int[] for _ in ingress_points],
+        [Float64[] for _ in ingress_points])
+    ingress_grid =
+        VascularTreeSim._build_graph_spatial_grid(ingress_graph)
+    ingress_index = build_segment_index(
+        port_tree; cell_size=0.1,
+        spatial_bounds_cm=(
+            lo=SVector(-0.1, -0.1, -0.1),
+            hi=SVector(2.1, 2.1, 0.4)))
+    ingress_state = VascularTreeSim.GrowthCollisionState(
+        port_tree; use_gpu=false, segment_index=ingress_index,
+        gpu_source_mode=:never)
+    ingress_anchor = VascularTreeSim.GrowthAnchor(
+        0, 1, SVector(0.50, 0.0, 0.0))
+    ingress = VascularTreeSim._planned_global_root_ingress_candidates(
+        port_tree, ingress_index, ingress_state,
+        ingress_graph, ingress_grid, domain,
+        ingress_anchor, 1, port_diameter_cm, Inf, 0.1;
+        source_limit=3)
+    @test ingress.returned_sources == 3
+    @test length(ingress.candidates) == 3
+    @test all(candidate -> length(candidate.path) == 1,
+        ingress.candidates)
+    @test [only(candidate.path) for candidate in ingress.candidates] ==
+        ingress_points
+    @test issorted(getproperty.(ingress.candidates, :objective))
+
+    first_port = VascularTreeSim._PlannedRootCandidate(
+        200, VascularTreeSim.GrowthAnchor(
+            0, 1, SVector(0.25, 0.0, 0.0)),
+        SVector{3, Float64}[SVector(0.25, 0.5, 0.0)],
+        0.02, 1.0, 1, [1])
+    second_port = VascularTreeSim._PlannedRootCandidate(
+        201, VascularTreeSim.GrowthAnchor(
+            0, 1, SVector(0.75, 0.0, 0.0)),
+        SVector{3, Float64}[SVector(0.75, 0.5, 0.0)],
+        0.02, 1.0, 1, [1])
+    @test VascularTreeSim._planned_root_candidates_overlap(
+        first_port, second_port)
+    @test !VascularTreeSim._planned_root_candidates_overlap(
+        first_port, second_port;
+        allow_shared_fixed_xcat_rebase=true)
+    rebase_audit = Ref{Any}(nothing)
+    @test VascularTreeSim._select_compatible_planned_roots(
+        [[first_port], [second_port]];
+        diagnostic_ref=rebase_audit) == [first_port, second_port]
+    @test rebase_audit[].rebasable_shared_fixed_pairs == 1
+    @test_throws ErrorException VascularTreeSim._select_compatible_planned_roots(
+        [[first_port], [second_port]];
+        fixed_capacity_remaining=[10, 10])
+
+    rebase_tree = deepcopy(port_tree)
+    first_port_vertex = VascularTreeSim._commit_growth_anchor!(
+        rebase_tree, first_port.anchor)
+    @test rebase_tree.vertices[first_port_vertex] == first_port.anchor.point
+    rebased = VascularTreeSim._planned_rebase_fixed_xcat_anchor(
+        rebase_tree, second_port)
+    @test rebased.rebased
+    @test rebased.anchor.segment == 3
+    @test rebased.anchor.point == second_port.anchor.point
+    @test VascularTreeSim._growth_anchor_matches_tree(
+        rebase_tree, rebased.anchor)
+    @test rebase_tree.is_xcat[rebased.anchor.segment]
+    @test rebase_tree.segment_label[rebased.anchor.segment] ==
+        rebase_tree.segment_label[first_port.anchor.segment]
+    @test reinterpret(UInt64,
+        rebase_tree.segment_diameter_cm[rebased.anchor.segment]) ==
+        reinterpret(UInt64,
+            rebase_tree.segment_diameter_cm[first_port.anchor.segment])
+    VascularTreeSim._commit_growth_anchor!(rebase_tree, rebased.anchor)
+    @test tree_topology_audit(rebase_tree).valid
+    @test fixed_segment_geometry_audit(
+        rebase_tree, port_fixed_reference).valid
+    @test all(rebase_tree.is_xcat)
+
+    reserial_groups = [
+        [clear_alternative, crossing],
+        [vertical],
+    ]
+    final_serial =
+        VascularTreeSim._reserial_planned_root_candidate_groups!(
+            reserial_groups, 10)
+    @test final_serial == 13
+    @test [candidate.serial for group in reserial_groups
+          for candidate in group] == [11, 12, 13]
+    @test reserial_groups[1][1].path_points ===
+        clear_alternative.path_points
+    @test reserial_groups[2][1].objective == vertical.objective
+
+    # The speculative scheduler stores only broad-phase-neighbor conflicts.
+    # Its sparse graph must be exactly equivalent to an exhaustive pair audit,
+    # including variable Murray radii and shared mutable anchors.
+    sparse_points = [
+        0.0 0.0 0.0
+        0.5 0.0 0.0
+        3.0 0.0 0.0
+        3.0 0.0 0.0
+        6.0 0.0 0.0
+    ]
+    sparse_anchors = [
+        VascularTreeSim.GrowthAnchor(1, 0, SVector(0.0, 0.0, 0.0)),
+        VascularTreeSim.GrowthAnchor(2, 0, SVector(0.5, -0.5, 0.0)),
+        VascularTreeSim.GrowthAnchor(3, 0, SVector(3.0, 0.0, 0.0)),
+        VascularTreeSim.GrowthAnchor(3, 0, SVector(3.0, 0.0, 0.0)),
+        VascularTreeSim.GrowthAnchor(5, 0, SVector(6.0, 0.0, 0.0)),
+    ]
+    sparse_paths = Vector{SVector{3, Float64}}[
+        [SVector(1.0, 0.0, 0.0)],
+        [SVector(0.5, 0.5, 0.0)],
+        [SVector(4.0, 0.0, 0.0)],
+        [SVector(3.0, 1.0, 0.0)],
+        [SVector(7.0, 0.0, 0.0)],
+    ]
+    sparse_diameters = [0.10, 0.06, 0.04, 0.08, 0.02]
+    sparse_proposals = VascularTreeSim._PreparedPlannedProposal[]
+    for proposal in eachindex(sparse_anchors)
+        cluster = VascularTreeSim._planned_cluster(
+            sparse_points, [proposal])
+        task = VascularTreeSim._PlannedPerfusionTask(
+            sparse_anchors[proposal], cluster, "sparse-test", 1, proposal)
+        push!(sparse_proposals, VascularTreeSim._PreparedPlannedProposal(
+            task, sparse_diameters[proposal], true, nothing, nothing,
+            sparse_paths[proposal],
+            Tuple{VascularTreeSim._PlannedPerfusionCluster,
+                  Vector{SVector{3, Float64}}}[], 0.0))
+    end
+    sparse_graph = VascularTreeSim._planned_proposal_conflict_graph(
+        sparse_proposals, terminal_diameter_cm; use_gpu=false)
+    exhaustive_conflicts = falses(
+        length(sparse_proposals), length(sparse_proposals))
+    exhaustive_components = [VascularTreeSim._planned_proposal_components(
+        proposal, terminal_diameter_cm) for proposal in sparse_proposals]
+    for first in 1:(length(sparse_proposals) - 1)
+        for second in (first + 1):length(sparse_proposals)
+            overlaps = VascularTreeSim._growth_proposals_share_mutable_anchor(
+                sparse_anchors[first], sparse_anchors[second]) || any(
+                VascularTreeSim._planned_components_overlap(
+                    first_component, second_component)
+                for first_component in exhaustive_components[first]
+                for second_component in exhaustive_components[second])
+            exhaustive_conflicts[first, second] = overlaps
+            exhaustive_conflicts[second, first] = overlaps
+        end
+    end
+    sparse_conflicts = [second in sparse_graph.adjacency[first]
+        for first in eachindex(sparse_proposals),
+            second in eachindex(sparse_proposals)]
+    @test sparse_conflicts == exhaustive_conflicts
+    @test VascularTreeSim._select_nonconflicting_growth_proposals(
+        sparse_graph.adjacency) == [1, 3, 5]
+    @test sparse_graph.backend == :cpu_sweep_exact
+    @test sparse_graph.gpu_screened_pairs == 0
 
     junction = SVector(0.0, 0.0, 0.0)
     resolved_first = SVector{3, Float64}[
@@ -425,6 +887,22 @@ end
     ]
     @test !VascularTreeSim._planned_connected_paths_have_clearance(
         junction, resolved_first, 0.05, recrossing_second, 0.05)
+
+    # Root routing caches may be reused only under bit-identical finite-radius
+    # and outlet-access contracts.  A singleton exemption must never alias a
+    # nonterminal root or another prescribed bed.
+    cache_contract =
+        VascularTreeSim._planned_root_route_cache_contract(0.05, 0)
+    @test cache_contract ==
+        VascularTreeSim._planned_root_route_cache_contract(0.05, 0)
+    @test cache_contract !=
+        VascularTreeSim._planned_root_route_cache_contract(nextfloat(0.05), 0)
+    @test cache_contract !=
+        VascularTreeSim._planned_root_route_cache_contract(0.05, 1)
+    @test VascularTreeSim._planned_root_route_cache_contract(0.05, 1) !=
+        VascularTreeSim._planned_root_route_cache_contract(0.05, 2)
+    @test_throws ErrorException VascularTreeSim._planned_root_route_cache_contract(0.0, 0)
+    @test_throws ErrorException VascularTreeSim._planned_root_route_cache_contract(0.05, -1)
 
     connector_obstacle = VascularTreeSim.GrowthTree(
         "TerminalConnectorObstacle",
@@ -489,6 +967,83 @@ end
         routing_cache=blocked_route_cache))
     @test blocked_route_cache.failed_route_hits == 1
 
+    # Joint source/goal optimization must not bind an exact terminal route to
+    # its nearest blocked anchor connector.  The alternative source has a
+    # longer off-graph connector but reaches the same goal through a clear
+    # graph edge, which is the globally feasible construction.
+    multi_connector_graph = VascularTreeSim.DomainGraph(
+        connector_graph.points,
+        Vector{Int}[Int[2, 3], Int[1, 3], Int[1, 2]],
+        Vector{Float64}[
+            Float64[1.0, 1.0], Float64[1.0, sqrt(2.0)],
+            Float64[1.0, sqrt(2.0)]])
+    alternative_source_path =
+        VascularTreeSim._planned_shortest_path_multi_connector_compact!(
+            VascularTreeSim.RouteWorkspace(3), multi_connector_graph,
+            [1, 3], [0.0, 0.1], [2], [0.0],
+            SVector(1.0, 0.0, 0.0), connector_obstacle,
+            connector_index, connector_state, 0.02)
+    @test alternative_source_path == [3, 2]
+
+    # Embedded graph shortest paths can cross themselves even though every
+    # individual edge is domain- and obstacle-clear. Exact conflict-based
+    # routing must branch on the two offending primitives and recover the
+    # longer finite-radius-feasible route. A one-state budget fails closed.
+    self_clear_points = SVector{3, Float64}[
+        SVector(0.0, 0.0, 0.0),
+        SVector(1.0, 1.0, 0.0),
+        SVector(0.0, 1.0, 0.0),
+        SVector(1.0, 0.0, 0.0),
+        SVector(2.0, 0.0, 0.0),
+        SVector(0.0, -3.0, 0.0),
+        SVector(2.0, -3.0, 0.0),
+    ]
+    self_clear_neighbors = Vector{Int}[
+        Int[2, 6], Int[1, 3], Int[2, 4], Int[3, 5],
+        Int[4, 7], Int[1, 7], Int[6, 5],
+    ]
+    self_clear_costs = Vector{Float64}[
+        Float64[norm(self_clear_points[2] - self_clear_points[1]), 3.0],
+        Float64[norm(self_clear_points[1] - self_clear_points[2]), 1.0],
+        Float64[1.0, norm(self_clear_points[4] - self_clear_points[3])],
+        Float64[norm(self_clear_points[3] - self_clear_points[4]), 1.0],
+        Float64[1.0, 3.0], Float64[3.0, 2.0], Float64[2.0, 3.0],
+    ]
+    self_clear_graph = VascularTreeSim.DomainGraph(
+        self_clear_points, self_clear_neighbors, self_clear_costs)
+    self_clear_connectors = Dict(
+        5 => SVector{3, Float64}[self_clear_points[5]])
+    self_clear_diagnostic = Ref{Any}(nothing)
+    self_clear_path =
+        VascularTreeSim._planned_shortest_self_clear_path_multi_connector_compact!(
+            VascularTreeSim.RouteWorkspace(length(self_clear_points)),
+            self_clear_graph, Int[1], Float64[0.0],
+            Int[5], Float64[0.0], self_clear_connectors,
+            self_clear_points[1], self_clear_points[5],
+            connector_obstacle, connector_index, connector_state, 0.02;
+            diagnostic_ref=self_clear_diagnostic,
+            maximum_conflict_states=8)
+    @test self_clear_path == [1, 6, 7, 5]
+    @test self_clear_diagnostic[].reason == :ready
+    @test self_clear_diagnostic[].self_clearance_conflicts >= 1
+    limited_self_clear_diagnostic = Ref{Any}(nothing)
+    @test isempty(
+        VascularTreeSim._planned_shortest_self_clear_path_multi_connector_compact!(
+            VascularTreeSim.RouteWorkspace(length(self_clear_points)),
+            self_clear_graph, Int[1], Float64[0.0],
+            Int[5], Float64[0.0], self_clear_connectors,
+            self_clear_points[1], self_clear_points[5],
+            connector_obstacle, connector_index,
+            VascularTreeSim.GrowthCollisionState(
+                connector_obstacle;
+                use_gpu=false,
+                segment_index=connector_index),
+            0.02;
+            diagnostic_ref=limited_self_clear_diagnostic,
+            maximum_conflict_states=1))
+    @test limited_self_clear_diagnostic[].reason ==
+        :self_clearance_state_limit
+
     outlet_points = [
         0.5 0.0 0.0
         0.5 1.0 0.0
@@ -541,6 +1096,84 @@ end
     graph_points_cm = voxel_mask_points(domain)
     initial_tree = deepcopy(tree)
 
+    # With one anchor worker per lane, four independent fixed-segment
+    # territories must be planned concurrently but flattened and committed in
+    # deterministic anatomical order.
+    multi_root_tree = VascularTreeSim.GrowthTree(
+        "ConcurrentRootTerritories",
+        SVector{3, Float64}[
+            SVector(0.15, 0.15, 0.15),
+            SVector(0.15, 0.55, 0.15),
+            SVector(0.15, 0.95, 0.15),
+            SVector(0.15, 1.35, 0.15),
+            SVector(0.15, 1.75, 0.15),
+        ],
+        [0, 1, 2, 3, 4],
+        [0, 1, 2, 3, 4],
+        Vector{Int}[Int[2], Int[3], Int[4], Int[5], Int[]],
+        [1, 2, 3, 4],
+        [2, 3, 4, 5],
+        fill(0.20, 4),
+        fill("supplied_artery", 4),
+        trues(4),
+        zeros(Int, 5),
+        terminal_diameter_cm,
+        1,
+        0.20)
+    multi_root_sites = [
+        1.45 0.35 0.15
+        1.45 0.75 0.15
+        1.45 1.15 0.15
+        1.45 1.55 0.15
+    ]
+    multi_root_assignments =
+        VascularTreeSim._assign_sites_to_fixed_sources(
+            multi_root_tree, build_segment_index(multi_root_tree),
+            multi_root_sites)
+    @test length(multi_root_assignments) == 4
+    serial_root_tree = deepcopy(multi_root_tree)
+    _, _, multi_root_stats = grow_planned_hierarchy!(
+        Dict(multi_root_tree.name => multi_root_tree), domain;
+        coverage_points_cm=copy(multi_root_sites),
+        planned_frontier_points_cm=multi_root_sites,
+        graph_points_cm=graph_points_cm,
+        graph_neighbors=26,
+        max_segment_length_cm=0.1,
+        max_path_nodes=64,
+        smooth_passes=0,
+        spline_density=1,
+        target_p95_distance_cm=1.0e-10,
+        root_anchor_candidate_count=1,
+        max_anchor_gap_cm=Inf,
+        max_terminal_snap_cm=0.2,
+        use_gpu=false,
+        speculative_batch_size=4)
+    @test multi_root_stats["__global__"].predicted_terminal_count == 4
+    @test multi_root_stats["__global__"].hierarchical_source_territories == 4
+    @test tree_topology_audit(multi_root_tree).valid
+    grow_planned_hierarchy!(
+        Dict(serial_root_tree.name => serial_root_tree), domain;
+        coverage_points_cm=copy(multi_root_sites),
+        planned_frontier_points_cm=multi_root_sites,
+        graph_points_cm=graph_points_cm,
+        graph_neighbors=26,
+        max_segment_length_cm=0.1,
+        max_path_nodes=64,
+        smooth_passes=0,
+        spline_density=1,
+        target_p95_distance_cm=1.0e-10,
+        root_anchor_candidate_count=1,
+        route_worker_count=1,
+        max_anchor_gap_cm=Inf,
+        max_terminal_snap_cm=0.2,
+        use_gpu=false,
+        speculative_batch_size=4)
+    @test serial_root_tree.vertices == multi_root_tree.vertices
+    @test serial_root_tree.segment_start == multi_root_tree.segment_start
+    @test serial_root_tree.segment_end == multi_root_tree.segment_end
+    @test serial_root_tree.segment_diameter_cm ==
+        multi_root_tree.segment_diameter_cm
+
     mktempdir() do directory
         cache_path = joinpath(directory, "route_graph.jls")
         first_graph = VascularTreeSim._load_or_build_planned_graph(
@@ -580,6 +1213,20 @@ end
         checkpoint_keep=1)
     @test isfile(joinpath(
         checkpoint_directory, "latest_hierarchy_checkpoint.txt"))
+    root_shards = filter(name ->
+        startswith(name, "hierarchy_root_territory_") &&
+        endswith(name, ".jls"), readdir(checkpoint_directory))
+    @test length(root_shards) == 1
+    checkpoint_roots = VascularTreeSim._assign_sites_to_fixed_sources(
+        initial_tree, build_segment_index(initial_tree), sites_cm)
+    loaded_root_shards =
+        VascularTreeSim._load_planned_root_territory_shards(
+            checkpoint_directory, checkpoint_roots,
+            VascularTreeSim._planned_file_sha256(joinpath(
+                checkpoint_directory, "hierarchy_static_contract.jls")))
+    @test all(loaded_root_shards.completed)
+    @test length(only(loaded_root_shards.plans)) == 1
+    @test length(only(loaded_root_shards.groups)) == 1
     resumed_tree = deepcopy(initial_tree)
     resumed_trees = Dict(resumed_tree.name => resumed_tree)
     _, _, resumed_stats = grow_planned_hierarchy!(
@@ -619,6 +1266,16 @@ end
     @test !isempty(checkpoint_payload["tree_shards"])
     @test any(startswith(name, "hierarchy_site_permutation_")
               for name in readdir(checkpoint_directory))
+    loaded_complete_tree = load_completed_planned_hierarchy_tree(
+        checkpoint_directory; expected_tree_name=tree.name)
+    @test loaded_complete_tree.vertices == tree.vertices
+    @test loaded_complete_tree.parent_vertex == tree.parent_vertex
+    @test loaded_complete_tree.segment_start == tree.segment_start
+    @test loaded_complete_tree.segment_end == tree.segment_end
+    @test loaded_complete_tree.segment_diameter_cm ==
+        tree.segment_diameter_cm
+    @test_throws ErrorException load_completed_planned_hierarchy_tree(
+        checkpoint_directory; expected_tree_name="WrongTree")
 
     global_stats = stats["__global__"]
     @test global_stats.added == size(sites_cm, 1)
@@ -632,7 +1289,8 @@ end
     @test fixed_segment_geometry_audit(tree, fixed_reference).valid
     @test fixed_segment_capacity_audit(tree).valid
 
-    predicted_terminals = VascularTreeSim._branch_terminals(tree)
+    predicted_terminals = VascularTreeSim._eligible_terminal_vertices(
+        tree; skip_xcat=true)
     @test length(predicted_terminals) == size(sites_cm, 1)
     terminal_points = Set(tree.vertices[vertex] for vertex in predicted_terminals)
     @test terminal_points == Set(

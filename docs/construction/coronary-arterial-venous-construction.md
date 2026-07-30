@@ -189,7 +189,9 @@ blockwise route graph, each within-block six-face tissue component is represente
 and quotient components are joined only through positive-face-adjacent
 foreground voxel centers. A required connected route graph therefore inherits
 connectivity from the myocardial voxel graph rather than from an arbitrary
-Euclidean neighbor count.
+Euclidean neighbor count. Base edges are restricted to the 26 adjacent
+occupied blocks; the neighbor count cannot be filled by centimetre-scale
+chords across a sparse shell.
 
 ## Coupled construction order
 

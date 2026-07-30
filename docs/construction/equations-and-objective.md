@@ -2,11 +2,24 @@
 
 ## Supplied State
 
-The fixed XCAT arteries, route domain $\Omega$, terminal diameter $d_t$, demand
-points $\{\mathbf{x}_i\}_{i=1}^N$, and model parameters are inputs. They are
-not inferred by the simulator. Fixed arterial geometry and diameter are
-immutable; a topological split must preserve the exact covered centerline
-interval and supplied diameter.
+The fixed XCAT arteries and coronary veins, route domain $\Omega$, microscopic
+terminal priors, numerical bed count, demand points
+$\{\mathbf{x}_i\}_{i=1}^N$, and model parameters are inputs. They are not
+inferred by the simulator. Fixed vascular geometry and diameter are immutable;
+a topological split must preserve the exact covered centerline interval and
+supplied diameter.
+
+The active full-coronary workflow resolves a Murray-equivalent bundle
+interface. If one numerical bed represents $b$ microscopic terminal units of
+diameter $d_\mu$, then
+
+$$
+d_t=d_\mu b^{1/\gamma}.
+$$
+
+Neither $d_t$ nor one explicit predicted terminal should be described as one
+observed 8 um vessel. See
+[closed-coronary-gpu-architecture-2026-07-28.md](closed-coronary-gpu-architecture-2026-07-28.md).
 
 ## Diameter Law
 
@@ -58,7 +71,17 @@ j(n,d)
 +2\left(\frac{d}{d_t}\right)^2.
 $$
 
-The unknown common values of $q_t$ and $\mu$ cancel. The candidate increment is
+The unknown common values of $q_t$ and $\mu$ cancel. For the active
+prospective hierarchy, every component already has its final load, so a parent
+and two daughters are ranked by
+
+$$
+J(x)=j(n_p,d_p)L(a,x)+j(n_1,d_1)L(x,c_1)
+     +j(n_2,d_2)L(x,c_2),
+$$
+
+over physically admissible branchpoints and routes. The following incremental
+formula is retained for the legacy one-terminal-at-a-time constructor:
 
 $$
 \Delta J(a,P)=3L(P)
@@ -130,7 +153,7 @@ length on the proximal anchor piece. This is a convex one-dimensional problem
 with a closed-form minimum. The refined anchor is then routed and checked again;
 the original feasible anchor remains available if refinement is infeasible.
 
-## Terminal-Scale Attachment Set
+## Legacy Incremental Terminal-Scale Attachment Set
 
 The Euclidean nearest anchor is always tested. Up to $k-1$ additional anchors
 may be drawn from predicted segments whose diameter and length scales are
@@ -192,3 +215,41 @@ $$
 
 The corresponding p95 inequality is checked before route construction. See
 [outlet-site-planning.md](outlet-site-planning.md).
+
+## Fixed-Segment Source Atlas
+
+For each numerical bed center $x_i$, the active constructor assigns
+
+$$
+s(i)=\arg\min_{e\in E_{\mathrm{XCAT}}}
+\operatorname{dist}(x_i,e)
+$$
+
+with exact segment distance and deterministic index tie breaking. A named
+coronary surface can span many fixed segments; one source territory is formed
+per occupied fixed segment, not per label. This is a geometric prior analogous
+to multi-source Voronoi competition, not measured perfusion.
+
+## Closed Reduced-Order Flow
+
+For an explicit segment of diameter $D$, length $L$, discharge hematocrit
+$H_D$, and Pries apparent viscosity $\mu_{\mathrm{app}}(D,H_D)$,
+
+$$
+R=\frac{128\mu_{\mathrm{app}}L}{\pi D^4}.
+$$
+
+Every arterial resolved interface is paired with a venous interface by a
+positive microvascular exchange impedance. Structural capillary length,
+volume, and Poiseuille resistance are reported separately from the calibrated
+reduced impedance required by the declared pressure ladder. At all interior
+nodes, oriented incidence matrix $B$ and edge-flow vector $q$ must satisfy
+
+$$
+Bq=0.
+$$
+
+Only declared aortic and right-atrial nodes can carry nonzero external source
+or sink terms. This is a steady rigid-wall reference; compliance, cardiac-cycle
+compression, oxygen transport, and patient-specific perfusion calibration are
+outside the current equations.

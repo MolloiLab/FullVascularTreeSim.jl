@@ -3,8 +3,10 @@ using StaticArrays
 using VascularTreeSim
 
 CUDA.functional() || error("CUDA is not functional")
-length(collect(CUDA.devices())) == 4 || error(
-    "validation requires exactly four visible CUDA devices")
+const GPU_DEVICE_COUNT = parse(Int, get(ENV, "VTS_GPU_DEVICE_COUNT", "1"))
+GPU_DEVICE_COUNT >= 1 || error("VTS_GPU_DEVICE_COUNT must be positive")
+length(collect(CUDA.devices())) == GPU_DEVICE_COUNT || error(
+    "validation requires exactly $(GPU_DEVICE_COUNT) visible CUDA devices")
 
 tree = GrowthTree(
     "gpu_pool",
@@ -20,14 +22,14 @@ state = VascularTreeSim.GrowthCollisionState(
     tree;
     use_gpu=true,
     segment_index=index,
-    gpu_device_count=4,
+    gpu_device_count=GPU_DEVICE_COUNT,
     gpu_min_pairs=1,
     gpu_source_mode=:always)
 pool = state.gpu_state
 
 try
-    length(pool.states) == 4 || error(
-        "collision pool did not create four replicas")
+    length(pool.states) == GPU_DEVICE_COUNT || error(
+        "collision pool did not create $(GPU_DEVICE_COUNT) replicas")
     results = Vector{Tuple{Bool, Bool}}(undef, 32)
     @sync for task in 1:32
         Threads.@spawn begin
@@ -77,8 +79,8 @@ try
         "external artery/vein GPU screen returned $(external_result)")
 
     devices = String[string(replica.device) for replica in pool.states]
-    println("MULTIGPU_POOL_PASS replicas=4 concurrent_tasks=32 devices=" *
-            join(devices, ','))
+    println("GPU_POOL_PASS replicas=$(GPU_DEVICE_COUNT) " *
+            "concurrent_tasks=32 devices=" * join(devices, ','))
 finally
     VascularTreeSim._gpu_free_growth_collision_state!(pool)
 end

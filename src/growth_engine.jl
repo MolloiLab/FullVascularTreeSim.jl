@@ -1401,7 +1401,9 @@ function _growth_free_graph_sources(
         collision_state=nothing,
         routing_cache=nothing,
         gpu_source_batch_size::Int=64,
-        external_collision_obstacles=())
+        external_collision_obstacles=(),
+        additional_edge_clearance=(edge_start, edge_stop) -> true,
+        diagnostic_ref=nothing)
     gpu_source_batch_size > 0 || error("gpu source batch size must be positive")
     source_started_at = time_ns()
     point_ids = graph.voxel_index_map
@@ -1421,9 +1423,10 @@ function _growth_free_graph_sources(
             maximum_obstacle_radius_cm=maximum_obstacle_radius_cm,
             maximum_xcat_radius_cm=maximum_xcat_radius_cm,
             obstacle_radii_validated=true)) || return false
-        return isempty(_growth_path_external_tree_collisions(
+        isempty(_growth_path_external_tree_collisions(
             anchor.point, SVector{3, Float64}[graph_point],
-            candidate_radius_cm, external_collision_obstacles))
+            candidate_radius_cm, external_collision_obstacles)) || return false
+        return additional_edge_clearance(anchor.point, graph_point)
     end
     generic_cpu_clear = Dict{Int, Bool}()
     # Generic route-graph paging revisits earlier exact nearest nodes as the
@@ -1434,6 +1437,72 @@ function _growth_free_graph_sources(
     external_gap_cache = anchor_external_xcat && isfinite(max_anchor_gap_cm) ?
         fill(NaN, length(graph.points)) : Float64[]
     candidates = Tuple{Float64, Int}[]
+    global_fallback_used = false
+    global_fallback_examined = 0
+
+    function globally_paged_cpu_sources()
+        sgrid === nothing && error(
+            "complete A* source fallback requires the graph spatial grid")
+        global_fallback_used = true
+        fallback_sources = Int[]
+        screened = BitSet()
+        candidate_count = min(
+            length(graph.points), max(64, 8 * source_limit))
+        while candidate_count > 0
+            nearest = _exact_k_nearest_point_indices(
+                sgrid.points, sgrid.grid, anchor.point, candidate_count)
+            for graph_index in nearest
+                graph_index in screened && continue
+                push!(screened, graph_index)
+                global_fallback_examined += 1
+                graph_point = graph.points[graph_index]
+                if anchor_external_xcat && isfinite(max_anchor_gap_cm)
+                    external_gap_cm = external_gap_cache[graph_index]
+                    if isnan(external_gap_cm)
+                        external_gap_cm =
+                            _growth_xcat_exit_excess_length_cm(
+                                tree, anchor, graph_point,
+                                candidate_radius_cm;
+                                segment_index=segment_index,
+                                obstacle_radii_cm=obstacle_radii_cm,
+                                maximum_xcat_radius_cm=
+                                    maximum_xcat_radius_cm)
+                        external_gap_cache[graph_index] = external_gap_cm
+                    end
+                    external_gap_cm <=
+                        max_anchor_gap_cm * (1.0 + 1.0e-9) || continue
+                elseif !anchor_external_xcat &&
+                        !_segment_stays_in_domain(
+                            domain, anchor.point, graph_point)
+                    continue
+                end
+                clear = get!(generic_cpu_clear, graph_index) do
+                    full_cpu_clear(graph_point)
+                end
+                clear || continue
+                push!(fallback_sources, graph_index)
+                length(fallback_sources) >= source_limit &&
+                    return fallback_sources
+            end
+            candidate_count == length(graph.points) && break
+            candidate_count = min(length(graph.points), 2 * candidate_count)
+        end
+        return fallback_sources
+    end
+
+    function report_sources!(sources)
+        diagnostic_ref === nothing || (diagnostic_ref[] = (
+            local_candidate_count=length(candidates),
+            local_eligible_count=length(eligible_indices),
+            global_fallback_used=global_fallback_used,
+            global_fallback_examined=global_fallback_examined,
+            source_count=length(sources),
+            maximum_source_connector_cm=isempty(sources) ? 0.0 : maximum(
+                norm(graph.points[source] - anchor.point)
+                for source in sources),
+        ))
+        return sources
+    end
     if point_ids === nothing
         sgrid === nothing && error(
             "A* source discovery on a generic route graph requires its spatial grid")
@@ -1547,12 +1616,14 @@ function _growth_free_graph_sources(
             push!(sources, graph_index)
             length(sources) >= source_limit && break
         end
+        isempty(sources) && point_ids !== nothing &&
+            (sources = globally_paged_cpu_sources())
         if collision_state !== nothing
             elapsed = time_ns() - source_started_at
             _record_growth_source_cpu!(
                 collision_state, elapsed; gpu_ready=gpu_ready)
         end
-        return sources
+        return report_sources!(sources)
     end
 
     local_segments = _growth_anchor_local_collision_segments(
@@ -1568,9 +1639,10 @@ function _growth_free_graph_sources(
             maximum_xcat_radius_cm=maximum_xcat_radius_cm,
             candidate_segments_override=local_segments,
             obstacle_radii_validated=true)) || return false
-        return isempty(_growth_path_external_tree_collisions(
+        isempty(_growth_path_external_tree_collisions(
             anchor.point, SVector{3, Float64}[graph_point],
-            candidate_radius_cm, external_collision_obstacles))
+            candidate_radius_cm, external_collision_obstacles)) || return false
+        return additional_edge_clearance(anchor.point, graph_point)
     end
 
     function finish_gpu_source_call!()
@@ -1587,10 +1659,12 @@ function _growth_free_graph_sources(
         query_stops = SVector{3, Float64}[
             graph.points[index] for index in chunk]
         query_radii_cm = fill(candidate_radius_cm, length(chunk))
-        gpu_maybe = _growth_gpu_queries_maybe_collide_nonlocal!(
+        gpu_screen = _growth_gpu_queries_maybe_collide_nonlocal!(
             collision_state,
             query_starts, query_stops, query_radii_cm,
             local_segments)
+        gpu_maybe = gpu_screen === nothing ? nothing :
+            gpu_screen.maybe_collisions
         if gpu_maybe === nothing
             collision_state.source_gpu_cpu_fallback_queries += length(chunk)
         else
@@ -1609,12 +1683,14 @@ function _growth_free_graph_sources(
             push!(sources, graph_index)
             if length(sources) >= source_limit
                 finish_gpu_source_call!()
-                return sources
+                return report_sources!(sources)
             end
         end
     end
+    isempty(sources) && point_ids !== nothing &&
+        (sources = globally_paged_cpu_sources())
     finish_gpu_source_call!()
-    return sources
+    return report_sources!(sources)
 end
 
 mutable struct GrowthCollisionState
@@ -1738,12 +1814,18 @@ function GrowthCollisionState(tree::GrowthTree;
                 _gpu_init_growth_collision_state(
                     segment_index.ax, segment_index.ay, segment_index.az,
                     segment_index.bx, segment_index.by, segment_index.bz,
-                    state.obstacle_radii_cm)
+                    state.obstacle_radii_cm;
+                    grid_cell_size_cm=segment_index.cell_size,
+                    grid_origin_cm=segment_index.origin,
+                    grid_dims=segment_index.dims)
             else
                 _gpu_init_growth_collision_state_pool(
                     segment_index.ax, segment_index.ay, segment_index.az,
                     segment_index.bx, segment_index.by, segment_index.bz,
-                    state.obstacle_radii_cm, gpu_device_count)
+                    state.obstacle_radii_cm, gpu_device_count;
+                    grid_cell_size_cm=segment_index.cell_size,
+                    grid_origin_cm=segment_index.origin,
+                    grid_dims=segment_index.dims)
             end
         catch exception
             _disable_growth_collision_gpu!(state, exception;
@@ -1897,15 +1979,28 @@ function _growth_gpu_queries_maybe_collide_nonlocal!(
     obstacle_tests >= state.gpu_min_pairs || return nothing
     started_at = time_ns()
     try
-        result = _gpu_growth_queries_maybe_collide_nonlocal(
+        device_result = _gpu_growth_queries_maybe_collide_nonlocal(
             state.gpu_state,
             query_starts, query_stops, query_radii_cm,
             excluded_segments;
             relative_tolerance=relative_tolerance)
+        result = hasproperty(device_result, :maybe_collisions) ?
+            device_result.maybe_collisions : device_result
+        candidate_pairs = hasproperty(device_result, :candidate_pairs) ?
+            Int64(device_result.candidate_pairs) : Int64(obstacle_tests)
+        length(result) == length(query_starts) || error(
+            "GPU all-obstacle screen returned the wrong query count")
+        0 <= candidate_pairs <= obstacle_tests || error(
+            "GPU all-obstacle screen returned an invalid candidate-pair count")
         state.gpu_query_count += length(query_starts)
-        state.gpu_pair_count += obstacle_tests
+        state.gpu_pair_count += candidate_pairs
         state.gpu_nanoseconds += time_ns() - started_at
-        return result
+        return (
+            maybe_collisions=result,
+            candidate_pairs=candidate_pairs,
+            exhaustive_pairs=Int64(obstacle_tests),
+            backend=hasproperty(device_result, :backend) ?
+                device_result.backend : :gpu_exhaustive)
     catch exception
         state.gpu_nanoseconds += time_ns() - started_at
         _disable_growth_collision_gpu!(state, exception;
@@ -1929,7 +2024,8 @@ function _update_growth_collision_state!(state::GrowthCollisionState,
                                          tree::GrowthTree,
                                          commit_info;
                                          routing_cache=nothing,
-                                         segment_index=nothing)
+                                         segment_index=nothing,
+                                         synchronize_gpu::Bool=true)
     commit_info === nothing &&
         error("successful growth transaction did not report collision-cache changes")
     old_segment_count = commit_info.old_segment_count
@@ -1971,37 +2067,98 @@ function _update_growth_collision_state!(state::GrowthCollisionState,
             empty!(routing_cache.failed_routes)
         end
     end
-    if state.gpu_enabled && state.gpu_state !== nothing
-        if segment_index === nothing ||
-                length(segment_index.ax) != new_segment_count
-            _disable_growth_collision_gpu!(state,
-                ErrorException("GPU collision synchronization requires the current segment index");
-                operation="incremental synchronization")
-        else
-            gpu_changed = copy(changed)
-            if hasproperty(commit_info, :endpoint_changed_segments)
-                union!(gpu_changed, commit_info.endpoint_changed_segments)
-            end
-            try
-                _gpu_update_growth_collision_state!(
-                    state.gpu_state,
-                    segment_index.ax, segment_index.ay, segment_index.az,
-                    segment_index.bx, segment_index.by, segment_index.bz,
-                    state.obstacle_radii_cm, collect(gpu_changed);
-                    full_refresh=radius_decreased)
-            catch exception
-                _disable_growth_collision_gpu!(state, exception;
-                    operation="incremental synchronization")
-            end
-        end
+    gpu_changed = copy(changed)
+    if hasproperty(commit_info, :endpoint_changed_segments)
+        union!(gpu_changed, commit_info.endpoint_changed_segments)
     end
-    return (state=state, radius_decreased=radius_decreased)
+    if synchronize_gpu
+        _synchronize_growth_collision_gpu!(
+            state, tree, segment_index, gpu_changed;
+            full_refresh=radius_decreased)
+    end
+    return (
+        state=state,
+        radius_decreased=radius_decreased,
+        gpu_changed_segments=gpu_changed,
+        gpu_full_refresh=radius_decreased,
+    )
+end
+
+"""
+Capture and restore the append-only portion of a CPU collision-state
+transaction. Prospective-root audits never change accepted segment diameters;
+they add only an isolated candidate suffix. Restoring the two cached maxima and
+shortening the radius vector is therefore exact and avoids a full-tree radius
+scan for every rejected branchpoint.
+"""
+function _growth_collision_append_snapshot(state::GrowthCollisionState)
+    state.gpu_enabled && error(
+        "speculative collision rollback requires a CPU-only private state")
+    return (
+        segment_count=length(state.obstacle_radii_cm),
+        maximum_obstacle_radius_cm=state.maximum_obstacle_radius_cm,
+        maximum_xcat_radius_cm=state.maximum_xcat_radius_cm,
+    )
+end
+
+function _rollback_growth_collision_append!(
+        state::GrowthCollisionState, snapshot)
+    state.gpu_enabled && error(
+        "speculative collision rollback requires a CPU-only private state")
+    length(state.obstacle_radii_cm) >= snapshot.segment_count || error(
+        "collision-state rollback cannot restore a longer prefix")
+    resize!(state.obstacle_radii_cm, snapshot.segment_count)
+    state.maximum_obstacle_radius_cm =
+        snapshot.maximum_obstacle_radius_cm
+    state.maximum_xcat_radius_cm = snapshot.maximum_xcat_radius_cm
+    return state
+end
+
+"""
+Advance a persistent CUDA collision mirror to one exact committed CPU epoch.
+
+Planned speculative construction may update the authoritative CPU tree several
+times before the next GPU query.  Combining those monotone changes into one
+scatter per device changes only synchronization granularity; all serial commit
+predicates continue to use the fully current CPU tree and segment index.
+"""
+function _synchronize_growth_collision_gpu!(
+        state::GrowthCollisionState,
+        tree::GrowthTree,
+        segment_index,
+        changed_segments;
+        full_refresh::Bool=false)
+    state.gpu_enabled && state.gpu_state !== nothing || return state
+    if segment_index === nothing ||
+            length(segment_index.ax) != length(tree.segment_start)
+        _disable_growth_collision_gpu!(state,
+            ErrorException(
+                "GPU collision synchronization requires the current segment index");
+            operation="batched epoch synchronization")
+        return state
+    end
+    try
+        _gpu_update_growth_collision_state!(
+            state.gpu_state,
+            segment_index.ax, segment_index.ay, segment_index.az,
+            segment_index.bx, segment_index.by, segment_index.bz,
+            state.obstacle_radii_cm,
+            sort!(unique!(Int[segment for segment in changed_segments]));
+            full_refresh=full_refresh)
+    catch exception
+        _disable_growth_collision_gpu!(state, exception;
+            operation="batched epoch synchronization")
+    end
+    return state
 end
 
 mutable struct GrowthRoutingCache
     blocked_edges::Set{UInt64}
     astar_calls::Int64
     astar_nanoseconds::Int64
+    gpu_route_field_calls::Int64
+    gpu_route_field_nanoseconds::Int64
+    gpu_route_field_certified_calls::Int64
     astar_budget_exhaustions::Int64
     bidirectional_fallbacks::Int64
     path_edges_checked::Int64
@@ -2018,6 +2175,11 @@ mutable struct GrowthRoutingCache
     target_cutoffs::Int64
     cpu_clearance_checks::Int64
     cpu_clearance_nanoseconds::Int64
+    self_clearance_searches::Int64
+    self_clearance_expanded_states::Int64
+    self_clearance_generated_states::Int64
+    self_clearance_conflicts::Int64
+    self_clearance_state_limit_exhaustions::Int64
     successful_routes::Dict{String, Vector{Int}}
     failed_routes::Set{String}
     successful_route_hits::Int64
@@ -2025,14 +2187,55 @@ mutable struct GrowthRoutingCache
 end
 
 GrowthRoutingCache() = GrowthRoutingCache(
-    Set{UInt64}(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    Set{UInt64}(),
+    0, 0,
+    0, 0, 0,
+    0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0,
+    0, 0, 0,
+    0, 0,
+    0, 0, 0, 0, 0,
     Dict{String, Vector{Int}}(), Set{String}(), 0, 0)
+
+"""
+Accumulate instrumentation from a short-lived routing context without retaining
+its route geometry or obstacle-dependent caches.  This is used by the planned
+constructor, whose independent speculative tasks deliberately cannot share
+blocked-edge or success/failure caches across different tree snapshots.
+"""
+function _merge_growth_routing_counters!(
+        destination::GrowthRoutingCache,
+        source::GrowthRoutingCache)
+    for field in (
+            :astar_calls, :astar_nanoseconds,
+            :gpu_route_field_calls, :gpu_route_field_nanoseconds,
+            :gpu_route_field_certified_calls,
+            :astar_budget_exhaustions,
+            :bidirectional_fallbacks, :path_edges_checked,
+            :newly_blocked_edges, :reroutes, :gpu_screen_calls,
+            :gpu_screen_pairs, :gpu_screen_nanoseconds,
+            :gpu_candidate_nanoseconds, :gpu_confirmed_edges,
+            :gpu_certified_edges, :target_incident_prefetches,
+            :target_edges_prefetched, :target_cutoffs,
+            :cpu_clearance_checks, :cpu_clearance_nanoseconds,
+            :self_clearance_searches,
+            :self_clearance_expanded_states,
+            :self_clearance_generated_states,
+            :self_clearance_conflicts,
+            :self_clearance_state_limit_exhaustions,
+            :successful_route_hits, :failed_route_hits)
+        setproperty!(destination, field,
+            getproperty(destination, field) + getproperty(source, field))
+    end
+    return destination
+end
 
 function _growth_route_cache_key(
         kind::Symbol, sources::Vector{Int}, goals::Vector{Int},
         connector_costs_cm::Vector{Float64},
         target_cm::SVector{3, Float64}, candidate_radius_cm::Float64,
-        turn_penalty::Float64=0.0)
+        turn_penalty::Float64=0.0,
+        exact_search_constraints=nothing)
     io = IOBuffer()
     serialize(io, kind)
     serialize(io, sources)
@@ -2041,6 +2244,7 @@ function _growth_route_cache_key(
     serialize(io, target_cm)
     serialize(io, candidate_radius_cm)
     serialize(io, turn_penalty)
+    serialize(io, exact_search_constraints)
     return bytes2hex(SHA.sha256(take!(io)))
 end
 
@@ -2082,6 +2286,15 @@ function _growth_routing_counter_totals(caches)
     return (
         astar_calls=sum(cache.astar_calls for cache in values(caches); init=Int64(0)),
         astar_nanoseconds=sum(cache.astar_nanoseconds for cache in values(caches); init=Int64(0)),
+        gpu_route_field_calls=sum(
+            cache.gpu_route_field_calls for cache in values(caches);
+            init=Int64(0)),
+        gpu_route_field_nanoseconds=sum(
+            cache.gpu_route_field_nanoseconds for cache in values(caches);
+            init=Int64(0)),
+        gpu_route_field_certified_calls=sum(
+            cache.gpu_route_field_certified_calls for cache in values(caches);
+            init=Int64(0)),
         astar_budget_exhaustions=sum(
             cache.astar_budget_exhaustions for cache in values(caches);
             init=Int64(0)),
@@ -2103,6 +2316,11 @@ function _growth_routing_counter_totals(caches)
         target_cutoffs=sum(cache.target_cutoffs for cache in values(caches); init=Int64(0)),
         cpu_clearance_checks=sum(cache.cpu_clearance_checks for cache in values(caches); init=Int64(0)),
         cpu_clearance_nanoseconds=sum(cache.cpu_clearance_nanoseconds for cache in values(caches); init=Int64(0)),
+        self_clearance_searches=sum(cache.self_clearance_searches for cache in values(caches); init=Int64(0)),
+        self_clearance_expanded_states=sum(cache.self_clearance_expanded_states for cache in values(caches); init=Int64(0)),
+        self_clearance_generated_states=sum(cache.self_clearance_generated_states for cache in values(caches); init=Int64(0)),
+        self_clearance_conflicts=sum(cache.self_clearance_conflicts for cache in values(caches); init=Int64(0)),
+        self_clearance_state_limit_exhaustions=sum(cache.self_clearance_state_limit_exhaustions for cache in values(caches); init=Int64(0)),
         successful_route_hits=sum(cache.successful_route_hits for cache in values(caches); init=Int64(0)),
         failed_route_hits=sum(cache.failed_route_hits for cache in values(caches); init=Int64(0)),
     )
@@ -2112,6 +2330,14 @@ function _growth_routing_counter_delta(current, previous)
     return (
         astar_calls=current.astar_calls - previous.astar_calls,
         astar_seconds=(current.astar_nanoseconds - previous.astar_nanoseconds) / 1.0e9,
+        gpu_route_field_calls=
+            current.gpu_route_field_calls - previous.gpu_route_field_calls,
+        gpu_route_field_seconds=(
+            current.gpu_route_field_nanoseconds -
+            previous.gpu_route_field_nanoseconds) / 1.0e9,
+        gpu_route_field_certified_calls=
+            current.gpu_route_field_certified_calls -
+            previous.gpu_route_field_certified_calls,
         astar_budget_exhaustions=
             current.astar_budget_exhaustions - previous.astar_budget_exhaustions,
         bidirectional_fallbacks=
@@ -2131,6 +2357,11 @@ function _growth_routing_counter_delta(current, previous)
         target_cutoffs=current.target_cutoffs - previous.target_cutoffs,
         cpu_clearance_checks=current.cpu_clearance_checks - previous.cpu_clearance_checks,
         cpu_clearance_seconds=(current.cpu_clearance_nanoseconds - previous.cpu_clearance_nanoseconds) / 1.0e9,
+        self_clearance_searches=current.self_clearance_searches - previous.self_clearance_searches,
+        self_clearance_expanded_states=current.self_clearance_expanded_states - previous.self_clearance_expanded_states,
+        self_clearance_generated_states=current.self_clearance_generated_states - previous.self_clearance_generated_states,
+        self_clearance_conflicts=current.self_clearance_conflicts - previous.self_clearance_conflicts,
+        self_clearance_state_limit_exhaustions=current.self_clearance_state_limit_exhaustions - previous.self_clearance_state_limit_exhaustions,
         successful_route_hits=current.successful_route_hits - previous.successful_route_hits,
         failed_route_hits=current.failed_route_hits - previous.failed_route_hits,
     )
@@ -2152,47 +2383,43 @@ function _growth_gpu_route_edge_screen!(
         segment_index::SegmentSpatialIndex,
         edge_starts::Vector{SVector{3, Float64}},
         edge_stops::Vector{SVector{3, Float64}},
-        candidate_radius_cm::Float64,
+        candidate_radii_cm::Vector{Float64},
         maximum_obstacle_radius_cm::Float64)
     collision_state.gpu_enabled || return nothing
     isempty(edge_starts) && return falses(0)
-    length(edge_starts) == length(edge_stops) ||
+    length(edge_starts) == length(edge_stops) ==
+        length(candidate_radii_cm) ||
         error("growth route-edge query arrays must have equal length")
-
-    candidate_started_at = time_ns()
-    pair_query_indices = Int32[]
-    obstacle_segment_indices = Int32[]
-    for edge in eachindex(edge_starts)
-        padding_cm = candidate_radius_cm + maximum_obstacle_radius_cm
-        padding = SVector(padding_cm, padding_cm, padding_cm)
-        candidates = _segment_index_aabb_candidates(
-            segment_index,
-            min.(edge_starts[edge], edge_stops[edge]) - padding,
-            max.(edge_starts[edge], edge_stops[edge]) + padding)
-        length(pair_query_indices) + length(candidates) <= typemax(Int32) ||
-            return nothing
-        append!(pair_query_indices, fill(Int32(edge), length(candidates)))
-        append!(obstacle_segment_indices, Int32.(candidates))
-    end
-    cache.gpu_candidate_nanoseconds += time_ns() - candidate_started_at
-    isempty(pair_query_indices) && return falses(length(edge_starts))
+    all(radius -> isfinite(radius) && radius > 0.0,
+        candidate_radii_cm) || error(
+        "growth route-edge query radii must be finite and positive")
 
     screen_started_at = time_ns()
-    pair_maybe = _growth_gpu_pair_maybe_collisions!(
+    screen = _growth_gpu_queries_maybe_collide_nonlocal!(
         collision_state,
         edge_starts, edge_stops,
-        fill(candidate_radius_cm, length(edge_starts)),
-        pair_query_indices, obstacle_segment_indices)
+        candidate_radii_cm,
+        Int[])
     cache.gpu_screen_nanoseconds += time_ns() - screen_started_at
-    pair_maybe === nothing && return nothing
+    screen === nothing && return nothing
     cache.gpu_screen_calls += 1
-    cache.gpu_screen_pairs += length(pair_query_indices)
-    edge_maybe = falses(length(edge_starts))
-    @inbounds for pair in eachindex(pair_maybe)
-        pair_maybe[pair] || continue
-        edge_maybe[pair_query_indices[pair]] = true
-    end
-    return edge_maybe
+    cache.gpu_screen_pairs += screen.candidate_pairs
+    return screen.maybe_collisions
+end
+
+function _growth_gpu_route_edge_screen!(
+        cache::GrowthRoutingCache,
+        collision_state::GrowthCollisionState,
+        segment_index::SegmentSpatialIndex,
+        edge_starts::Vector{SVector{3, Float64}},
+        edge_stops::Vector{SVector{3, Float64}},
+        candidate_radius_cm::Float64,
+        maximum_obstacle_radius_cm::Float64)
+    return _growth_gpu_route_edge_screen!(
+        cache, collision_state, segment_index,
+        edge_starts, edge_stops,
+        fill(candidate_radius_cm, length(edge_starts)),
+        maximum_obstacle_radius_cm)
 end
 
 """
@@ -2206,53 +2433,64 @@ function _growth_gpu_external_route_edge_screen!(
         cache::GrowthRoutingCache,
         edge_starts::Vector{SVector{3, Float64}},
         edge_stops::Vector{SVector{3, Float64}},
-        candidate_radius_cm::Float64,
+        candidate_radii_cm::Vector{Float64},
         external_collision_obstacles)
     isempty(external_collision_obstacles) && return falses(length(edge_starts))
+    length(edge_starts) == length(edge_stops) ==
+        length(candidate_radii_cm) || error(
+        "external route-edge query arrays must have equal length")
+    all(radius -> isfinite(radius) && radius > 0.0,
+        candidate_radii_cm) || error(
+        "external route-edge query radii must be finite and positive")
     all(obstacle -> hasproperty(obstacle, :gpu_state) &&
             obstacle.gpu_state !== nothing,
         external_collision_obstacles) || return nothing
     edge_maybe = falses(length(edge_starts))
     for obstacle in external_collision_obstacles
-        pair_query_indices = Int32[]
-        obstacle_segment_indices = Int32[]
-        candidate_started_at = time_ns()
-        for edge in eachindex(edge_starts)
-            padding_cm = candidate_radius_cm + obstacle.maximum_radius_cm
-            padding = SVector(padding_cm, padding_cm, padding_cm)
-            candidates = _segment_index_aabb_candidates(
-                obstacle.segment_index,
-                min.(edge_starts[edge], edge_stops[edge]) - padding,
-                max.(edge_starts[edge], edge_stops[edge]) + padding)
-            length(pair_query_indices) + length(candidates) <= typemax(Int32) ||
-                return nothing
-            append!(pair_query_indices,
-                    fill(Int32(edge), length(candidates)))
-            append!(obstacle_segment_indices, Int32.(candidates))
-        end
-        cache.gpu_candidate_nanoseconds += time_ns() - candidate_started_at
-        isempty(pair_query_indices) && continue
         screen_started_at = time_ns()
-        pair_maybe = try
-            _gpu_growth_pair_maybe_collisions(
+        device_result = try
+            _gpu_growth_queries_maybe_collide_nonlocal(
                 obstacle.gpu_state,
                 edge_starts, edge_stops,
-                fill(candidate_radius_cm, length(edge_starts)),
-                pair_query_indices, obstacle_segment_indices)
+                candidate_radii_cm,
+                Int[])
         catch exception
             @warn "external artery/vein GPU screen failed; using exact CPU predicates" obstacle=obstacle.name exception=exception
             return nothing
         finally
             cache.gpu_screen_nanoseconds += time_ns() - screen_started_at
         end
+        # External mirrors use the same spatial all-obstacle kernel.  Keep a
+        # compatibility fallback for older extensions so checkpointed CPU
+        # tests do not silently acquire GPU authority.
+        if hasproperty(device_result, :maybe_collisions)
+            pair_maybe = device_result.maybe_collisions
+            candidate_pairs = Int64(device_result.candidate_pairs)
+        else
+            pair_maybe = device_result
+            candidate_pairs = Base.checked_mul(
+                length(edge_starts), length(obstacle.radii_cm))
+        end
         cache.gpu_screen_calls += 1
-        cache.gpu_screen_pairs += length(pair_query_indices)
-        @inbounds for pair in eachindex(pair_maybe)
-            pair_maybe[pair] || continue
-            edge_maybe[pair_query_indices[pair]] = true
+        cache.gpu_screen_pairs += candidate_pairs
+        @inbounds for edge in eachindex(pair_maybe)
+            pair_maybe[edge] || continue
+            edge_maybe[edge] = true
         end
     end
     return edge_maybe
+end
+
+function _growth_gpu_external_route_edge_screen!(
+        cache::GrowthRoutingCache,
+        edge_starts::Vector{SVector{3, Float64}},
+        edge_stops::Vector{SVector{3, Float64}},
+        candidate_radius_cm::Float64,
+        external_collision_obstacles)
+    return _growth_gpu_external_route_edge_screen!(
+        cache, edge_starts, edge_stops,
+        fill(candidate_radius_cm, length(edge_starts)),
+        external_collision_obstacles)
 end
 
 function _combine_growth_gpu_route_screens(local_maybe, external_maybe)
@@ -2355,9 +2593,15 @@ function _growth_shortest_path_astar_compact!(
         max_anchor_gap_cm::Float64=Inf,
         collision_state::Union{Nothing,GrowthCollisionState}=nothing,
         routing_cache::Union{Nothing,GrowthRoutingCache}=nothing,
+        source_cache::Union{Nothing,Base.RefValue{Any}}=nothing,
         external_collision_obstacles=(),
         additional_edge_clearance=(edge_start, edge_stop) -> true,
-        allow_route_failure_cache::Bool=false)
+        allow_route_failure_cache::Bool=false,
+        diagnostic_ref=nothing)
+    report(detail) = begin
+        diagnostic_ref === nothing || (diagnostic_ref[] = detail)
+        nothing
+    end
     state = collision_state === nothing ? GrowthCollisionState(tree) : collision_state
     length(state.obstacle_radii_cm) == length(tree.segment_start) ||
         error("growth collision state is stale")
@@ -2365,21 +2609,58 @@ function _growth_shortest_path_astar_compact!(
     isfinite(candidate_radius_cm) && candidate_radius_cm > 0.0 || error(
         "growth route candidate radius must be finite and positive")
     maximum_obstacle_radius_cm = state.maximum_obstacle_radius_cm
-    sources = _growth_free_graph_sources(
-        graph, domain, tree, segment_index, anchor, candidate_radius_cm,
-        obstacle_radii_cm, maximum_obstacle_radius_cm,
-        state.maximum_xcat_radius_cm;
+    source_contract = (
+        anchor=anchor,
+        candidate_radius_cm=candidate_radius_cm,
         max_anchor_gap_cm=max_anchor_gap_cm,
-        sgrid=sgrid,
-        collision_state=state,
-        routing_cache=routing_cache,
-        external_collision_obstacles=external_collision_obstacles)
-    filter!(source -> additional_edge_clearance(
-        anchor.point, graph.points[source]), sources)
-    isempty(sources) && return Int[]
-    source_connector_costs_cm =
-        [norm(graph.points[source] - anchor.point) for source in sources]
-    return _growth_shortest_path_astar_lazy_compact!(
+        tree_segment_count=length(tree.segment_start),
+        graph_node_count=length(graph.points),
+    )
+    cached_sources = source_cache === nothing ? nothing : source_cache[]
+    if cached_sources !== nothing &&
+            cached_sources.contract != source_contract
+        error("growth graph-source cache was reused under a different route contract")
+    end
+    if cached_sources === nothing
+        source_diagnostic = Ref{Any}(nothing)
+        sources = _growth_free_graph_sources(
+            graph, domain, tree, segment_index, anchor, candidate_radius_cm,
+            obstacle_radii_cm, maximum_obstacle_radius_cm,
+            state.maximum_xcat_radius_cm;
+            max_anchor_gap_cm=max_anchor_gap_cm,
+            sgrid=sgrid,
+            collision_state=state,
+            routing_cache=routing_cache,
+            external_collision_obstacles=external_collision_obstacles,
+            additional_edge_clearance=additional_edge_clearance,
+            diagnostic_ref=source_diagnostic)
+        source_connector_costs_cm =
+            [norm(graph.points[source] - anchor.point) for source in sources]
+        source_cache === nothing || (source_cache[] = (
+            contract=source_contract,
+            sources=sources,
+            connector_costs_cm=source_connector_costs_cm,
+            diagnostic=source_diagnostic[],
+        ))
+    else
+        sources = cached_sources.sources
+        source_connector_costs_cm = cached_sources.connector_costs_cm
+        source_diagnostic = Ref{Any}(get(
+            cached_sources, :diagnostic, nothing))
+    end
+    if isempty(sources)
+        report((
+            reason=:no_free_graph_sources,
+            anchor=anchor,
+            candidate_radius_cm=candidate_radius_cm,
+            tree_segment_count=length(tree.segment_start),
+            source_search=source_diagnostic[],
+        ))
+        return Int[]
+    end
+    blocked_before = routing_cache === nothing ? 0 :
+        length(routing_cache.blocked_edges)
+    path = _growth_shortest_path_astar_lazy_compact!(
         workspace, graph, sources, target_index, tree, segment_index,
         candidate_radius_cm, obstacle_radii_cm, maximum_obstacle_radius_cm;
         turn_penalty=turn_penalty,
@@ -2390,6 +2671,18 @@ function _growth_shortest_path_astar_compact!(
         external_collision_obstacles=external_collision_obstacles,
         additional_edge_clearance=additional_edge_clearance,
         allow_route_failure_cache=allow_route_failure_cache)
+    blocked_after = routing_cache === nothing ? 0 :
+        length(routing_cache.blocked_edges)
+    report((
+        reason=isempty(path) ? :no_graph_path_after_exact_clearance : :ready,
+        source_count=length(sources),
+        target_index=target_index,
+        blocked_edges_before=blocked_before,
+        blocked_edges_after=blocked_after,
+        newly_blocked_edges=blocked_after - blocked_before,
+        path_node_count=length(path),
+    ))
+    return path
 end
 
 @inline _growth_undirected_graph_edge(u::Int, v::Int) =
@@ -3565,7 +3858,7 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         dir = dirname(progress_csv)
         !isempty(dir) && mkpath(dir)
         open(progress_csv, "w") do io
-            println(io, "round,round_seconds,total_added,global_p95_cm,global_max_cm,unclaimed_targets,per_tree_added,per_tree_p95,territory_counts,stall_rounds,stall_reference_p95_cm,stall_observed_improvement_cm,stall_required_improvement_cm,hydraulic_rejected,new_branch_resistance_rel_p95,terminal_path_resistance_rel_p95,branch_cap_total,branch_cap_unfilled,route_astar_calls,route_astar_seconds,route_path_edges_checked,route_newly_blocked_edges,route_reroutes,route_cached_blocked_edges,gpu_collision_screen_calls,gpu_collision_pairs,gpu_collision_seconds,gpu_collision_candidate_seconds,gpu_collision_confirmed_edges,gpu_collision_certified_edges,target_incident_prefetches,target_edges_prefetched,target_cutoffs,cpu_clearance_checks,cpu_clearance_seconds,source_cpu_calls,source_cpu_seconds,source_gpu_calls,source_gpu_seconds,source_gpu_certified_queries,source_gpu_cpu_fallback_queries,source_gpu_preferred_trees,source_gpu_trial_rejected_trees,growth_prepare_seconds,growth_commit_seconds,predicted_terminal_count,minimum_predicted_terminals_for_coverage_stop,maximum_nearest_terminal_load_for_coverage_stop,nearest_terminal_load_minimum,nearest_terminal_load_maximum,nearest_terminal_empty_count,nearest_terminal_overloaded_count,nearest_terminal_overload_excess_targets,nearest_terminal_capacity_ready,nearest_terminal_capacity_backend,nearest_terminal_capacity_seconds,coverage_goal_reached,coverage_stop_ready")
+            println(io, "round,round_seconds,total_added,global_p95_cm,global_max_cm,unclaimed_targets,per_tree_added,per_tree_p95,territory_counts,stall_rounds,stall_reference_p95_cm,stall_observed_improvement_cm,stall_required_improvement_cm,hydraulic_rejected,new_branch_resistance_rel_p95,terminal_path_resistance_rel_p95,branch_cap_total,branch_cap_unfilled,route_astar_calls,route_astar_seconds,route_gpu_field_calls,route_gpu_field_seconds,route_gpu_field_certified_calls,route_path_edges_checked,route_newly_blocked_edges,route_reroutes,route_cached_blocked_edges,gpu_collision_screen_calls,gpu_collision_pairs,gpu_collision_seconds,gpu_collision_candidate_seconds,gpu_collision_confirmed_edges,gpu_collision_certified_edges,target_incident_prefetches,target_edges_prefetched,target_cutoffs,cpu_clearance_checks,cpu_clearance_seconds,source_cpu_calls,source_cpu_seconds,source_gpu_calls,source_gpu_seconds,source_gpu_certified_queries,source_gpu_cpu_fallback_queries,source_gpu_preferred_trees,source_gpu_trial_rejected_trees,growth_prepare_seconds,growth_commit_seconds,predicted_terminal_count,minimum_predicted_terminals_for_coverage_stop,maximum_nearest_terminal_load_for_coverage_stop,nearest_terminal_load_minimum,nearest_terminal_load_maximum,nearest_terminal_empty_count,nearest_terminal_overloaded_count,nearest_terminal_overload_excess_targets,nearest_terminal_capacity_ready,nearest_terminal_capacity_backend,nearest_terminal_capacity_seconds,coverage_goal_reached,coverage_stop_ready")
         end
     end
     branch_caps = Dict{String, Int}()
@@ -4616,7 +4909,7 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
             fresh_frontier_msg = round_newly_covered_frontiers_skipped > 0 ?
                 " newly_covered_skipped=$(round_newly_covered_frontiers_skipped)" : ""
             timing_msg = " timings=[frontier=$(round(round_frontier_seconds; digits=2))s growth=$(round(round_growth_seconds; digits=2))s prepare=$(round(round_growth_prepare_seconds; digits=2))s commit=$(round(round_growth_commit_seconds; digits=2))s distance=$(round(round_distance_seconds; digits=2))s floor=$(round(round_floor_seconds; digits=2))s stats=$(round(round_stats_seconds; digits=2))s]"
-            routing_msg = " routing=[astar=$(routing_counters.astar_calls) astar_s=$(round(routing_counters.astar_seconds; digits=2)) astar_budget=$(routing_counters.astar_budget_exhaustions) bidirectional=$(routing_counters.bidirectional_fallbacks) edge_checks=$(routing_counters.path_edges_checked) new_blocked=$(routing_counters.newly_blocked_edges) reroutes=$(routing_counters.reroutes) cached_blocked=$(routing_counters.cached_blocked_edges) gpu_calls=$(routing_counters.gpu_screen_calls) gpu_pairs=$(routing_counters.gpu_screen_pairs) gpu_s=$(round(routing_counters.gpu_screen_seconds; digits=2)) gpu_candidates_s=$(round(routing_counters.gpu_candidate_seconds; digits=2)) gpu_confirmed=$(routing_counters.gpu_confirmed_edges) gpu_certified=$(routing_counters.gpu_certified_edges) target_prefetch=$(routing_counters.target_incident_prefetches) target_edges=$(routing_counters.target_edges_prefetched) target_cutoffs=$(routing_counters.target_cutoffs) cpu_clearance=$(routing_counters.cpu_clearance_checks) cpu_clearance_s=$(round(routing_counters.cpu_clearance_seconds; digits=2))]"
+            routing_msg = " routing=[astar=$(routing_counters.astar_calls) astar_s=$(round(routing_counters.astar_seconds; digits=2)) route_fields=$(routing_counters.gpu_route_field_calls) route_field_s=$(round(routing_counters.gpu_route_field_seconds; digits=2)) route_field_certified=$(routing_counters.gpu_route_field_certified_calls) astar_budget=$(routing_counters.astar_budget_exhaustions) bidirectional=$(routing_counters.bidirectional_fallbacks) edge_checks=$(routing_counters.path_edges_checked) new_blocked=$(routing_counters.newly_blocked_edges) reroutes=$(routing_counters.reroutes) cached_blocked=$(routing_counters.cached_blocked_edges) gpu_calls=$(routing_counters.gpu_screen_calls) gpu_pairs=$(routing_counters.gpu_screen_pairs) gpu_s=$(round(routing_counters.gpu_screen_seconds; digits=2)) gpu_candidates_s=$(round(routing_counters.gpu_candidate_seconds; digits=2)) gpu_confirmed=$(routing_counters.gpu_confirmed_edges) gpu_certified=$(routing_counters.gpu_certified_edges) target_prefetch=$(routing_counters.target_incident_prefetches) target_edges=$(routing_counters.target_edges_prefetched) target_cutoffs=$(routing_counters.target_cutoffs) cpu_clearance=$(routing_counters.cpu_clearance_checks) cpu_clearance_s=$(round(routing_counters.cpu_clearance_seconds; digits=2))]"
             source_msg = " sources=[cpu_calls=$(source_counters.cpu_calls) cpu_s=$(round(source_counters.cpu_seconds; digits=2)) gpu_calls=$(source_counters.gpu_calls) gpu_s=$(round(source_counters.gpu_seconds; digits=2)) certified=$(source_counters.gpu_certified_queries) cpu_fallback=$(source_counters.gpu_cpu_fallback_queries) gpu_preferred_trees=$(source_counters.gpu_preferred_trees) gpu_trial_rejected_trees=$(source_counters.gpu_trial_rejected_trees)]"
             terminal_capacity_msg = minimum_predicted_terminals_for_coverage_stop > 0 ?
                 " terminal_capacity=$(current_predicted_terminal_count)/$(minimum_predicted_terminals_for_coverage_stop)" : ""
@@ -4646,6 +4939,9 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
                         sum(max(branch_caps[name] - total_added[name], 0) for name in branch_names),
                         routing_counters.astar_calls,
                         routing_counters.astar_seconds,
+                        routing_counters.gpu_route_field_calls,
+                        routing_counters.gpu_route_field_seconds,
+                        routing_counters.gpu_route_field_certified_calls,
                         routing_counters.path_edges_checked,
                         routing_counters.newly_blocked_edges,
                         routing_counters.reroutes,
@@ -4998,6 +5294,11 @@ function grow_trees_mcp!(trees::Dict{String, GrowthTree}, domain;
         gpu_collision_fallbacks=collision_gpu_totals.fallbacks,
         route_astar_calls=routing_totals.astar_calls,
         route_astar_seconds=routing_totals.astar_nanoseconds / 1.0e9,
+        route_gpu_field_calls=routing_totals.gpu_route_field_calls,
+        route_gpu_field_seconds=
+            routing_totals.gpu_route_field_nanoseconds / 1.0e9,
+        route_gpu_field_certified_calls=
+            routing_totals.gpu_route_field_certified_calls,
         route_path_edges_checked=routing_totals.path_edges_checked,
         route_newly_blocked_edges=routing_totals.newly_blocked_edges,
         route_reroutes=routing_totals.reroutes,

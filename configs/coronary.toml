@@ -112,6 +112,7 @@ use_astar_routing = true
 snap_terminal_to_target = true
 max_terminal_snap_cm = 0.15
 max_anchor_gap_cm = 0.0
+anchor_gap_discretization_margin = "voxel_half_diagonal"
 frontier_candidate_factor = 32
 precompute_target_graph_indices = true
 min_graph_largest_component_fraction = 1.0

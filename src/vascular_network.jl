@@ -156,7 +156,10 @@ function plan_perfusion_beds(
         fixed_collision_obstacles=(),
         audit_same_network_separation::Bool=true,
         reject_infeasible_candidates::Bool=false,
-        maximum_accepted_beds::Int=size(centers_cm, 1))
+        maximum_accepted_beds::Int=size(centers_cm, 1),
+        use_gpu::Bool=false,
+        gpu_device_count::Int=1,
+        center_minimum_separation_cm::Union{Nothing, Float64}=nothing)
     size(centers_cm, 2) == 3 || error(
         "perfusion-bed centers must have three coordinate columns")
     all(isfinite, centers_cm) || error(
@@ -177,6 +180,12 @@ function plan_perfusion_beds(
         "perfusion-bed angular candidate count must be at least four")
     1 <= maximum_accepted_beds <= size(centers_cm, 1) || error(
         "maximum accepted beds must be positive and no larger than the candidate count")
+    gpu_device_count == 1 || error(
+        "perfusion-bed planning requires exactly one visible GPU")
+    center_minimum_separation_cm === nothing ||
+        (isfinite(center_minimum_separation_cm) &&
+         center_minimum_separation_cm > 0.0) || error(
+        "center minimum-separation certificate must be finite and positive")
 
     candidate_count = size(centers_cm, 1)
     candidate_traversal = reject_infeasible_candidates ?
@@ -189,50 +198,22 @@ function plan_perfusion_beds(
     rejected_candidate_indices = Int[]
     separation_cm = 0.5 * arterial_terminal_diameter_cm +
         0.5 * venous_terminal_diameter_cm + minimum_exchange_gap_cm
+    candidate_plan = _plan_perfusion_bed_candidates(
+        domain, centers_cm;
+        separation_cm=separation_cm,
+        arterial_terminal_radius_cm=
+            0.5 * arterial_terminal_diameter_cm,
+        venous_terminal_radius_cm=0.5 * venous_terminal_diameter_cm,
+        angular_candidates=angular_candidates,
+        fixed_collision_obstacles=fixed_collision_obstacles,
+        use_gpu=use_gpu,
+        gpu_device_count=gpu_device_count)
     for candidate_index in candidate_traversal.order
         length(beds) == maximum_accepted_beds && break
         center = SVector(
             centers_cm[candidate_index, 1], centers_cm[candidate_index, 2],
             centers_cm[candidate_index, 3])
-        point_in_domain(domain, center) || error(
-            "perfusion-bed candidate $(candidate_index) lies outside the construction domain")
-        normal = _perfusion_local_wall_normal(domain, center)
-        tangent_one, tangent_two = _perfusion_tangent_basis(normal)
-        coordinate_scale_cm = max(maximum(abs, center), separation_cm, 1.0)
-        # Each endpoint is formed by one scaled vector addition to a much
-        # larger world coordinate. Inflate the intended separation by a
-        # coordinate-scale roundoff bound so finite precision can never shrink
-        # the physical radius-sum-plus-gap requirement.
-        separation_roundoff_guard_cm = 128eps(coordinate_scale_cm)
-        placed_half_separation_cm = 0.5 * (
-            separation_cm + separation_roundoff_guard_cm)
-        arterial = center
-        venous = center
-        found = false
-        for orientation_index in 0:(angular_candidates - 1)
-            angle = 2pi * orientation_index / angular_candidates
-            direction = cos(angle) * tangent_one + sin(angle) * tangent_two
-            proposed_arterial =
-                center - placed_half_separation_cm * direction
-            proposed_venous = center + placed_half_separation_cm * direction
-            point_in_domain(domain, proposed_arterial) || continue
-            point_in_domain(domain, proposed_venous) || continue
-            _segment_stays_in_voxel_domain(
-                domain, proposed_arterial, proposed_venous) || continue
-            isempty(_growth_point_external_tree_collisions(
-                proposed_arterial,
-                0.5 * arterial_terminal_diameter_cm,
-                fixed_collision_obstacles)) || continue
-            isempty(_growth_point_external_tree_collisions(
-                proposed_venous,
-                0.5 * venous_terminal_diameter_cm,
-                fixed_collision_obstacles)) || continue
-            arterial = proposed_arterial
-            venous = proposed_venous
-            found = true
-            break
-        end
-        if !found
+        if !candidate_plan.feasible[candidate_index]
             if reject_infeasible_candidates
                 push!(rejected_candidate_indices, candidate_index)
                 continue
@@ -240,6 +221,15 @@ function plan_perfusion_beds(
             error("no bounded tangent orientation keeps perfusion bed " *
                   "candidate $(candidate_index) in myocardium")
         end
+        arterial = SVector{3, Float64}(
+            candidate_plan.arterial_points_cm[candidate_index, 1],
+            candidate_plan.arterial_points_cm[candidate_index, 2],
+            candidate_plan.arterial_points_cm[candidate_index, 3])
+        venous = SVector{3, Float64}(
+            candidate_plan.venous_points_cm[candidate_index, 1],
+            candidate_plan.venous_points_cm[candidate_index, 2],
+            candidate_plan.venous_points_cm[candidate_index, 3])
+        coordinate_scale_cm = max(maximum(abs, center), separation_cm, 1.0)
         realized_separation_cm = norm(venous - arterial)
         roundoff_allowance_cm = 32eps(coordinate_scale_cm)
         realized_separation_cm + roundoff_allowance_cm >= separation_cm ||
@@ -258,12 +248,69 @@ function plan_perfusion_beds(
         "beds were feasible in $(candidate_count) deterministic candidates")
     bed_count = length(beds)
 
-    arterial_minimum = bed_count <= 1 ?
-        (distance_cm=Inf, first_site=1, second_site=0) :
-        _minimum_site_separation(arterial_points)
-    venous_minimum = bed_count <= 1 ?
-        (distance_cm=Inf, first_site=1, second_site=0) :
-        _minimum_site_separation(venous_points)
+    certified_center_bound = center_minimum_separation_cm !== nothing &&
+        bed_count > 1
+    maximum_endpoint_offset_cm = 0.0
+    minimum_paired_separation_cm = Inf
+    if certified_center_bound
+        coordinate_scale_cm = max(maximum(abs, arterial_points; init=1.0),
+            maximum(abs, venous_points; init=1.0), 1.0)
+        for bed in 1:bed_count
+            center = SVector{3, Float64}(
+                centers_cm[accepted_candidate_indices[bed], 1],
+                centers_cm[accepted_candidate_indices[bed], 2],
+                centers_cm[accepted_candidate_indices[bed], 3])
+            arterial = SVector{3, Float64}(
+                arterial_points[bed, 1], arterial_points[bed, 2],
+                arterial_points[bed, 3])
+            venous = SVector{3, Float64}(
+                venous_points[bed, 1], venous_points[bed, 2],
+                venous_points[bed, 3])
+            maximum_endpoint_offset_cm = max(
+                maximum_endpoint_offset_cm,
+                norm(arterial - center), norm(venous - center))
+            minimum_paired_separation_cm = min(
+                minimum_paired_separation_cm, norm(venous - arterial))
+        end
+        offset_upper_cm = maximum_endpoint_offset_cm *
+            (1.0 + 256eps(Float64)) + 256eps(coordinate_scale_cm)
+        triangle_roundoff_guard_cm = 256eps(coordinate_scale_cm)
+        unmatched_endpoint_lower_bound_cm = max(
+            center_minimum_separation_cm - 2.0 * offset_upper_cm -
+                triangle_roundoff_guard_cm,
+            0.0)
+        paired_lower_bound_cm = max(
+            minimum_paired_separation_cm - triangle_roundoff_guard_cm,
+            0.0)
+        arterial_minimum = (
+            distance_cm=unmatched_endpoint_lower_bound_cm,
+            first_site=0,
+            second_site=0,
+            value_kind=:certified_triangle_inequality_lower_bound)
+        venous_minimum = arterial_minimum
+        cross_minimum_distance_cm = min(
+            unmatched_endpoint_lower_bound_cm, paired_lower_bound_cm)
+        arterial_cross_site = 0
+        venous_cross_site = 0
+    else
+        arterial_minimum = bed_count <= 1 ?
+            (distance_cm=Inf, first_site=1, second_site=0,
+             value_kind=:exact) :
+            merge(_minimum_site_separation(arterial_points),
+                (value_kind=:exact,))
+        venous_minimum = bed_count <= 1 ?
+            (distance_cm=Inf, first_site=1, second_site=0,
+             value_kind=:exact) :
+            merge(_minimum_site_separation(venous_points),
+                (value_kind=:exact,))
+        cross_partition = _exact_nearest_site_partition_cpu(
+            arterial_points, venous_points)
+        cross_minimum_distance2, arterial_cross_site = findmin(
+            cross_partition.distances2)
+        venous_cross_site = Int(
+            cross_partition.owners[arterial_cross_site])
+        cross_minimum_distance_cm = sqrt(cross_minimum_distance2)
+    end
     if audit_same_network_separation
         arterial_minimum.distance_cm >= arterial_terminal_diameter_cm *
             (1.0 - 1.0e-9) || error(
@@ -274,12 +321,6 @@ function plan_perfusion_beds(
             "venous bed endpoints $(venous_minimum.first_site) and " *
             "$(venous_minimum.second_site) violate terminal capsule clearance")
     end
-    cross_partition = _exact_nearest_site_partition_cpu(
-        arterial_points, venous_points)
-    cross_minimum_distance2, arterial_cross_site = findmin(
-        cross_partition.distances2)
-    venous_cross_site = Int(cross_partition.owners[arterial_cross_site])
-    cross_minimum_distance_cm = sqrt(cross_minimum_distance2)
     cross_clearance_cm = 0.5 * arterial_terminal_diameter_cm +
         0.5 * venous_terminal_diameter_cm
     cross_minimum_distance_cm >= cross_clearance_cm * (1.0 - 1.0e-9) ||
@@ -305,6 +346,13 @@ function plan_perfusion_beds(
         candidate_order_policy=reject_infeasible_candidates ?
             :systematic_coprime_stride : :input_order,
         candidate_order_stride=candidate_traversal.stride,
+        candidate_planning_audit=candidate_plan.audit,
+        site_separation_audit_method=certified_center_bound ?
+            :bcc_center_separation_triangle_inequality_certificate :
+            :exact_endpoint_nearest_neighbor,
+        source_center_minimum_separation_cm=
+            center_minimum_separation_cm,
+        maximum_endpoint_offset_cm=maximum_endpoint_offset_cm,
     )
 end
 
@@ -356,6 +404,64 @@ function _vascular_owned_points(points_cm::Matrix{Float64}, owners,
 end
 
 """
+Assign independent coverage quadrature to the owner of its exact nearest
+prescribed bed center.
+
+Construction ownership may be capacity constrained.  Repartitioning audit
+points directly from the fixed XCAT trunks would define a second, inconsistent
+territory boundary and could audit a tree against tissue assigned to another
+root.  Nearest-bed inheritance instead extends the already accepted discrete
+territory into a Voronoi quadrature without moving a bed or changing capacity.
+"""
+function _inherit_coverage_ownership_from_beds(
+        audit_points_cm::Matrix{Float64}, bed_centers_cm::Matrix{Float64},
+        bed_owners::AbstractVector{<:Integer},
+        names::AbstractVector{<:AbstractString})
+    length(bed_owners) == size(bed_centers_cm, 1) || error(
+        "bed ownership must match the prescribed bed-center count")
+    tree_count = length(names)
+    tree_count > 0 || error(
+        "coverage ownership inheritance requires at least one tree")
+    all(owner -> 1 <= owner <= tree_count, bed_owners) || error(
+        "bed ownership contains an invalid tree index")
+    nearest_bed = _exact_nearest_site_partition_cpu(
+        audit_points_cm, bed_centers_cm)
+    owners = Vector{Int32}(undef, size(audit_points_cm, 1))
+    counts = zeros(Int, tree_count)
+    @inbounds for point in eachindex(owners)
+        owner = Int(bed_owners[Int(nearest_bed.owners[point])])
+        owners[point] = Int32(owner)
+        counts[owner] += 1
+    end
+    sum(counts) == length(owners) || error(
+        "inherited coverage ownership did not conserve audit points")
+    audits = Vector{NamedTuple}(undef, tree_count)
+    for tree in 1:tree_count
+        distances_cm = Float64[
+            sqrt(nearest_bed.distances2[point])
+            for point in eachindex(owners) if owners[point] == tree]
+        isempty(distances_cm) && error(
+            "nearest-bed audit inheritance left tree $(names[tree]) without coverage points")
+        quantiles = Statistics.quantile!(distances_cm, [0.50, 0.95])
+        audits[tree] = (
+            name=String(names[tree]),
+            points=counts[tree],
+            fraction=counts[tree] / length(owners),
+            p50_distance_to_bed_cm=quantiles[1],
+            p95_distance_to_bed_cm=quantiles[2],
+            max_distance_to_bed_cm=maximum(distances_cm))
+    end
+    return (
+        owners=owners,
+        counts=counts,
+        audits=audits,
+        nearest_bed_indices=nearest_bed.owners,
+        nearest_bed_distances2_cm2=nearest_bed.distances2,
+        assignment_policy=:exact_nearest_bed_owner_inheritance,
+        backend=nearest_bed.backend)
+end
+
+"""
     grow_coupled_vascular_networks!(arteries, veins, domain; ...)
 
 Construct arterial and venous trees from one predeclared perfusion-bed plan.
@@ -376,6 +482,9 @@ function grow_coupled_vascular_networks!(
         coverage_audit_points_cm::Union{Nothing, Matrix{Float64}}=nothing,
         arterial_weights::Dict{String, Float64}=Dict{String, Float64}(),
         venous_weights::Dict{String, Float64}=Dict{String, Float64}(),
+        arterial_target_counts::Union{Nothing, Vector{Int}}=nothing,
+        venous_target_counts::Union{Nothing, Vector{Int}}=nothing,
+        use_gpu_for_partition::Bool=false,
         graph_neighbors::Int=26,
         route_shell_balance_weight::Float64=0.0,
         gamma::Float64=3.0,
@@ -385,17 +494,30 @@ function grow_coupled_vascular_networks!(
         max_path_nodes::Int=64,
         smooth_passes::Int=0,
         spline_density::Int=1,
+        self_clearance_conflict_state_limit::Int=256,
         target_p95_distance_cm::Float64=Inf,
         target_max_distance_cm::Float64=Inf,
         max_anchor_gap_cm::Float64=Inf,
         max_terminal_snap_cm::Float64=Inf,
         use_gpu::Bool=gpu_available(),
         gpu_device_count::Int=1,
+        partition_gpu_device_count::Int=gpu_device_count,
         speculative_batch_size::Int=1,
+        route_worker_count::Int=0,
+        route_workspace_memory_budget_mb::Int=4096,
+        hierarchy_partition_method::Symbol=:pca_median,
+        descendant_construction_backend::Symbol=:serial_speculative,
+        global_reroute_wave_limit::Int=64,
         gpu_collision_min_pairs::Int=512,
         root_anchor_candidate_count::Int=16,
+        root_ingress_portals_per_anchor::Int=4,
+        root_assignment_maximum_relative_gap_ppm::Int=0,
+        root_assignment_neighborhood_passes::Int=2,
+        root_assignment_neighborhood_node_limit::Int=65_536,
+        root_assignment_global_node_limit::Int=500_000,
         bifurcation_search_hops::Int=4,
         bifurcation_candidate_count::Int=64,
+        fixed_segment_flow_policy::Symbol=:hard_murray_capacity,
         route_graph_require_six_face_connectivity::Bool=false,
         route_graph_connectivity_block_size::Int=0,
         route_graph_cache_path::Union{Nothing, AbstractString}=nothing,
@@ -449,16 +571,24 @@ function grow_coupled_vascular_networks!(
         "coupled coverage-audit points must be finite")
     arterial_partition = partition_demand_points_by_tree(
         arterial_trees, centers_cm;
-        weights=arterial_weight_vector, names=arterial_names)
+        weights=arterial_weight_vector, names=arterial_names,
+        target_counts=arterial_target_counts,
+        use_gpu=use_gpu_for_partition &&
+            arterial_target_counts !== nothing,
+        gpu_device_count=partition_gpu_device_count)
     venous_partition = partition_demand_points_by_tree(
         venous_trees, centers_cm;
-        weights=venous_weight_vector, names=venous_names)
-    arterial_audit_partition = partition_demand_points_by_tree(
-        arterial_trees, audit_points_cm;
-        weights=arterial_weight_vector, names=arterial_names)
-    venous_audit_partition = partition_demand_points_by_tree(
-        venous_trees, audit_points_cm;
-        weights=venous_weight_vector, names=venous_names)
+        weights=venous_weight_vector, names=venous_names,
+        target_counts=venous_target_counts,
+        use_gpu=use_gpu_for_partition &&
+            venous_target_counts !== nothing,
+        gpu_device_count=partition_gpu_device_count)
+    arterial_audit_partition = _inherit_coverage_ownership_from_beds(
+        audit_points_cm, centers_cm, arterial_partition.owners,
+        arterial_names)
+    venous_audit_partition = _inherit_coverage_ownership_from_beds(
+        audit_points_cm, centers_cm, venous_partition.owners,
+        venous_names)
     assigned_beds = assign_perfusion_bed_networks(
         beds, arterial_partition.owners, arterial_names,
         venous_partition.owners, venous_names)
@@ -467,9 +597,19 @@ function grow_coupled_vascular_networks!(
         [arterial_networks[name] for name in arterial_names],
         [venous_networks[name] for name in venous_names])
     function reserved_outlets_for(current_name::String)
-        maximum_count = 2 * length(beds)
-        points_cm = Matrix{Float64}(undef, maximum_count, 3)
-        radii_cm = Vector{Float64}(undef, maximum_count)
+        # Count first and allocate exactly.  At production resolution the old
+        # two-bed-endpoint upper bound transiently allocated hundreds of MiB
+        # per network and then copied it, even when much of that buffer was the
+        # current network's exempt outlets.
+        reserved_count = 0
+        for site in eachindex(beds)
+            arterial_name = arterial_names[Int(arterial_partition.owners[site])]
+            venous_name = venous_names[Int(venous_partition.owners[site])]
+            reserved_count += arterial_name == current_name ? 0 : 1
+            reserved_count += venous_name == current_name ? 0 : 1
+        end
+        points_cm = Matrix{Float64}(undef, reserved_count, 3)
+        radii_cm = Vector{Float64}(undef, reserved_count)
         count = 0
         for site in eachindex(beds)
             arterial_owner = Int(arterial_partition.owners[site])
@@ -489,10 +629,9 @@ function grow_coupled_vascular_networks!(
                     0.5 * venous_trees[venous_owner].terminal_diameter_cm
             end
         end
-        return (
-            points_cm=copy(points_cm[1:count, :]),
-            radii_cm=copy(radii_cm[1:count]),
-        )
+        count == reserved_count || error(
+            "reserved-outlet exact allocation count changed while filling")
+        return (points_cm=points_cm, radii_cm=radii_cm)
     end
     results = Dict{String, Any}()
     function construct_role!(role::Symbol, names::Vector{String}, networks,
@@ -534,6 +673,8 @@ function grow_coupled_vascular_networks!(
                 max_path_nodes=max_path_nodes,
                 smooth_passes=smooth_passes,
                 spline_density=spline_density,
+                self_clearance_conflict_state_limit=
+                    self_clearance_conflict_state_limit,
                 target_p95_distance_cm=target_p95_distance_cm,
                 target_max_distance_cm=target_max_distance_cm,
                 max_anchor_gap_cm=max_anchor_gap_cm,
@@ -541,13 +682,31 @@ function grow_coupled_vascular_networks!(
                 use_gpu=use_gpu,
                 gpu_device_count=gpu_device_count,
                 speculative_batch_size=speculative_batch_size,
+                route_worker_count=route_worker_count,
+                route_workspace_memory_budget_mb=
+                    route_workspace_memory_budget_mb,
+                hierarchy_partition_method=hierarchy_partition_method,
+                descendant_construction_backend=
+                    descendant_construction_backend,
+                global_reroute_wave_limit=global_reroute_wave_limit,
                 gpu_collision_min_pairs=gpu_collision_min_pairs,
                 external_collision_obstacles=external_obstacles,
                 reserved_outlet_points_cm=reserved_outlets.points_cm,
                 reserved_outlet_radii_cm=reserved_outlets.radii_cm,
                 root_anchor_candidate_count=root_anchor_candidate_count,
+                root_ingress_portals_per_anchor=
+                    root_ingress_portals_per_anchor,
+                root_assignment_maximum_relative_gap_ppm=
+                    root_assignment_maximum_relative_gap_ppm,
+                root_assignment_neighborhood_passes=
+                    root_assignment_neighborhood_passes,
+                root_assignment_neighborhood_node_limit=
+                    root_assignment_neighborhood_node_limit,
+                root_assignment_global_node_limit=
+                    root_assignment_global_node_limit,
                 bifurcation_search_hops=bifurcation_search_hops,
                 bifurcation_candidate_count=bifurcation_candidate_count,
+                fixed_segment_flow_policy=fixed_segment_flow_policy,
                 route_graph_require_six_face_connectivity=
                     route_graph_require_six_face_connectivity,
                 route_graph_connectivity_block_size=
@@ -702,4 +861,57 @@ function write_perfusion_bed_csv(path::AbstractString,
         end
     end
     return path
+end
+
+"""Read the package's strict, comma-free perfusion-bed interchange format."""
+function read_perfusion_bed_csv(path::AbstractString)
+    isfile(path) || error("perfusion-bed CSV does not exist: $(path)")
+    lines = readlines(path)
+    isempty(lines) && error("perfusion-bed CSV is empty")
+    expected_header =
+        "bed_id,center_x_cm,center_y_cm,center_z_cm," *
+        "arterial_x_cm,arterial_y_cm,arterial_z_cm," *
+        "venous_x_cm,venous_y_cm,venous_z_cm,tissue_weight," *
+        "arterial_network,venous_network,exchange_model"
+    lines[1] == expected_header || error(
+        "perfusion-bed CSV header does not match the supported schema")
+    beds = Vector{PerfusionBed}(undef, length(lines) - 1)
+    for position in eachindex(beds)
+        fields = split(lines[position + 1], ','; keepempty=true)
+        length(fields) == 14 || error(
+            "perfusion-bed row $(position) does not contain 14 fields")
+        bed_id = tryparse(Int, fields[1])
+        bed_id == position || error(
+            "perfusion-bed ids must be dense and ordered")
+        numeric = Vector{Float64}(undef, 10)
+        for field in 2:11
+            parsed = tryparse(Float64, fields[field])
+            parsed === nothing && error(
+                "perfusion-bed row $(position) has a nonnumeric field")
+            numeric[field - 1] = parsed
+        end
+        all(isfinite, numeric) || error(
+            "perfusion-bed row $(position) contains nonfinite values")
+        numeric[10] > 0.0 || error(
+            "perfusion-bed row $(position) has nonpositive tissue weight")
+        arterial_network = String(fields[12])
+        venous_network = String(fields[13])
+        isempty(arterial_network) && error(
+            "perfusion-bed row $(position) has no arterial network")
+        isempty(venous_network) && error(
+            "perfusion-bed row $(position) has no venous network")
+        exchange_model = Symbol(fields[14])
+        exchange_model === :lumped_microvascular_exchange || error(
+            "perfusion-bed row $(position) has an unsupported exchange model")
+        beds[position] = PerfusionBed(
+            bed_id::Int,
+            SVector(numeric[1], numeric[2], numeric[3]),
+            SVector(numeric[4], numeric[5], numeric[6]),
+            SVector(numeric[7], numeric[8], numeric[9]),
+            numeric[10], arterial_network, venous_network,
+            exchange_model)
+    end
+    isempty(beds) && error(
+        "perfusion-bed CSV contains no beds")
+    return beds
 end

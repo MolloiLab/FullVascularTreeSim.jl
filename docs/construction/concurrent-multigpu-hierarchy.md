@@ -1,5 +1,10 @@
 # Concurrent Multi-GPU Prospective Hierarchy
 
+> The title describes the portable implementation lineage. On the shared
+> laboratory host the active contract is single-GPU: exactly one immediately
+> checked idle device, fixed PCI-bus ordering, and an exact NVML/CUDA UUID
+> match. No current run may expose every idle GPU.
+
 ## Scope
 
 This document defines the active acceleration method for direct coronary
@@ -13,17 +18,27 @@ The production controls are:
 
 ```toml
 [construction]
-gpu_device_count = 4
+gpu_device_count = 1
 speculative_batch_size = 4096
 gpu_collision_offload = true
 ```
 
-The launcher must expose only GPUs approved by the shared-compute preflight.
-For example, `CUDA_VISIBLE_DEVICES=0,2,3,4` makes those four devices the four
-logical devices seen by Julia. The simulator rejects a requested device count
-larger than the visible set; it does not silently use another shared GPU.
+The implementation can shard work across multiple devices on dedicated
+hardware. The operative shared-machine rule is stricter: the launcher must
+query memory, utilization, and active compute processes, then expose exactly
+one explicitly selected idle GPU (for example, `CUDA_VISIBLE_DEVICES=2`). The
+simulator requires the visible-device count to equal the declared count and
+does not silently use another shared GPU.
 
 ## Compact implicit hierarchy
+
+Demand is first partitioned by the nearest actual fixed XCAT segment, not by
+one label-wide root. This fixed-segment Voronoi source atlas distributes side
+branches along the supplied LAD, LCX, RCA, and venous centerlines. The surface
+label remains provenance and constrains anchor alternatives to the same trunk.
+This avoids redrawing an entire fixed trunk as one large predicted branch and
+keeps side-root caliber invariant when numerical bed resolution changes; see
+`closed-coronary-gpu-architecture-2026-07-28.md` for the derivation.
 
 For one source territory, let `p[1:N]` be one permutation of prescribed bed
 indices. A cluster is represented by
@@ -42,6 +57,23 @@ and copied index vector for every future subtree.
 The hierarchy is streamed: children are materialized only after their parent
 has been accepted. This changes scheduling and memory use, not the equal-demand
 partition equation or the final prescribed bed set.
+
+The fixed-segment root territories are also independent while the accepted
+tree is still the immutable XCAT snapshot. They are planned in concurrent
+lanes. A lane owns a disjoint subset of A* workspaces and counter-local
+collision views; all lanes share the read-only CUDA mirror on the one selected
+shared-host GPU. Each lane writes only to the result slot of its anatomical
+territory. Candidate groups are flattened in original territory and recursive
+left/right order and receive unique serials only after the lanes join. A
+single authorized GPU conservatively screens the exact sparse root-candidate
+pair list. Sampled XCAT endpoint projections become bounded, finite-lumen
+interior ports before routing. Mutable segment/vertex identity is indexed
+independently of geometry; distinct measured-resistance ports on one fixed
+segment may be deterministically rebased, but coincident ports and hard
+fixed-capacity anchors remain directly coupled. Exact CPU-positive conflicts
+undergo proved dominance and arc-consistency reduction. Reduced territory
+components are solved with exact-binary-objective, allocation-free
+MRV/forward-checking search; topology commit remains serial.
 
 ## Speculative preparation and exact commit
 
@@ -83,7 +115,14 @@ C_{ij}=1 \iff
  < (r_e+r_f)(1-\epsilon).
 \]
 
-An exact x-axis AABB sweep avoids testing separated proposal pairs. A
+For each proposal, the CPU computes the union bound of its radius-inflated
+component AABBs. Capsule overlap implies overlap of those boxes on every axis,
+so an x-axis sweep generates a complete sparse candidate-pair list. Shared
+mutable-anchor groups are inserted directly. Contiguous pair shards are
+screened concurrently on the requested visible GPUs; device positives receive
+the exact CPU component test and serial precommit remains authoritative.
+Adjacency uses `O(B+K)` host memory for batch size `B` and broad-phase pair
+count `K`, replacing the former dense `B x B` allocation and host scan. A
 deterministic greedy maximal independent set is selected in original schedule
 order. This is not claimed to be a maximum independent set or a globally
 optimal simultaneous vascular construction.
@@ -124,13 +163,17 @@ Induction over accepted proposals and batches preserves `I`. GPU results are
 absent from the premise that authorizes mutation, so GPU ordering, batching,
 or a conservative false-positive cannot invalidate the proof.
 
-## Four-GPU collision screening
+## GPU collision screening
 
-Each visible CUDA device receives a persistent structure-of-arrays mirror of
+The selected CUDA device receives a persistent structure-of-arrays mirror of
 the current tree. Immutable external artery and vein trees receive equivalent
-mirrors. Concurrent A* candidates are dispatched round-robin across replicas.
-After every serial commit, changed current-tree segments are copied to every
-replica before the next speculative wave starts.
+mirrors. Concurrent A* candidates share that read-only snapshot through a
+serialized device operation queue while CPU exact checks overlap across
+workers. After every serial commit, changed current-tree segments are copied to
+the replica before the next speculative wave starts. On separately authorized
+multi-GPU hardware the same abstraction replicates state and dispatches
+round-robin; that dormant capability is not authorization to occupy additional
+GPUs on the laboratory host.
 
 For a query capsule `q` and obstacle capsule `s`, CUDA evaluates an inflated
 threshold. A device `false` can certify
@@ -212,21 +255,25 @@ infeasible vessel into an accepted one by weakening a physical constraint.
 All local candidate edges are accumulated into contiguous batches. The
 same-tree and external artery/vein broad phases use the replicated CUDA pools;
 concurrent venous proposals dispatch in deterministic round-robin order over
-all four permitted devices. A GPU positive is rechecked by the exact CPU
-predicate, a conservative negative can certify only the broad phase, and the
-chosen path is revalidated on the CPU during serial precommit. The local result
-is cached only across branchpoint alternatives for the same prescribed site
-and immutable speculative snapshot.
+the configured visible devices (one on the shared machine). A GPU positive is
+rechecked by the exact CPU predicate, a conservative negative can certify only
+the broad phase, and the chosen path is revalidated on the CPU during serial
+precommit. The local result is cached only across branchpoint alternatives for
+the same prescribed site and immutable speculative snapshot.
 
 The voxel graph is bounded by `O(prod(2R ./ h + 3))` nodes. The escape hierarchy
 has at most `1 + ceil(log2(R/(2r)))` levels and at most 729 nodes per level
 before clipping. The coarse interface is a finite subset of the fixed global
 graph. The fallback is materialized only after coarse failure, avoiding both a
 whole-heart terminal-scale graph and an unbounded snap-radius retry.
-Checkpoint algorithm version 23 records
-`conforming_edge_stitched_graded_cartesian_escape_v7`; checkpoints created by
-earlier policies fail closed instead of resuming under changed search
-semantics.
+The current checkpoint algorithm version is 45. It records the terminal policy
+`conforming_edge_stitched_graded_cartesian_escape_v7`, bounded adjacent-block
+base-graph policy, joint exact connector conflict-search policy, fixed-segment
+source-atlas and continuous interior-port policy, backend-specific root-exit
+authority, exact sparse root CSP, recursive root-feasibility policy, labelled
+connected-XCAT ingress policy, and sparse device conflict policy. Checkpoints
+made under earlier contracts fail closed rather than resuming under changed
+search semantics.
 
 On 2026-07-27, the initial strict validator compared CPU refinement with four
 consecutive GPU-pool calls. The accepted 512-bed heart run completed all
@@ -320,12 +367,12 @@ numerical policies and cannot share a checkpoint chain.
 
 The checkpoint contract records `gpu_device_count` and
 `speculative_batch_size`. Production reports must include preparation,
-conflict, commit, GPU-pair, deferral, and checkpoint timings. No production ETA
-should be extrapolated from a serial run or a batch too small to use all
-devices.
+conflict, commit, GPU-pair, deferral, and checkpoint timings. A production ETA
+must be derived from runs using the same declared device count as production.
 
-The current variable-radius proposal conflict graph uses the exact CPU sweep.
-GPU work covers the much larger A* edge-versus-current-tree and
-edge-versus-external-network screens. A future GPU proposal broad phase is safe
-only if device negatives are conservative and CPU exact revalidation remains
-the commit authority.
+The variable-radius proposal graph uses an exact CPU AABB sweep followed by
+GPU screening of only the surviving pair list. The run reports broad
+pairs, device-screened pairs, device positives, exact CPU pairs, and accepted
+conflicts. GPU work also covers the larger A* edge-versus-current-tree and
+edge-versus-external-network screens. Device negatives are conservative and
+CPU exact revalidation remains the commit authority.

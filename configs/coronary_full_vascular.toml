@@ -1,7 +1,8 @@
 # Direct coronary arterial-and-venous construction from fixed XCAT trunks.
-# All lengths are centimeters. Predicted terminals are constructed directly at
-# 8 um; no post-construction subdivision, relocation, pruning, or repair is
-# part of this configuration.
+# All lengths are centimeters. Resolved terminals are Murray-equivalent conduit
+# bundles; each closes through an implicit 8 um arteriole/venule and 6.2 um
+# cross-connected capillary territory. No post-construction subdivision,
+# relocation, pruning, or repair is part of this configuration.
 
 [organ]
 name = "coronary_full_vascular"
@@ -81,6 +82,7 @@ murray_transition_diameter_cm = 1.0e9
 max_segment_length_cm = 0.05
 smooth_passes = 0
 spline_density = 1
+self_clearance_conflict_state_limit = 256
 coverage_stride = 1
 graph_stride = 8
 graph_jitter_cm = 0.0
@@ -97,8 +99,11 @@ comparable_diameter_ratio = 2.0
 comparable_length_ratio = 4.0
 optimize_branchpoint = true
 gpu_mode = "required"
-gpu_device_count = 4
+gpu_device_count = 1
 speculative_batch_size = 4096
+route_worker_count = 0               # auto: all Julia threads within memory bound
+route_workspace_memory_budget_mb = 8192
+hierarchy_partition_method = "balanced_morton"
 frontier_refinement_rounds = 4
 minimum_frontier_batch = 256
 gpu_conflict_screening = true
@@ -111,16 +116,35 @@ use_astar_routing = true
 snap_terminal_to_target = true
 max_terminal_snap_cm = 0.15
 max_anchor_gap_cm = 0.0
+anchor_gap_discretization_margin = "voxel_half_diagonal"
 frontier_candidate_factor = 32
 precompute_target_graph_indices = true
 min_graph_largest_component_fraction = 1.0
 max_unclaimed_target_fraction = 0.0
 
 [full_vascular]
+descendant_construction_backend = "gpu_global_routed"
+global_reroute_wave_limit = 64
+root_ingress_portals_per_anchor = 4
+# Every selected ingress remains exactly domain/capsule/Murray valid. Only the
+# sum of already-certified connector objectives is bounded: the integer upper
+# bound must lie within 3% of an admissible fractional/pair-packing lower bound.
+root_assignment_maximum_relative_gap_ppm = 30000
+root_assignment_neighborhood_passes = 2
+root_assignment_neighborhood_node_limit = 65536
+root_assignment_global_node_limit = 500000
 bed_count = 2545000
 bed_candidate_multiplier = 1.02
 demand_quadrature_count = 400000
 demand_sampling_method = "bcc"
+# The resolved conduit tree ends at a Murray-equivalent bundle diameter
+# derived from fixed root capacity and the declared bed count. Each bundle
+# represents true 8 um arteriolar/venular units feeding 6.2 um capillaries.
+terminal_interface_mode = "murray_morphometry_bundle"
+implicit_arteriolar_diameter_cm = 0.0008
+implicit_venular_diameter_cm = 0.0008
+root_morphometry_maximum_relative_mismatch = 0.15
+gpu_capacity_partition = true
 arterial_terminal_diameter_cm = 0.0008
 venous_terminal_diameter_cm = 0.0008
 minimum_exchange_gap_cm = 0.0008
@@ -129,6 +153,9 @@ bifurcation_search_hops = 8
 bifurcation_candidate_count = 64
 construction_order = "arteries_then_veins_decreasing_demand"
 equal_terminal_flow_required = true
+# Preserve XCAT diameters and validate their pressure loss. Do not interpret a
+# NURBS cap's centerline-to-surface distance as a hard Murray terminal count.
+fixed_segment_flow_policy = "measured_resistance"
 venous_xcat_identifier_mapping_validated = true
 require_provisional_venous_mapping_acknowledgement = false
 venous_outlet_max_distance_cm = 0.05
@@ -136,6 +163,32 @@ venous_validation_evidence = "venous_validation_20260722_1300/venous_validation_
 route_graph_require_six_face_connectivity = true
 checkpoint_interval_seconds = 1800.0
 checkpoint_keep = 4
+morphometry_maximum_quantile_sample_count = 250000
+morphometry_sample_seed = 20260728
+
+# Statistical microvascular closure. These parameters create hydraulic graph
+# elements, not straight 16 um artery-to-vein vessels. Porcine coronary
+# diameter/path data and a human myocardial length-density prior are kept
+# explicit so species/source sensitivity can be run without hidden tuning.
+[microvascular]
+capillary_diameter_cm = 0.00062
+capillary_segment_length_cm = 0.0053
+functional_path_length_cm = 0.055
+cross_connection_spacing_cm = 0.00612
+capillary_length_density_cm_per_cm3 = 120000.0
+plasma_viscosity_pa_s = 0.0012
+discharge_hematocrit = 0.45
+myocardial_density_g_per_cm3 = 1.055
+resting_perfusion_ml_min_g = 0.8
+aortic_root_pressure_mmhg = 95.0
+arterial_interface_pressure_mmhg = 32.0
+venous_interface_pressure_mmhg = 18.0
+right_atrial_pressure_mmhg = 5.0
+reference_capillary_transit_time_s = 1.21
+arteriolar_resistance_fraction = 0.60
+capillary_resistance_fraction = 0.30
+venular_resistance_fraction = 0.10
+provenance = "Kassab-Fung-1994 porcine coronary morphology; human myocardial length-density prior; Pries-1992 viscosity; 0.8 mL/min/g resting perfusion; 32-to-18 mmHg microvascular pressure interval; 1.21 s reference CTT; 60:30:10 intramyocardial resistance split"
 
 [provenance]
 expected_nrb_sha256 = "6a082f348528320e6151f65384acf0fe66b48e7095ebd510e342c8a1aa07de75"

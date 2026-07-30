@@ -1,0 +1,62 @@
+# Closed resolved-vessel / two-compartment Darcy production contract.
+#
+# This file parameterizes unresolved transit and capillary exchange; it never
+# changes the completed resolved artery/vein geometry. Values are population
+# priors for the generic XCAT heart and are not subject-specific measurements.
+
+[hybrid_perfusion]
+enabled = true
+model = "resolved_1d_two_compartment_darcy"
+
+# Intrinsic transit-compartment permeability. The central value follows the
+# arteriolar order of magnitude obtained from Montino Pelagi et al. (2024),
+# K_i = kappa*phi_i, using kappa=1.75e-10 m2 and arteriolar porosity near 0.09.
+# The symmetric venous value is an explicit prior in the absence of an XCAT-
+# subject venular morphometry measurement and is covered by the sensitivity
+# interval below. Capillary-cylinder permeability is not used for lateral
+# transit because capillary morphometry instead controls local exchange.
+arterial_permeability_m2 = 1.5e-11
+venous_permeability_m2 = 1.5e-11
+representative_transit_vessel_diameter_cm = 0.008
+permeability_provenance = "Montino-Pelagi-2024 multicompartment coronary Darcy arteriolar scale (kappa*porosity); symmetric venous population prior; Pries-1992 apparent viscosity; local exchange separately fixed by capillary morphometry and resting perfusion"
+permeability_sensitivity_multipliers = [0.3333333333333333, 1.0, 3.3333333333333335]
+
+# Compact regularized-delta coupling radius (2 mm), comparable to the finite-
+# volume/representative-element scales used in coronary Darcy studies. Darcy
+# face fluxes, not this kernel, redistribute flow beyond the local interface.
+arterial_support_radius_cm = 0.20
+venous_support_radius_cm = 0.20
+
+# A 0.4 mm Cartesian finite-volume support has a sub-0.5 mm independent-point
+# p95 by construction. This gate is explicitly not a resolved-centerline gate.
+coverage_audit_count = 100000
+target_support_p95_distance_cm = 0.05
+
+# For the pressure-difference mode, resolved-source p95 must lie within 1.5
+# characteristic Darcy redistribution lengths. This is a predeclared spatial-
+# resolution criterion rather than an empirical visual-density adjustment.
+maximum_source_p95_to_redistribution_ratio = 1.5
+
+# SPD matrix-free PCG with an exact local 2x2 artery/vein block-Jacobi
+# preconditioner. Independent CPU conservation and energy audits remain the
+# authority after the one-GPU solve.
+solver_relative_tolerance = 1.0e-8
+solver_maximum_iterations = 10000
+maximum_relative_flow_residual = 1.0e-6
+reverse_flow_relative_tolerance = 1.0e-7
+
+# The resolved-tree resistance and unresolved exchange are calibrated to the
+# declared 0.8 mL/min/g resting reference. A 15% tolerance is retained because
+# lateral Darcy redistribution changes the independent parallel-bed solution.
+maximum_reference_perfusion_relative_error = 0.15
+maximum_quantile_sample_count = 250000
+sample_seed = 20260728
+
+# Bounded, hash-audited raw graph shards. A manifest is written only after all
+# shards are complete; no prior output is overwritten or deleted.
+maximum_shard_bytes = 67108864
+
+[provenance]
+expected_nrb_sha256 = "6a082f348528320e6151f65384acf0fe66b48e7095ebd510e342c8a1aa07de75"
+cardiac_phase = "diastolic"
+model_status = "generic_xcat_computational_hypothesis_not_subject_specific_ground_truth"

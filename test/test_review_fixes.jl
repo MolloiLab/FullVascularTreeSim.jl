@@ -796,6 +796,39 @@ end
         @test state.source_cpu_calls == 1
     end
 
+    @testset "Voxel source search falls back beyond the local cube" begin
+        mask = trues(41, 3, 3)
+        domain = _review_voxel_domain(
+            mask; origin=SVector(-0.05, -0.05, -0.05),
+            spacing=SVector(0.1, 0.1, 0.1))
+        graph = build_domain_graph(voxel_mask_points(domain), domain; k=26)
+        sgrid = VascularTreeSim._build_graph_spatial_grid(graph)
+        tree = growth_tree_from_seed(
+            "VoxelPagedSources", SVector(0.0, 0.1, 0.1);
+            terminal_diameter_cm=0.02)
+        segment_index = build_segment_index(tree; cell_size=0.1)
+        state = VascularTreeSim.GrowthCollisionState(
+            tree; use_gpu=false, segment_index=segment_index,
+            gpu_source_mode=:never)
+        diagnostic = Ref{Any}(nothing)
+        sources = VascularTreeSim._growth_free_graph_sources(
+            graph, domain, tree, segment_index,
+            VascularTreeSim.GrowthAnchor(
+                tree.root_vertex, 0, tree.vertices[tree.root_vertex]),
+            0.01, state.obstacle_radii_cm,
+            state.maximum_obstacle_radius_cm,
+            state.maximum_xcat_radius_cm;
+            source_limit=1,
+            sgrid=sgrid,
+            collision_state=state,
+            additional_edge_clearance=(_, stop) -> stop[1] > 2.0,
+            diagnostic_ref=diagnostic)
+        @test length(sources) == 1
+        @test graph.points[only(sources)][1] > 2.0
+        @test diagnostic[].global_fallback_used
+        @test diagnostic[].global_fallback_examined > 0
+    end
+
     @testset "Adaptive source offload uses robust, repeatable trials" begin
         tree = growth_tree_from_seed(
             "AdaptiveSource", SVector(0.0, 0.0, 0.0);

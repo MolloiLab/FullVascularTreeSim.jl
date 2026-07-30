@@ -1,5 +1,10 @@
 # Full-Vascular 512-Bed Benchmark — 2026-07-27
 
+> **Historical compute note:** this dated run used multiple devices under the
+> policy in force for that experiment. It is retained as evidence and does not
+> authorize current shared-host work to use more than one GPU. Current runs
+> must bind exactly one immediately checked idle GPU by PCI-bus index and UUID.
+
 ## Status
 
 This benchmark is an **accepted 512-bed diagnostic, not production-scale

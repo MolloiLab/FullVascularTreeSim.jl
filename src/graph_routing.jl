@@ -33,8 +33,15 @@ end
 
 struct GraphSpatialGrid
     points::Vector{SVector{3,Float64}}
-    grid::PointCloudGrid 
+    grid::PointCloudGrid
+    maximum_edge_length_cm::Float64
 end
+
+# Compatibility constructor for point-only nearest-neighbour users.  Route
+# graphs should be constructed through `_build_graph_spatial_grid`, which also
+# records the finite edge-length bound needed by exact local edge queries.
+GraphSpatialGrid(points::Vector{SVector{3,Float64}}, grid::PointCloudGrid) =
+    GraphSpatialGrid(points, grid, Inf)
 
 function graph_connected_components(graph::DomainGraph)
     n = length(graph.points)
@@ -253,10 +260,89 @@ end
 """
     growth_domain_audit(tree, domain; max_xcat_entry_gap_cm=0.0)
 
-Verify every predicted segment against the complete voxel route. A single
-bounded segment may enter the route from a fixed XCAT attachment point; all
-other predicted edges must remain in-domain along their full length.
+Verify every predicted segment against the complete voxel route. A legacy
+single segment or an explicitly labelled collinear hierarchy prefix may enter
+the route from a fixed XCAT attachment point. The complete prefix must satisfy
+the same connected finite-radius capsule-exit bound used prospectively, and
+all geometry after its first in-domain route node must remain in-domain.
 """
+function _growth_valid_labeled_xcat_ingress_chain(
+        tree::GrowthTree,
+        first_segment::Int,
+        domain,
+        max_xcat_entry_gap_cm::Float64)
+    1 <= first_segment <= length(tree.segment_start) || return Int[]
+    !tree.is_xcat[first_segment] &&
+        tree.segment_label[first_segment] ==
+            PREDICTED_XCAT_INGRESS_LABEL || return Int[]
+    start_vertex = tree.segment_start[first_segment]
+    _anchor_touches_xcat(tree, start_vertex) || return Int[]
+    incoming = tree.incoming_segment[start_vertex]
+    incoming != 0 && !tree.is_xcat[incoming] &&
+        tree.segment_label[incoming] == PREDICTED_XCAT_INGRESS_LABEL &&
+        return Int[]
+
+    chain = Int[]
+    segment = first_segment
+    while true
+        !tree.is_xcat[segment] &&
+            tree.segment_label[segment] ==
+                PREDICTED_XCAT_INGRESS_LABEL || return Int[]
+        push!(chain, segment)
+        stop_vertex = tree.segment_end[segment]
+        predicted_children = Int[]
+        same_label_children = Int[]
+        for child in tree.children[stop_vertex]
+            child_segment = tree.incoming_segment[child]
+            tree.is_xcat[child_segment] && continue
+            push!(predicted_children, child_segment)
+            tree.segment_label[child_segment] ==
+                PREDICTED_XCAT_INGRESS_LABEL &&
+                push!(same_label_children, child_segment)
+        end
+        isempty(same_label_children) && break
+        length(same_label_children) == 1 &&
+            length(predicted_children) == 1 || return Int[]
+        segment = only(same_label_children)
+    end
+
+    start_cm = tree.vertices[start_vertex]
+    stop_cm = tree.vertices[tree.segment_end[last(chain)]]
+    _point_in_domain(domain, stop_cm) || return Int[]
+    reference_diameter_cm = tree.segment_diameter_cm[first_segment]
+    all(segment -> isapprox(
+            tree.segment_diameter_cm[segment], reference_diameter_cm;
+            rtol=1.0e-11, atol=1.0e-14), chain) || return Int[]
+    chord_length_cm = norm(stop_cm - start_cm)
+    chord_length_cm > DEGENERATE_SEGMENT_LENGTH_CM || return Int[]
+    collinearity_tolerance_cm = max(
+        DEGENERATE_SEGMENT_LENGTH_CM, 1.0e-10 * chord_length_cm)
+    for segment in chain
+        point = tree.vertices[tree.segment_end[segment]]
+        _distance_point_segment_cm(point, start_cm, stop_cm) <=
+            collinearity_tolerance_cm || return Int[]
+    end
+
+    # A chain may cross from the supplied lumen into the voxel mask, but once
+    # a complete committed subsegment is in-domain it may not leave again.
+    entered_domain = false
+    for segment in chain
+        edge_in_domain = _edge_stays_in_domain(
+            domain,
+            tree.vertices[tree.segment_start[segment]],
+            tree.vertices[tree.segment_end[segment]])
+        entered_domain && !edge_in_domain && return Int[]
+        entered_domain |= edge_in_domain
+    end
+
+    anchor = GrowthAnchor(start_vertex, 0, start_cm)
+    exit_excess_cm = _growth_xcat_exit_excess_length_cm(
+        tree, anchor, stop_cm, 0.5 * reference_diameter_cm)
+    exit_excess_cm <= max_xcat_entry_gap_cm * (1.0 + 1.0e-9) ||
+        return Int[]
+    return chain
+end
+
 function growth_domain_audit(tree::GrowthTree, domain;
                              max_xcat_entry_gap_cm::Float64=0.0)
     max_xcat_entry_gap_cm >= 0.0 || error("max_xcat_entry_gap_cm must be nonnegative")
@@ -264,12 +350,24 @@ function growth_domain_audit(tree::GrowthTree, domain;
         valid=true,
         predicted_segments=count(!, tree.is_xcat),
         allowed_xcat_entries=0,
+        allowed_xcat_entry_segments=0,
         invalid_segments=Int[],
         invalid_count=0,
         max_invalid_length_cm=0.0,
     )
     predicted_segments = 0
+    allowed_xcat_entry_segments = BitSet()
     allowed_xcat_entries = 0
+    for segment in eachindex(tree.segment_start)
+        tree.is_xcat[segment] && continue
+        tree.segment_label[segment] ==
+            PREDICTED_XCAT_INGRESS_LABEL || continue
+        chain = _growth_valid_labeled_xcat_ingress_chain(
+            tree, segment, domain, max_xcat_entry_gap_cm)
+        isempty(chain) && continue
+        union!(allowed_xcat_entry_segments, chain)
+        allowed_xcat_entries += 1
+    end
     invalid_segments = Int[]
     max_invalid_length_cm = 0.0
     for seg in eachindex(tree.segment_start)
@@ -280,6 +378,7 @@ function growth_domain_audit(tree::GrowthTree, domain;
         a = tree.vertices[start_v]
         b = tree.vertices[end_v]
         _edge_stays_in_domain(domain, a, b) && continue
+        seg in allowed_xcat_entry_segments && continue
         length_cm = norm(b - a)
         fixed_entry = false
         if _anchor_touches_xcat(tree, start_v) && _point_in_domain(domain, b)
@@ -300,6 +399,7 @@ function growth_domain_audit(tree::GrowthTree, domain;
         valid=isempty(invalid_segments),
         predicted_segments=predicted_segments,
         allowed_xcat_entries=allowed_xcat_entries,
+        allowed_xcat_entry_segments=length(allowed_xcat_entry_segments),
         invalid_segments=invalid_segments,
         invalid_count=length(invalid_segments),
         max_invalid_length_cm=max_invalid_length_cm,
@@ -466,6 +566,122 @@ function _build_complete_voxel_first_shell_graph(
     println("[graph] complete voxel-center set detected; using local 26-neighbor first shell")
     flush(stdout)
     return DomainGraph(points, neighbors, costs, point_id, Int32[])
+end
+
+"""
+Build the bounded local graph associated with one representative per occupied
+`block_size^3` voxel block.
+
+The generic sparse-point builder asks for the `k` nearest legal points.  In a
+thin myocardial shell, a block can have fewer than `k` nearby representatives,
+so that rule can create centimetre-scale chords to unrelated parts of the
+heart.  Those chords remain centerline-domain legal but destroy the stated
+spatial resolution of the route graph and can cross an earlier part of the
+same prospective finite-radius vessel.
+
+For blockwise points the complete local candidate set is known exactly: the at
+most 26 representatives in face-, edge-, or corner-adjacent occupied blocks.
+The six-face topology augmentation below remains responsible for adding any
+missing within-tissue connectivity.  Thus no base edge is introduced merely
+to satisfy a requested neighbor count.
+"""
+function _build_blockwise_local_first_shell_graph(
+        points::Vector{SVector{3, Float64}}, domain;
+        block_size::Int,
+        maximum_neighbors::Int,
+        shell_balance_weight::Float64=0.0)
+    block_size > 0 || error("blockwise graph size must be positive")
+    maximum_neighbors > 0 || error(
+        "blockwise graph maximum-neighbor count must be positive")
+    shell_balance_weight >= 0.0 || error(
+        "shell_balance_weight must be nonnegative")
+    length(points) <= typemax(Int32) || error(
+        "Blockwise route graph exceeds Int32 node indexing")
+
+    dims = size(domain.mask)
+    block_dims = (cld(dims[1], block_size),
+                  cld(dims[2], block_size),
+                  cld(dims[3], block_size))
+    block_slots = zeros(Int32, prod(block_dims))
+    block_x = Vector{Int32}(undef, length(points))
+    block_y = Vector{Int32}(undef, length(points))
+    block_z = Vector{Int32}(undef, length(points))
+    tolerance = max(1.0e-10, minimum(domain.spacing_cm) * 1.0e-9)
+
+    for node in eachindex(points)
+        point = points[node]
+        i = round(Int,
+            (point[1] - domain.origin_cm[1]) / domain.spacing_cm[1] + 0.5)
+        j = round(Int,
+            (point[2] - domain.origin_cm[2]) / domain.spacing_cm[2] + 0.5)
+        k = round(Int,
+            (point[3] - domain.origin_cm[3]) / domain.spacing_cm[3] + 0.5)
+        (1 <= i <= dims[1] && 1 <= j <= dims[2] &&
+            1 <= k <= dims[3] && domain.mask[i, j, k]) || error(
+            "Blockwise route point $(node) is not a foreground voxel center")
+        expected = voxel_center_cm(domain, i, j, k)
+        maximum(abs.(point - expected)) <= tolerance || error(
+            "Blockwise route point $(node) is not aligned to the voxel lattice")
+        bx, by, bz = div(i - 1, block_size) + 1,
+                     div(j - 1, block_size) + 1,
+                     div(k - 1, block_size) + 1
+        block_linear = _route_block_grid_index(bx, by, bz, block_dims)
+        block_slots[block_linear] == 0 || error(
+            "Blockwise routing requires exactly one point per occupied block")
+        block_slots[block_linear] = Int32(node)
+        block_x[node] = Int32(bx)
+        block_y[node] = Int32(by)
+        block_z[node] = Int32(bz)
+    end
+
+    neighbors = [Int[] for _ in eachindex(points)]
+    costs = [Float64[] for _ in eachindex(points)]
+    Threads.@threads for node in eachindex(points)
+        bx, by, bz = Int(block_x[node]), Int(block_y[node]), Int(block_z[node])
+        candidates = Tuple{Float64, Int}[]
+        sizehint!(candidates, 26)
+        for dz in -1:1, dy in -1:1, dx in -1:1
+            dx == 0 && dy == 0 && dz == 0 && continue
+            nx, ny, nz = bx + dx, by + dy, bz + dz
+            (1 <= nx <= block_dims[1] &&
+                1 <= ny <= block_dims[2] &&
+                1 <= nz <= block_dims[3]) || continue
+            neighbor = Int(block_slots[
+                _route_block_grid_index(nx, ny, nz, block_dims)])
+            neighbor == 0 && continue
+            _edge_stays_in_domain(
+                domain, points[node], points[neighbor]) || continue
+            push!(candidates, (norm(points[neighbor] - points[node]), neighbor))
+        end
+        sort!(candidates; by=candidate -> (candidate[1], candidate[2]))
+        length(candidates) > maximum_neighbors &&
+            resize!(candidates, maximum_neighbors)
+        local_neighbors = Int[candidate[2] for candidate in candidates]
+        local_costs = Float64[]
+        sizehint!(local_costs, length(candidates))
+        for (distance, neighbor) in candidates
+            midpoint = 0.5 .* (points[node] + points[neighbor])
+            push!(local_costs, distance * shell_midwall_cost(
+                domain, (midpoint[1], midpoint[2], midpoint[3]),
+                shell_balance_weight))
+        end
+        neighbors[node] = local_neighbors
+        costs[node] = local_costs
+    end
+
+    # `maximum_neighbors < 26` can make the directed nearest subset
+    # asymmetric. Preserve the package-wide undirected graph contract without
+    # changing an already computed edge cost.
+    for node in eachindex(points)
+        for position in eachindex(neighbors[node])
+            neighbor = neighbors[node][position]
+            if findfirst(==(node), neighbors[neighbor]) === nothing
+                push!(neighbors[neighbor], node)
+                push!(costs[neighbor], costs[node][position])
+            end
+        end
+    end
+    return DomainGraph(points, neighbors, costs)
 end
 
 @inline function _route_block_grid_index(bx::Int, by::Int, bz::Int,
@@ -992,6 +1208,17 @@ function build_domain_graph(points_cm::Matrix{Float64}, domain; k::Int=10,
             return graph
         end
     end
+    if ensure_six_face_connectivity
+        graph = _build_blockwise_local_first_shell_graph(
+            pts, domain;
+            block_size=connectivity_block_size,
+            maximum_neighbors=k,
+            shell_balance_weight=shell_balance_weight)
+        _augment_blockwise_six_face_connectivity!(graph, domain;
+            block_size=connectivity_block_size,
+            shell_balance_weight=shell_balance_weight)
+        return graph
+    end
     point_matrix = Matrix{Float64}(undef, length(pts), 3)
     for i in eachindex(pts)
         point_matrix[i, 1] = pts[i][1]
@@ -1036,11 +1263,6 @@ function build_domain_graph(points_cm::Matrix{Float64}, domain; k::Int=10,
         end
     end
     graph = DomainGraph(pts, neighbors, costs)
-    if ensure_six_face_connectivity
-        _augment_blockwise_six_face_connectivity!(graph, domain;
-            block_size=connectivity_block_size,
-            shell_balance_weight=shell_balance_weight)
-    end
     return graph
 end
 
@@ -1055,7 +1277,18 @@ function _build_graph_spatial_grid(graph::DomainGraph)
     lo = (minimum(mat[:, 1]) - pad, minimum(mat[:, 2]) - pad, minimum(mat[:, 3]) - pad)
     hi = (maximum(mat[:, 1]) + pad, maximum(mat[:, 2]) + pad, maximum(mat[:, 3]) + pad)
     grid = _build_point_grid(mat, lo, hi; max_extent_divisor=0.0)
-    return GraphSpatialGrid(graph.points, grid)
+    maximum_edge_length_cm = 0.0
+    for first in eachindex(graph.points)
+        for second in graph.neighbors[first]
+            first < second || continue
+            maximum_edge_length_cm = max(
+                maximum_edge_length_cm,
+                norm(graph.points[second] - graph.points[first]))
+        end
+    end
+    isfinite(maximum_edge_length_cm) || error(
+        "route graph has a nonfinite geometric edge length")
+    return GraphSpatialGrid(graph.points, grid, maximum_edge_length_cm)
 end
 
 function _nearest_graph_index(sgrid::GraphSpatialGrid, point::SVector{3, Float64})

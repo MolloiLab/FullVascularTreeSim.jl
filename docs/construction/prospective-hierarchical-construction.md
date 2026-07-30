@@ -242,12 +242,17 @@ $$
 $$
 
 Thus one cut-off nearest voxel cannot create a false infeasibility when another
-legal local connector exists. Every connector and the final prepared path are
-checked against the domain and finite-radius capsules. CUDA provides
-conservative distance, source, and collision broad phases. Positive collision
-decisions and topology mutation remain exact CPU authority. CPU and GPU
-hierarchy validation produced identical vertices, topology, and Murray
-diameters.
+legal local connector exists. Every connector and the raw selected graph path
+are checked against the domain and finite-radius capsules. If two primitives in
+that same path violate self-clearance, deterministic best-first conflict search
+branches by excluding either primitive and reruns A*. Exact outlet paths are
+not subsequently compressed. CUDA provides conservative distance, source, and
+collision broad phases. Positive collision decisions, conflict identity, and
+topology mutation remain exact CPU authority. Version 38 additionally routes
+large exact connector problems with a GPU Bellman field whose full
+source/edge/predecessor certificate is checked on the CPU. The full-sweep
+heart-graph validator has zero distance error; a complete end-to-end version-38
+CPU/GPU morphology-equivalence run is still required before production.
 
 ## Why This Replaces Incremental Radius Growth
 

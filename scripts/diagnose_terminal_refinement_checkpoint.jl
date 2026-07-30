@@ -45,7 +45,7 @@ venous_dir = joinpath(
 venous_tree, venous_checkpoint = load_checkpoint_tree(venous_dir)
 venous_index = build_segment_index(venous_tree)
 use_gpu = get(ENV, "VTS_DIAGNOSTIC_USE_GPU", "0") == "1"
-gpu_device_count = parse(Int, get(ENV, "VTS_GPU_DEVICE_COUNT", "4"))
+gpu_device_count = parse(Int, get(ENV, "VTS_GPU_DEVICE_COUNT", "1"))
 use_gpu && !CUDA.functional() && error("CUDA diagnostic was requested but is not functional")
 use_gpu && length(collect(CUDA.devices())) != gpu_device_count && error(
     "visible CUDA device count does not match VTS_GPU_DEVICE_COUNT")

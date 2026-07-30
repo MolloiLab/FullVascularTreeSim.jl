@@ -161,3 +161,15 @@ function _select_nonconflicting_growth_proposals(conflicts::AbstractMatrix{Bool}
     end
     return selected
 end
+
+function _select_nonconflicting_growth_proposals(
+        conflicts::AbstractVector{<:AbstractSet{Int}})
+    selected = Int[]
+    accepted = falses(length(conflicts))
+    for proposal in eachindex(conflicts)
+        any(accepted[neighbor] for neighbor in conflicts[proposal]) && continue
+        push!(selected, proposal)
+        accepted[proposal] = true
+    end
+    return selected
+end

@@ -1,5 +1,10 @@
 # Full-Vascular 2,048-Bed, 8 µm Benchmark — 2026-07-27
 
+> **Historical compute note:** the four-GPU execution recorded here is dated
+> evidence, not the current shared-host policy. Current construction and
+> perfusion runs must expose exactly one immediately checked idle GPU and bind
+> it by PCI-bus index plus NVML/CUDA UUID.
+
 ## Status and interpretation
 
 The four-GPU run at

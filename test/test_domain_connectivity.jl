@@ -121,6 +121,13 @@
         maximum_entry_gap_cm=0.2)
 end
 
+function _voxel_traversal_allocation_bytes(domain, start, stop, calls)
+    VascularTreeSim._segment_stays_in_voxel_domain(domain, start, stop)
+    return @allocated for _ in 1:calls
+        VascularTreeSim._segment_stays_in_voxel_domain(domain, start, stop)
+    end
+end
+
 @testset "exact route-domain traversal is subdivision invariant" begin
     mask = trues(4, 2, 2)
     mask[2, 2, 2] = false
@@ -214,6 +221,8 @@ end
     @test point_in_domain(corner_domain, corner_stop)
     @test VascularTreeSim._segment_centerline_stays_in_domain(
         corner_domain, corner_start, corner_stop)
+    @test _voxel_traversal_allocation_bytes(
+        domain, start, stop, 10_000) == 0
 end
 
 @testset "blockwise route graph inherits six-face tissue connectivity" begin
@@ -288,4 +297,34 @@ end
         k=1,
         ensure_six_face_connectivity=true,
         connectivity_block_size=0)
+
+    # A requested neighbor count is not permission to bridge a sparse part of
+    # the myocardium with distant line-of-sight chords. With one representative
+    # per four-voxel block, the complete local 1-D shell contains only the two
+    # adjacent occupied blocks. The former generic k-nearest fallback connected
+    # each point to as many as 26 increasingly distant blocks.
+    corridor_mask = trues(1, 1, 120)
+    corridor_domain = VoxelShellDomain(
+        corridor_mask,
+        SVector(0.0, 0.0, 0.0),
+        SVector(1.0, 1.0, 1.0),
+        SVector(0.5, 0.5, 60.0),
+        zeros(0, 3),
+        zeros(0, 3),
+        Matrix{Float64}[], Matrix{Float64}[],
+        empty_grid, PointCloudGrid[])
+    corridor_points = coverage_target_points_blockwise(
+        corridor_domain; block_size=4)
+    @test size(corridor_points) == (30, 3)
+    corridor_graph = build_domain_graph(
+        corridor_points, corridor_domain;
+        k=26,
+        ensure_six_face_connectivity=true,
+        connectivity_block_size=4)
+    @test length(corridor_graph.points) == 30
+    @test maximum(length, corridor_graph.neighbors) == 2
+    @test maximum(
+        norm(corridor_graph.points[node] - corridor_graph.points[neighbor])
+        for node in eachindex(corridor_graph.points)
+        for neighbor in corridor_graph.neighbors[node]) ≈ 4.0
 end

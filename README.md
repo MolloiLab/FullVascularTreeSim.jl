@@ -13,26 +13,55 @@ aorta -> coronary arteries -> myocardial perfusion beds
       -> coronary veins -> coronary sinus/right atrium
 ```
 
-> **Implementation status:** direct final-diameter construction, explicit
-> arterial/venous roles, paired unresolved perfusion beds, cross-network
-> finite-radius obstacles, vein flow reversal at export, and GPU-first
-> numerical screening are implemented. The full XCAT heart run has not yet
-> passed its anatomical and numerical acceptance gates. A coupled pressure,
-> rheology, compliance, and contrast-return solve remains downstream work.
+> **Implementation status:** prospective final-load construction, explicit
+> arterial/venous roles, a fixed-segment XCAT source atlas, paired
+> cross-connected reduced microvascular exchange, cross-network finite-radius
+> obstacles, closed steady resistance/flow export, and GPU numerical
+> screening are implemented. The full production-resolution XCAT run has not
+> yet passed all anatomical, numerical, and scaling acceptance gates.
+> Pulsatility, compliance, oxygen transport, and contrast return remain
+> downstream work.
 
 The active coronary workflow constructs every predicted branch directly at its
-requested terminal diameter. It does not use post-growth terminal subdivision,
+final Murray-equivalent resolved bundle diameter. It does not use post-growth terminal subdivision,
 relocation, pruning, repair, or diameter rescaling. Prescribed outlet sites are
 separate from the independent coverage quadrature, every unserved outlet keeps
 a reserved finite-radius access port, and final arteries and veins are audited
 with the same exact capsule predicate. The model and proofs are recorded in
 [`docs/construction/coronary-arterial-venous-construction.md`](docs/construction/coronary-arterial-venous-construction.md).
-Independent hierarchy proposals can be prepared concurrently across four
-replicated GPU collision mirrors, while exact CPU revalidation and serial
-Murray/topology commits retain scientific authority. The compact range
+Independent hierarchy proposals and fixed-segment root territories can be
+prepared concurrently while sharing the one explicitly selected GPU allowed on
+the laboratory host; exact CPU revalidation and serial Murray/topology commits
+retain scientific authority. Portable multi-GPU sharding remains available
+only for separately authorized dedicated hardware. The compact range
 hierarchy, route-cache validity conditions, invariant proof, and incremental
 checkpoint schema are documented in
 [`docs/construction/concurrent-multigpu-hierarchy.md`](docs/construction/concurrent-multigpu-hierarchy.md).
+Root depth-one feasibility uses worker-private reversible transactions, with
+the exact rollback proof and validation boundary documented in
+[`docs/construction/reversible-prospective-root-audits-2026-07-28.md`](docs/construction/reversible-prospective-root-audits-2026-07-28.md).
+That preflight applies only to the serial descendant backend. The active
+GPU-global backend selects physically exact short, final-radius
+XCAT-to-myocardium ingress capsules and gives each committed portal its whole
+unsplit demand cluster;
+shared downstream conduits and splits are then constructed and certified in
+one global hierarchy. The v45 failure diagnosis, Murray/load proof, and v46
+release boundary are documented in
+[`docs/construction/global-xcat-ingress-portals-2026-07-29.md`](docs/construction/global-xcat-ingress-portals-2026-07-29.md).
+Production root choice requires an exact-integer certificate within 3% of an
+admissible lower bound for the finite short-ingress objective; every domain,
+capsule, Murray, and topology predicate remains exact. The proof and preserved
+RCA timing evidence are in
+[`docs/construction/certified-gap-root-assignment-2026-07-29.md`](docs/construction/certified-gap-root-assignment-2026-07-29.md).
+The complete active scientific boundary, equations, source-atlas derivation,
+closed-flow contract, literature basis, GPU proof, and release gates are in
+[`docs/construction/closed-coronary-gpu-architecture-2026-07-28.md`](docs/construction/closed-coronary-gpu-architecture-2026-07-28.md).
+The implemented production candidate replacing millions of invented capillary
+centerlines is a closed, two-compartment finite-volume perfusion graph coupled
+to the resolved artery and vein trees. It remains unaccepted until the full
+one-GPU solve and sensitivity gates pass. Its equations, coverage claim
+boundary, GPU/storage architecture, and FlowSim interface requirements are specified in
+[`docs/construction/hybrid-1d-darcy-coronary-design.md`](docs/construction/hybrid-1d-darcy-coronary-design.md).
 
 The earlier demand-conditioned arterial workflow is preserved as historical
 diagnostic evidence. Its failed 2026-07-17 checkpoint must not be resumed or
@@ -157,11 +186,14 @@ the myocardium.
 ### Perfusion beds connect the systems
 
 Arterial terminals and venous terminals meet through shared `PerfusionBed`
-records representing unresolved arterioles, capillaries, and venules. A bed
+and microvascular-exchange records representing unresolved arterioles,
+cross-connected capillaries, and venules. A bed
 records tissue demand, location, arterial endpoint, venous endpoint, arterial
 owner, venous owner, and exchange-model provenance. It is not a direct
-artery-vein segment and does not imply matched terminal bifurcations. Calibrated
-bed resistance, compliance, and transmural pressure are not yet implemented.
+artery-vein segment and does not imply matched terminal bifurcations. The
+steady reduced impedance and reference pressure ladder are implemented and
+audited separately from structural capillary morphometry. Compliance and
+cardiac-cycle transmural pressure are not yet implemented.
 
 This coarse bed representation is the first milestone. Explicit capillary
 meshes are deferred because coronary capillaries form a cross-connected network
@@ -201,15 +233,16 @@ The full simulator should preserve these invariants:
 | XCAT NRB parsing and NURBS sampling | Implemented |
 | Myocardial shell and cavity subtraction | Implemented |
 | Fixed LAD/LCX/RCA centerline import | Implemented |
-| Direct final-diameter prospective construction | Implemented; full heart run pending |
-| GPU distance/collision/proposal screening | Implemented; CPU remains exact transaction authority |
+| Final-load resolved-bundle prospective construction | Implemented; production-resolution run pending |
+| Fixed-segment XCAT source atlas | Implemented with deterministic provenance |
+| Sparse GPU distance/collision/proposal screening | Implemented; shared-host runs expose exactly one immediately checked idle GPU, bind it by PCI-bus index and UUID, and retain exact CPU transaction authority |
 | Reading `dias_cor_vein1/2` surfaces | Implemented with provisional-label fail-closed gate |
 | Explicit artery/vein network roles and flow orientation | Implemented |
 | Global cross-network finite-radius obstacles and audits | Implemented |
-| Shared artery-bed-vein assignment | Implemented as unresolved paired beds |
+| Shared artery-bed-vein assignment | Implemented as paired, cross-connected reduced exchange |
 | Separate prescribed sites and coverage quadrature | Implemented |
 | Venous epicardial/groove soft routing priors | Not yet implemented |
-| Coupled nodal pressure/flow solve | Planned |
+| Closed steady resistance/flow export | Implemented reduced-order reference; patient calibration pending |
 | Venous contrast return through FlowContrastSim | Planned |
 | Cardiac-phase compliance and extravascular pressure | Future work |
 
@@ -289,8 +322,10 @@ is a separate compatibility change and should not be implied by the directory
 rename.
 
 GPU acceleration is supplied by the existing CUDA extension. Pure-CPU runs use
-the base package. Check GPU availability before starting a GPU job on shared
-compute resources.
+the base package. Shared-host launchers check immediately before execution and
+expose exactly one idle device. They set PCI-bus ordering and require the CUDA
+UUID to equal the recorded NVML UUID; current work must never expose every idle
+GPU to one process.
 
 ## Running the flow-ready 8 um arterial baseline
 
@@ -387,9 +422,10 @@ julia --project=. --threads=auto examples/run_coronary_full_vascular.jl \
     configs/coronary_full_vascular.toml /media/molloi-lab/2TB4/Artin/<new-run>
 ```
 
-Before an SSH run, inspect GPU availability and storage, and use a new output
-directory under `/media/molloi-lab/2TB4/Artin`. Do not run this configuration
-as a smoke test: its prescribed direct terminal count is production scale.
+Before an SSH run, inspect GPU availability and storage, expose exactly one
+idle GPU through the checked launcher, and use a new output directory under
+`/media/molloi-lab/2TB4/Artin`. Do not run this configuration as a smoke test:
+its prescribed direct terminal count is production scale.
 
 ## Running the inherited arterial baseline
 
@@ -488,8 +524,10 @@ heart construction method.
 - Before deleting anything, resolve and enumerate the exact target, verify that
   it is inside the intended project-output directory, avoid broad wildcards or
   recursive cleanup, and prefer reversible quarantine when practical.
-- Before GPU execution, inspect GPU availability and select an appropriate free
-  device.
+- Immediately before GPU execution, inspect active compute processes,
+  utilization, memory, and UUID; expose exactly one verified idle device with
+  `CUDA_DEVICE_ORDER=PCI_BUS_ID`. Abort if the CUDA UUID differs from the NVML
+  preflight UUID, and never reserve all idle GPUs for one shared-host run.
 
 ## Tests
 

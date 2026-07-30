@@ -79,6 +79,7 @@ murray_transition_diameter_cm = 1.0e9
 max_segment_length_cm = 0.08
 smooth_passes = 0
 spline_density = 1
+self_clearance_conflict_state_limit = 256
 coverage_stride = 1
 graph_stride = 4
 graph_jitter_cm = 0.0
@@ -102,7 +103,7 @@ comparable_diameter_ratio = 2.0
 comparable_length_ratio = 4.0
 optimize_branchpoint = true
 gpu_mode = "required"
-gpu_device_count = 4
+gpu_device_count = 1
 speculative_batch_size = 256
 frontier_refinement_rounds = 4
 minimum_frontier_batch = 32
@@ -116,6 +117,7 @@ use_astar_routing = true
 snap_terminal_to_target = true
 max_terminal_snap_cm = 0.35
 max_anchor_gap_cm = 0.0
+anchor_gap_discretization_margin = "voxel_half_diagonal"
 frontier_candidate_factor = 16
 precompute_target_graph_indices = true
 min_graph_largest_component_fraction = 1.0
@@ -145,6 +147,16 @@ checkpoint_interval_seconds = 300.0
 checkpoint_keep = 2
 write_viewer = true
 viewer_domain_stride = 4
+
+[microvascular]
+capillary_diameter_cm = 0.00062
+capillary_segment_length_cm = 0.0053
+functional_path_length_cm = 0.055
+cross_connection_spacing_cm = 0.00612
+capillary_length_density_cm_per_cm3 = 120000.0
+plasma_viscosity_pa_s = 0.0012
+discharge_hematocrit = 0.45
+provenance = "Kassab-Fung-1994 porcine coronary morphology; human myocardial length-density prior; Pries-1992 viscosity"
 
 [provenance]
 expected_nrb_sha256 = "6a082f348528320e6151f65384acf0fe66b48e7095ebd510e342c8a1aa07de75"

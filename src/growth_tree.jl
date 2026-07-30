@@ -100,6 +100,14 @@ end
 const DEGENERATE_SEGMENT_LENGTH_CM = 1e-6
 const DEGENERATE_SEGMENT_LENGTH2_CM = DEGENERATE_SEGMENT_LENGTH_CM^2
 
+# Predicted centerline pieces that discretize the one connected exit from a
+# supplied XCAT lumen are kept distinct from ordinary myocardial branches.
+# The label is part of the persisted geometry contract: final domain audits
+# may validate the complete, collinear ingress chain against the same exact
+# fixed-capsule exit bound used prospectively, while every segment after the
+# first in-domain route node remains subject to the ordinary voxel predicate.
+const PREDICTED_XCAT_INGRESS_LABEL = "predicted_xcat_ingress_v1"
+
 """
 Non-mutating description of a proposed growth attachment.
 
@@ -430,19 +438,23 @@ end
     _can_add_terminal_at_anchor(tree, anchor_vertex; gamma=3.0) -> Bool
 
 Check whether the tree has capacity for one more grown terminal. The explicit
-root budget is enforced, and every fixed XCAT segment upstream of the proposed
-anchor is checked against its own supplied diameter. A fixed anatomical segment
-is never enlarged to make an otherwise incompatible prediction fit.
+root budget is always enforced. With `enforce_fixed_segment_capacity=true`,
+every fixed XCAT segment upstream of the proposed anchor is additionally
+treated as a discrete Murray-capacity bound. That optional legacy constraint
+is appropriate only when the supplied transverse diameters are trusted as
+flow-design diameters; it is not a general maximum-flow law.
 """
 function _can_add_terminal_at_anchor(tree::GrowthTree, anchor_vertex::Int;
         gamma::Float64=3.0,
         proximal_gamma::Float64=gamma,
-        transition_diameter_cm::Float64=Inf)
+        transition_diameter_cm::Float64=Inf,
+        enforce_fixed_segment_capacity::Bool=true)
     anchor = _growth_anchor_from_vertex(tree, anchor_vertex)
     return _can_add_terminal_at_anchor(tree, anchor;
         gamma=gamma,
         proximal_gamma=proximal_gamma,
-        transition_diameter_cm=transition_diameter_cm)
+        transition_diameter_cm=transition_diameter_cm,
+        enforce_fixed_segment_capacity=enforce_fixed_segment_capacity)
 end
 
 function _terminal_capacity_limit(diameter_cm::Float64, terminal_diameter_cm::Float64;
@@ -489,7 +501,8 @@ function _can_add_terminal_at_anchor(tree::GrowthTree, anchor::GrowthAnchor;
         added::Int=1,
         gamma::Float64=3.0,
         proximal_gamma::Float64=gamma,
-        transition_diameter_cm::Float64=Inf)
+        transition_diameter_cm::Float64=Inf,
+        enforce_fixed_segment_capacity::Bool=true)
     _validate_murray_params(tree.terminal_diameter_cm, gamma, proximal_gamma,
         transition_diameter_cm)
     added >= 0 || error("added terminal count must be nonnegative")
@@ -506,22 +519,28 @@ function _can_add_terminal_at_anchor(tree::GrowthTree, anchor::GrowthAnchor;
     if anchor.segment != 0
         seg = anchor.segment
         downstream = tree.segment_end[seg]
-        _fixed_segment_accepts_terminal(tree, seg, tree.subtree_terminal_count[downstream];
-            added=added,
-            gamma=gamma,
-            proximal_gamma=proximal_gamma,
-            transition_diameter_cm=transition_diameter_cm) || return false
+        if enforce_fixed_segment_capacity
+            _fixed_segment_accepts_terminal(
+                tree, seg, tree.subtree_terminal_count[downstream];
+                added=added,
+                gamma=gamma,
+                proximal_gamma=proximal_gamma,
+                transition_diameter_cm=transition_diameter_cm) || return false
+        end
         vertex = tree.segment_start[seg]
     end
 
     while vertex != 0
         seg = tree.incoming_segment[vertex]
         if seg != 0
-            _fixed_segment_accepts_terminal(tree, seg, tree.subtree_terminal_count[vertex];
-                added=added,
-                gamma=gamma,
-                proximal_gamma=proximal_gamma,
-                transition_diameter_cm=transition_diameter_cm) || return false
+            if enforce_fixed_segment_capacity
+                _fixed_segment_accepts_terminal(
+                    tree, seg, tree.subtree_terminal_count[vertex];
+                    added=added,
+                    gamma=gamma,
+                    proximal_gamma=proximal_gamma,
+                    transition_diameter_cm=transition_diameter_cm) || return false
+            end
         end
         vertex = tree.parent_vertex[vertex]
     end

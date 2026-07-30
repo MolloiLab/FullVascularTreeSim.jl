@@ -41,6 +41,9 @@ struct ConstructionConfig
     gpu_mode::Symbol
     gpu_device_count::Int
     speculative_batch_size::Int
+    route_worker_count::Int
+    route_workspace_memory_budget_mb::Int
+    hierarchy_partition_method::Symbol
     frontier_refinement_rounds::Int
     minimum_frontier_batch::Int
     gpu_conflict_screening::Bool
@@ -53,6 +56,7 @@ struct ConstructionConfig
     snap_terminal_to_target::Bool
     max_terminal_snap_cm::Float64
     max_anchor_gap_cm::Float64
+    anchor_gap_discretization_margin::Symbol
     frontier_candidate_factor::Int
     precompute_target_graph_indices::Bool
     min_graph_largest_component_fraction::Float64
@@ -126,6 +130,31 @@ struct OrganConfig
 
     # Seed points (for :seed_point mode)
     seed_points::Dict{String, SVector{3,Float64}}
+end
+
+"""
+Return the declared physical XCAT-entry limit and its independently declared
+voxel-representation margin. The margin is numerical search completeness, not
+additional biological free-space growth: every accepted connector still passes
+the exact domain, finite-radius, outlet-access, and collision predicates.
+"""
+function _construction_anchor_gap_contract(config::OrganConfig)
+    physical_limit_cm = config.construction.max_anchor_gap_cm
+    margin_cm = if config.construction.anchor_gap_discretization_margin === :none
+        0.0
+    elseif config.construction.anchor_gap_discretization_margin ===
+            :voxel_half_diagonal
+        0.5 * sqrt(3.0) * config.voxel_spacing_cm
+    else
+        error("unsupported anchor-gap discretization margin " *
+              "$(config.construction.anchor_gap_discretization_margin)")
+    end
+    return (
+        physical_limit_cm=physical_limit_cm,
+        discretization_margin_cm=margin_cm,
+        effective_limit_cm=physical_limit_cm + margin_cm,
+        mode=config.construction.anchor_gap_discretization_margin,
+    )
 end
 
 function _parse_svector3(arr)
@@ -279,6 +308,11 @@ function load_organ_config(path::AbstractString)
             (:auto, :cpu, :required), "construction.gpu_mode"),
         Int(get(build, "gpu_device_count", 1)),
         Int(get(build, "speculative_batch_size", 1)),
+        Int(get(build, "route_worker_count", 0)),
+        Int(get(build, "route_workspace_memory_budget_mb", 4096)),
+        _parse_enum(get(build, "hierarchy_partition_method", "pca_median"),
+            (:pca_median, :balanced_morton),
+            "construction.hierarchy_partition_method"),
         Int(get(build, "frontier_refinement_rounds", 0)),
         Int(get(build, "minimum_frontier_batch", 1)),
         Bool(get(build, "gpu_conflict_screening", false)),
@@ -293,6 +327,10 @@ function load_organ_config(path::AbstractString)
         Bool(get(build, "snap_terminal_to_target", false)),
         Float64(get(build, "max_terminal_snap_cm", Inf)),
         Float64(get(build, "max_anchor_gap_cm", 0.0)),
+        _parse_enum(get(
+            build, "anchor_gap_discretization_margin", "none"),
+            (:none, :voxel_half_diagonal),
+            "construction.anchor_gap_discretization_margin"),
         Int(get(build, "frontier_candidate_factor", 0)),
         Bool(get(build, "precompute_target_graph_indices", true)),
         Float64(get(build, "min_graph_largest_component_fraction", 0.0)),
@@ -302,6 +340,13 @@ function load_organ_config(path::AbstractString)
         "construction.gpu_device_count must be positive")
     construction.speculative_batch_size >= 1 || error(
         "construction.speculative_batch_size must be positive")
+    construction.route_worker_count >= 0 || error(
+        "construction.route_worker_count must be nonnegative; use zero for auto")
+    construction.route_workspace_memory_budget_mb >= 64 || error(
+        "construction.route_workspace_memory_budget_mb must be at least 64")
+    isfinite(construction.max_anchor_gap_cm) &&
+        construction.max_anchor_gap_cm >= 0.0 || error(
+        "construction.max_anchor_gap_cm must be finite and nonnegative")
 
     seed_points = Dict{String, SVector{3,Float64}}()
     if haskey(cfg, "seed_points")
